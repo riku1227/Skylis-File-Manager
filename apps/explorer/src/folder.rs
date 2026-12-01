@@ -1582,6 +1582,7 @@ impl FolderView {
         }
         for (i, (label, path)) in crumbs.into_iter().filter(|_| !self.editing_address) {
             let last = i + 1 == n;
+            let dragging = self.is_drag_source(&path, cx);
             if n > 5 && i == n - 3 {
                 address = address.child(
                     div()
@@ -1606,6 +1607,7 @@ impl FolderView {
                 .child(
                     div()
                         .id(("crumb", i))
+                        .debug_selector(move || format!("breadcrumb-segment-{i}"))
                         .flex()
                         .items_center()
                         .h(px(26.))
@@ -1621,10 +1623,16 @@ impl FolderView {
                             d.bg(t.c("surface.chip-selected"))
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                         })
+                        .when(dragging, |d| d.opacity(0.45))
                         .text_color(t.c("text.secondary"))
                         .hover(|s| s.bg(t.c("state.hover")))
                         .cursor_pointer()
                         .child(div().truncate().child(label))
+                        .on_drag(self.folder_drag(path.clone(), cx), |drag, _, _, cx| {
+                            drag.resolve(cx);
+                            cx.new(|_| drag.clone())
+                        })
+                        .external_drag_payload(|drag: &FileDrag, _, cx| drag.external_payload(cx))
                         .map(|d| Self::file_drop_target(d, Some(path.clone()), t, cx))
                         .on_click(cx.listener(move |this, _, w, cx| {
                             cx.stop_propagation();

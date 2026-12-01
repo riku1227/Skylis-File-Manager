@@ -44,6 +44,7 @@ pub(crate) struct FileDrag {
     source: gpui::WeakEntity<FolderView>,
     item: PathBuf,
     is_dir: bool,
+    use_selection: bool,
     mode: ThemeMode,
     payload: Rc<OnceCell<ResolvedDrag>>,
 }
@@ -77,6 +78,9 @@ impl FileDrag {
     /// the frozen payload rather than re-enter the source to obtain its current selection.
     pub(super) fn resolve(&self, cx: &mut App) {
         self.payload.get_or_init(|| {
+            if !self.use_selection {
+                return self.fallback();
+            }
             let Some(source) = self.source.upgrade() else {
                 return self.fallback();
             };
@@ -374,6 +378,18 @@ impl FolderView {
             source: cx.weak_entity(),
             item: entry.map(|entry| entry.path.clone()).unwrap_or_default(),
             is_dir: entry.is_some_and(|entry| entry.kind == EntryKind::Dir),
+            use_selection: true,
+            mode: self.mode,
+            payload: Rc::new(OnceCell::new()),
+        }
+    }
+
+    pub(super) fn folder_drag(&self, path: PathBuf, cx: &Context<Self>) -> FileDrag {
+        FileDrag {
+            source: cx.weak_entity(),
+            item: path,
+            is_dir: true,
+            use_selection: false,
             mode: self.mode,
             payload: Rc::new(OnceCell::new()),
         }
@@ -982,6 +998,42 @@ mod tests {
             payload.upgrade().is_none(),
             "feedback must not retain completed payloads"
         );
+    }
+
+    #[gpui::test]
+    fn folder_drag_ignores_listing_selection_and_marks_directory_payload(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.background_executor.allow_parking();
+        cx.skip_drawing();
+        let window = cx.add_window(|window, cx| {
+            let icons = cx.new(ShellIcons::new);
+            FolderView::new(Location::Home, ThemeMode::Light, icons, window, cx)
+        });
+        let target = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let selected_file = target.join("Cargo.toml");
+        let drag = window
+            .update(cx, |view, _, cx| {
+                view.multi_selection.insert(selected_file.clone());
+                view.multi_selection.insert(target.clone());
+                view.folder_drag(target.clone(), cx)
+            })
+            .unwrap();
+        assert!(drag.payload.get().is_none());
+        cx.update(|cx| drag.resolve(cx));
+        cx.read(|cx| {
+            assert_eq!(drag.paths(cx), vec![target.clone()]);
+            let Some(gpui::ExternalDragPayload::Files(files)) = drag.external_payload(cx) else {
+                panic!("missing native file payload");
+            };
+            assert_eq!(files.entries(), [(target.clone(), true)]);
+            let feedback = cx.global::<DragFeedback>();
+            assert!(feedback.contains(drag.source.entity_id(), &target, true));
+            assert!(!feedback.contains(drag.source.entity_id(), &selected_file, true));
+        });
+        let payload = Rc::downgrade(&drag.payload);
+        drop(drag);
+        assert!(payload.upgrade().is_none());
     }
 
     fn folder(name: &str) -> Location {
