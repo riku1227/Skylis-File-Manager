@@ -156,6 +156,24 @@ impl FolderView {
             match result {
                 Ok(snapshot) if snapshot.sort == self.sort => self.apply_snapshot(snapshot, cx),
                 Ok(_) => self.watch_state.dirty = true,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                    ) =>
+                {
+                    self.stats = None;
+                    self.reset_name_search();
+                    self.cancel_sizes(cx);
+                    self.media_scope.cancel();
+                    self.close_preview(cx);
+                    self.inspector_image.borrow_mut().take();
+                    self.replace_snapshot_entries(Vec::new());
+                    self.on_listing_event(
+                        ListingEvent::Failed(error.kind(), error.to_string()),
+                        cx,
+                    );
+                }
                 Err(error) => {
                     // Retain the last valid rows on permission/disconnection errors.
                     self.permission_observation.record(Err(error.kind()), false);
@@ -239,19 +257,20 @@ impl FolderView {
             self.notice = None;
         }
         self.watch_state.last_error_notice = None;
+        self.error = None;
         cx.notify();
-        if same_entries(&self.entries, &snapshot.entries) {
-            if self.error.take().is_some() {
-                cx.notify();
-            }
-            return;
+        if !same_entries(&self.entries, &snapshot.entries) {
+            self.replace_snapshot_entries(snapshot.entries);
         }
+    }
+
+    fn replace_snapshot_entries(&mut self, entries: Vec<Entry>) {
         let anchor = self.capture_search_anchor();
         let selected = self.selected_entry().map(|entry| entry.path.clone());
         self.cancel_scroll_motion();
         let scroll = self.scroll.0.borrow().base_handle.clone();
         let offset = scroll.offset();
-        self.entries = snapshot.entries;
+        self.entries = entries;
         let existing: HashSet<&Path> = self
             .entries
             .iter()
@@ -276,9 +295,7 @@ impl FolderView {
         }
         scroll.set_offset(offset);
         self.restore_search_anchor(anchor);
-        self.error = None;
         self.retain_visible_directory_sizes();
-        cx.notify();
     }
 }
 

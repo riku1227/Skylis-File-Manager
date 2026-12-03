@@ -41,10 +41,10 @@ pub struct NativeFileDrag {
     data: Vec<u8>,
 }
 impl NativeFileDrag {
-    pub fn new(paths: Vec<PathBuf>, window: &gpui::Window) -> anyhow::Result<Self> {
+    pub fn new(paths: &[PathBuf], window: &gpui::Window) -> anyhow::Result<Self> {
         Ok(Self {
             owner: owner_handle(window)?,
-            data: encode_paths(&paths)?,
+            data: encode_paths(paths)?,
         })
     }
 
