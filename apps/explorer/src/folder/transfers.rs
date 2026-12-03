@@ -196,7 +196,7 @@ impl gpui::Global for SharedFileTransferEvents {}
 
 struct FileTransferCompleted {
     directories: BTreeSet<PathBuf>,
-    possibly_moved: BTreeSet<PathBuf>,
+    possibly_removed: BTreeSet<PathBuf>,
     notice: Option<TransferNotice>,
 }
 
@@ -361,10 +361,10 @@ impl FolderView {
             let refresh = match view.history.current() {
                 Location::Folder(path) => {
                     event.directories.contains(path)
-                        || (!event.possibly_moved.is_empty()
+                        || (!event.possibly_removed.is_empty()
                             && path
                                 .ancestors()
-                                .any(|ancestor| event.possibly_moved.contains(ancestor)))
+                                .any(|ancestor| event.possibly_removed.contains(ancestor)))
                 }
                 _ => false,
             };
@@ -574,7 +574,7 @@ impl FolderView {
             let _ = events.update(cx, |_, cx| {
                 cx.emit(FileTransferCompleted {
                     directories,
-                    possibly_moved: BTreeSet::new(),
+                    possibly_removed: paths.into_iter().collect(),
                     notice: Some(TransferNotice {
                         initiator,
                         origin,
@@ -648,7 +648,7 @@ impl FolderView {
                             });
                     let completion = FileTransferCompleted {
                         directories: context.affected_directories(kind),
-                        possibly_moved: context.sources,
+                        possibly_removed: context.sources,
                         notice: Some(TransferNotice { initiator, origin: context.origin, listing: context.listing, text }),
                     };
                     let _ = events.update(cx, |_, cx| {
@@ -830,7 +830,7 @@ impl FolderView {
                             {
                                 FileTransferCompleted {
                                     directories,
-                                    possibly_moved: if kind == TransferKind::Move {
+                                    possibly_removed: if kind == TransferKind::Move {
                                         paths.into_iter().collect()
                                     } else {
                                         BTreeSet::new()
@@ -841,7 +841,7 @@ impl FolderView {
                             Ok(_) => return, // Cancelled, or an internal worker will publish later.
                             Err(error) => FileTransferCompleted {
                                 directories: BTreeSet::new(),
-                                possibly_moved: BTreeSet::new(),
+                                possibly_removed: BTreeSet::new(),
                                 notice: Some(TransferNotice {
                                     initiator,
                                     origin,
@@ -1061,9 +1061,8 @@ mod tests {
         Location::Folder(PathBuf::from(name))
     }
 
-    #[cfg(target_os = "macos")]
     #[gpui::test]
-    async fn moving_breadcrumb_ancestor_clears_the_missing_folder_listing(
+    async fn transfer_completion_clears_listing_inside_a_moved_folder(
         cx: &mut gpui::TestAppContext,
     ) {
         cx.background_executor.allow_parking();
@@ -1082,8 +1081,8 @@ mod tests {
             FolderView::new(Location::Home, ThemeMode::Light, icons, window, cx)
         });
         let tab = window.entity(cx).unwrap();
-        let drag = window
-            .update(cx, |view, _, cx| {
+        window
+            .update(cx, |view, _, _| {
                 view.history = History::new(Location::Folder(viewed.clone()));
                 // Exercise completion even when no native watcher is available.
                 view.watch_state = super::super::watch::WatchState::for_directory(viewed.clone());
@@ -1095,26 +1094,20 @@ mod tests {
                     None,
                 )];
                 view.rebuild_visible(None);
-                view.folder_drag(source, cx)
             })
             .unwrap();
-        cx.update(|cx| drag.resolve(cx));
-        window
-            .update(cx, |view, window, cx| {
-                view.receive_files(
-                    drag.paths(cx),
-                    destination.clone(),
-                    TransferKind::Move,
-                    window,
-                    cx,
-                );
-            })
-            .unwrap();
-        cx.condition(&tab, |view, _| {
-            view.notice.as_deref() == Some("ファイルを移動しました")
-                && !view.watch_state.refresh_pending()
-        })
-        .await;
+        std::fs::rename(&source, destination.join("source")).unwrap();
+        cx.update(|cx| {
+            file_transfer_events(cx).update(cx, |_, cx| {
+                cx.emit(FileTransferCompleted {
+                    directories: BTreeSet::from([temp.path().to_path_buf(), destination.clone()]),
+                    possibly_removed: BTreeSet::from([source]),
+                    notice: None,
+                });
+            });
+        });
+        cx.condition(&tab, |view, _| !view.watch_state.refresh_pending())
+            .await;
 
         assert!(destination.join("source/viewed/sample.txt").is_file());
         assert!(!viewed.exists());
@@ -1193,7 +1186,7 @@ mod tests {
             events.update(cx, |_, cx| {
                 cx.emit(FileTransferCompleted {
                     directories: BTreeSet::from([source.clone(), destination.clone()]),
-                    possibly_moved: BTreeSet::from([moved]),
+                    possibly_removed: BTreeSet::from([moved.clone()]),
                     notice: Some(TransferNotice {
                         initiator,
                         origin: Location::Folder(source.clone()),
@@ -1245,7 +1238,7 @@ mod tests {
             events.update(cx, |_, cx| {
                 cx.emit(FileTransferCompleted {
                     directories: BTreeSet::from([source.clone()]),
-                    possibly_moved: BTreeSet::new(),
+                    possibly_removed: BTreeSet::new(),
                     notice: Some(TransferNotice {
                         initiator,
                         origin: Location::Folder(source),
@@ -1277,7 +1270,7 @@ mod tests {
             events.update(cx, |_, cx| {
                 cx.emit(FileTransferCompleted {
                     directories: BTreeSet::from([destination]),
-                    possibly_moved: BTreeSet::new(),
+                    possibly_removed: BTreeSet::new(),
                     notice: None,
                 })
             });
@@ -1288,6 +1281,29 @@ mod tests {
                 assert!(
                     view.watch_state.refresh_pending(),
                     "completion outlives its initiating window"
+                );
+            })
+            .unwrap();
+
+        windows[4]
+            .update(cx, |view, _, _| {
+                view.watch_state =
+                    super::super::watch::WatchState::for_directory(moved.join("child"));
+            })
+            .unwrap();
+        let (sender, receiver) = async_channel::bounded(1);
+        sender.try_send(Ok(TransferOutcome::Completed)).unwrap();
+        windows[1]
+            .update(cx, |view, _, cx| {
+                view.observe_mutation_result(vec![moved], receiver, "removed", cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        windows[4]
+            .update(cx, |view, _, _| {
+                assert!(
+                    view.watch_state.refresh_pending(),
+                    "deletion refreshes listings inside the removed folder"
                 );
             })
             .unwrap();

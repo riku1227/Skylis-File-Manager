@@ -162,6 +162,7 @@ impl FolderView {
                         std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
                     ) =>
                 {
+                    self.clear_watch_error_notice();
                     self.stats = None;
                     self.reset_name_search();
                     self.cancel_sizes(cx);
@@ -251,16 +252,18 @@ impl FolderView {
         self.stats = Some(snapshot.stats);
         self.permission_observation
             .record(Ok(()), snapshot.stats.cancelled);
-        if self.watch_state.last_error_notice.is_some()
-            && self.notice == self.watch_state.last_error_notice
-        {
-            self.notice = None;
-        }
-        self.watch_state.last_error_notice = None;
+        self.clear_watch_error_notice();
         self.error = None;
         cx.notify();
         if !same_entries(&self.entries, &snapshot.entries) {
             self.replace_snapshot_entries(snapshot.entries);
+        }
+    }
+
+    fn clear_watch_error_notice(&mut self) {
+        let previous = self.watch_state.last_error_notice.take();
+        if previous.is_some() && self.notice == previous {
+            self.notice = None;
         }
     }
 
@@ -351,6 +354,50 @@ fn collect_snapshot(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    fn missing_folder_clears_stale_rows_and_watch_notice(cx: &mut gpui::TestAppContext) {
+        cx.background_executor.allow_parking();
+        cx.skip_drawing();
+        let window = cx.add_window(|window, cx| {
+            let icons = cx.new(ShellIcons::new);
+            FolderView::new(Location::Home, ThemeMode::Light, icons, window, cx)
+        });
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        for kind in [
+            std::io::ErrorKind::NotFound,
+            std::io::ErrorKind::NotADirectory,
+        ] {
+            window
+                .update(cx, |view, _, cx| {
+                    view.history = History::new(Location::Folder(path.clone()));
+                    view.watch_state = WatchState::for_directory(path.clone());
+                    let file = path.join("Cargo.toml");
+                    view.entries = vec![entry(&path, "Cargo.toml")];
+                    view.multi_selection.insert(file);
+                    view.rebuild_visible(None);
+
+                    view.watch_state.completed =
+                        Some(Err(std::io::ErrorKind::PermissionDenied.into()));
+                    view.flush_directory_refresh(cx);
+                    assert_eq!(view.entries.len(), 1);
+                    assert_eq!(view.multi_selection.len(), 1);
+                    assert!(view.notice.is_some());
+
+                    view.watch_state.completed = Some(Err(kind.into()));
+                    view.flush_directory_refresh(cx);
+                    assert!(view.entries.is_empty());
+                    assert!(view.visible.is_empty());
+                    assert!(view.multi_selection.is_empty());
+                    assert!(view.error.is_some());
+                    assert!(view.notice.is_none());
+
+                    view.apply_snapshot(snapshot(view, Vec::new()), cx);
+                    assert!(view.error.is_none());
+                })
+                .unwrap();
+        }
+    }
 
     #[gpui::test]
     fn explicit_refresh_cancels_an_unfinished_initial_listing(cx: &mut gpui::TestAppContext) {
