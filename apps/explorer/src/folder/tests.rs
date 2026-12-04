@@ -193,6 +193,64 @@ fn deep_breadcrumbs_expose_omission_only_when_collapsed(cx: &mut gpui::TestAppCo
 }
 
 #[gpui::test]
+fn breadcrumb_segments_start_folder_drag_without_opening_address_editor(
+    cx: &mut gpui::TestAppContext,
+) {
+    let window = workflow_window(cx);
+    let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+    let base = PathBuf::from("/one/two/three");
+    let all = breadcrumbs(&base);
+    assert_eq!(all.len(), 4);
+    let selected_file = base.join("selected.txt");
+
+    window
+        .update(&mut visual, |v, _, cx| {
+            v.history = History::new(Location::Folder(base.clone()));
+            v.multi_selection.insert(selected_file.clone());
+            cx.notify();
+        })
+        .unwrap();
+
+    for (selector, expected_path) in [
+        ("breadcrumb-segment-2", all[2].1.clone()),
+        ("breadcrumb-segment-3", all[3].1.clone()),
+    ] {
+        let bounds = visual
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("missing bounds for {selector}"));
+        let start = bounds.center();
+        let moved = gpui::point(start.x + px(32.), start.y + px(40.));
+
+        visual.simulate_mouse_down(start, MouseButton::Left, gpui::Modifiers::none());
+        visual.simulate_mouse_move(moved, MouseButton::Left, gpui::Modifiers::none());
+
+        window
+            .update(&mut visual, |v, _, cx| {
+                assert!(
+                    cx.has_active_drag(),
+                    "breadcrumb drag should start an active drag"
+                );
+                assert!(v.is_drag_source(&expected_path, cx));
+                assert!(!v.is_drag_source(&selected_file, cx));
+            })
+            .unwrap();
+
+        visual.simulate_mouse_up(moved, MouseButton::Left, gpui::Modifiers::none());
+
+        window
+            .update(&mut visual, |v, _, cx| {
+                assert!(
+                    !v.editing_address,
+                    "dragging a breadcrumb must not enter address edit mode"
+                );
+                assert_eq!(v.path(), Some(base.as_path()));
+                assert!(!v.is_drag_source(&expected_path, cx));
+            })
+            .unwrap();
+    }
+}
+
+#[gpui::test]
 fn pinned_remove_is_keyboard_reachable_and_returns_to_files(cx: &mut gpui::TestAppContext) {
     cx.update(|cx| {
         cx.bind_keys([

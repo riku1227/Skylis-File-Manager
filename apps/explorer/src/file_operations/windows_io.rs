@@ -17,14 +17,14 @@ use windows::Win32::{
         DataExchange::*,
         Memory::{GMEM_MOVEABLE, GMEM_ZEROINIT, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock},
         Ole::{
-            CF_HDROP, DROPEFFECT_COPY, DROPEFFECT_MOVE, DROPEFFECT_NONE, OleInitialize,
-            OleUninitialize,
+            CF_HDROP, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_MOVE, DROPEFFECT_NONE, OleInitialize,
+            OleUninitialize, ReleaseStgMedium,
         },
     },
     UI::{
         Shell::{
-            CFSTR_PREFERREDDROPEFFECT, DROPFILES, DragQueryFileW, HDROP, SHCreateDataObject,
-            SHDoDragDrop,
+            CFSTR_LOGICALPERFORMEDDROPEFFECT, CFSTR_PERFORMEDDROPEFFECT, CFSTR_PREFERREDDROPEFFECT,
+            DROPFILES, DragQueryFileW, HDROP, SHCreateDataObject, SHDoDragDrop,
         },
         WindowsAndMessaging::IsWindow,
     },
@@ -41,10 +41,10 @@ pub struct NativeFileDrag {
     data: Vec<u8>,
 }
 impl NativeFileDrag {
-    pub fn new(paths: Vec<PathBuf>, window: &gpui::Window) -> anyhow::Result<Self> {
+    pub fn new(paths: &[PathBuf], window: &gpui::Window) -> anyhow::Result<Self> {
         Ok(Self {
             owner: owner_handle(window)?,
-            data: encode_paths(&paths)?,
+            data: encode_paths(paths)?,
         })
     }
 
@@ -60,13 +60,49 @@ impl NativeFileDrag {
         let data = data_object(&self.data)?;
         let result =
             unsafe { SHDoDragDrop(Some(owner), &data, None, DROPEFFECT_COPY | DROPEFFECT_MOVE) }?;
-        Ok(if result == DROPEFFECT_NONE {
-            None
-        } else if result.0 & DROPEFFECT_MOVE.0 != 0 {
-            Some(TransferKind::Move)
-        } else {
-            Some(TransferKind::Copy)
+        Ok(completed_drop_kind(&data, result))
+    }
+}
+
+fn completed_drop_kind(data: &IDataObject, result: DROPEFFECT) -> Option<TransferKind> {
+    // Explorer can return NONE or COPY after moving the source itself. Its logical
+    // effect describes the operation, while a stored performed NONE marks an optimized move.
+    let effect = drop_effect(data, CFSTR_LOGICALPERFORMEDDROPEFFECT)
+        .or_else(|| {
+            drop_effect(data, CFSTR_PERFORMEDDROPEFFECT).map(|effect| {
+                if effect == DROPEFFECT_NONE {
+                    DROPEFFECT_MOVE
+                } else {
+                    effect
+                }
+            })
         })
+        .unwrap_or(result);
+    if effect.0 & DROPEFFECT_MOVE.0 != 0 {
+        Some(TransferKind::Move)
+    } else if effect.0 & DROPEFFECT_COPY.0 != 0 {
+        Some(TransferKind::Copy)
+    } else {
+        None
+    }
+}
+
+fn effect_format(name: windows::core::PCWSTR) -> Option<u16> {
+    let format = unsafe { RegisterClipboardFormatW(name) };
+    (format != 0).then_some(format as u16)
+}
+
+fn drop_effect(data: &IDataObject, name: windows::core::PCWSTR) -> Option<DROPEFFECT> {
+    let format = global_format(effect_format(name)?);
+    // The request asks for HGLOBAL. Check the returned medium before reading its union,
+    // and release it even when a target supplied malformed data.
+    unsafe {
+        let mut medium = data.GetData(&format).ok()?;
+        let value = (medium.tymed == TYMED_HGLOBAL.0 as u32)
+            .then(|| global_dword(medium.u.hGlobal))
+            .flatten();
+        ReleaseStgMedium(&mut medium);
+        value.map(DROPEFFECT)
     }
 }
 
@@ -119,22 +155,11 @@ pub fn read_file_clipboard() -> anyhow::Result<Option<ClipboardFiles>> {
     let paths = paths_from_drop(HDROP(handle.0))?;
     let preferred = preferred_format()?;
     let mut kind = TransferKind::Copy;
-    if unsafe { IsClipboardFormatAvailable(preferred) }.is_ok() {
-        if let Ok(handle) = unsafe { GetClipboardData(preferred) } {
-            let global = HGLOBAL(handle.0);
-            if unsafe { GlobalSize(global) } >= std::mem::size_of::<u32>() {
-                let pointer = unsafe { GlobalLock(global) };
-                if !pointer.is_null() {
-                    let value = unsafe { std::ptr::read_unaligned(pointer.cast::<u32>()) };
-                    unsafe {
-                        let _ = GlobalUnlock(global);
-                    }
-                    if value == DROPEFFECT_MOVE.0 {
-                        kind = TransferKind::Move;
-                    }
-                }
-            }
-        }
+    if unsafe { IsClipboardFormatAvailable(preferred) }.is_ok()
+        && let Ok(handle) = unsafe { GetClipboardData(preferred) }
+        && global_dword(HGLOBAL(handle.0)) == Some(DROPEFFECT_MOVE.0)
+    {
+        kind = TransferKind::Move;
     }
     Ok(Some(ClipboardFiles {
         paths,
@@ -230,6 +255,21 @@ fn preferred_format() -> anyhow::Result<u32> {
     Ok(format)
 }
 
+fn global_dword(memory: HGLOBAL) -> Option<u32> {
+    unsafe {
+        if GlobalSize(memory) < std::mem::size_of::<u32>() {
+            return None;
+        }
+        let pointer = GlobalLock(memory);
+        if pointer.is_null() {
+            return None;
+        }
+        let value = std::ptr::read_unaligned(pointer.cast::<u32>());
+        let _ = GlobalUnlock(memory);
+        Some(value)
+    }
+}
+
 fn encode_paths(paths: &[PathBuf]) -> anyhow::Result<Vec<u8>> {
     anyhow::ensure!(!paths.is_empty(), "ファイルが選択されていません");
     validate_arguments(paths, &paths[0])?;
@@ -288,25 +328,33 @@ fn paths_from_drop(drop: HDROP) -> anyhow::Result<Vec<PathBuf>> {
 }
 
 fn data_object(bytes: &[u8]) -> anyhow::Result<IDataObject> {
-    let memory = GlobalMemory::new(bytes)?;
-    let format = FORMATETC {
-        cfFormat: CF_HDROP.0,
+    let object = unsafe { SHCreateDataObject(None, None, None)? };
+    set_global_data(&object, CF_HDROP.0, bytes)?;
+    Ok(object)
+}
+
+fn global_format(format: u16) -> FORMATETC {
+    FORMATETC {
+        cfFormat: format,
         dwAspect: DVASPECT_CONTENT.0,
         lindex: -1,
         tymed: TYMED_HGLOBAL.0 as u32,
         ..Default::default()
-    };
+    }
+}
+
+fn set_global_data(object: &IDataObject, format: u16, bytes: &[u8]) -> anyhow::Result<()> {
+    let memory = GlobalMemory::new(bytes)?;
     let medium = STGMEDIUM {
         tymed: TYMED_HGLOBAL.0 as u32,
         u: STGMEDIUM_0 { hGlobal: memory.0 },
         pUnkForRelease: ManuallyDrop::new(None),
     };
     unsafe {
-        let object: IDataObject = SHCreateDataObject(None, None, None)?;
-        object.SetData(&format, &medium, true)?;
-        memory.release();
-        Ok(object)
+        object.SetData(&global_format(format), &medium, true)?;
     }
+    memory.release();
+    Ok(())
 }
 
 #[cfg(test)]
@@ -362,5 +410,40 @@ mod tests {
             windows::Win32::System::Ole::ReleaseStgMedium(&mut medium);
             assert_eq!(actual.unwrap(), paths);
         }
+    }
+
+    #[test]
+    fn windows_drag_completion_reads_the_effect_written_by_the_drop_target() {
+        let _apartment = Apartment::new().unwrap();
+        let paths = [PathBuf::from(r"C:\nonexistent\folder")];
+        let object = data_object(&encode_paths(&paths).unwrap()).unwrap();
+        assert_eq!(completed_drop_kind(&object, DROPEFFECT_NONE), None);
+        assert_eq!(
+            completed_drop_kind(&object, DROPEFFECT_COPY),
+            Some(TransferKind::Copy)
+        );
+
+        let performed = effect_format(CFSTR_PERFORMEDDROPEFFECT).unwrap();
+        set_global_data(&object, performed, &DROPEFFECT_NONE.0.to_le_bytes()).unwrap();
+        assert_eq!(
+            completed_drop_kind(&object, DROPEFFECT_NONE),
+            Some(TransferKind::Move)
+        );
+        assert_eq!(
+            completed_drop_kind(&object, DROPEFFECT_COPY),
+            Some(TransferKind::Move)
+        );
+
+        let logical = effect_format(CFSTR_LOGICALPERFORMEDDROPEFFECT).unwrap();
+        set_global_data(&object, logical, &DROPEFFECT_MOVE.0.to_le_bytes()).unwrap();
+        assert_eq!(
+            completed_drop_kind(&object, DROPEFFECT_COPY),
+            Some(TransferKind::Move)
+        );
+        set_global_data(&object, logical, &DROPEFFECT_COPY.0.to_le_bytes()).unwrap();
+        assert_eq!(
+            completed_drop_kind(&object, DROPEFFECT_MOVE),
+            Some(TransferKind::Copy)
+        );
     }
 }
