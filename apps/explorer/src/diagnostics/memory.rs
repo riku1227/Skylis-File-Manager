@@ -43,16 +43,21 @@ mod platform {
 
 #[cfg(target_os = "macos")]
 mod platform {
+    unsafe extern "C" {
+        // Defined by libSystem (<mach/mach_init.h>); libc deprecated its mach_task_self wrapper.
+        static mach_task_self_: libc::mach_port_t;
+    }
+
     pub(super) fn resident_bytes() -> Option<u64> {
         // SAFETY: the libc definition matches the system Mach output structure;
         // every field is an integer or an integer-only time value.
         let mut info: libc::mach_task_basic_info = unsafe { std::mem::zeroed() };
         let mut count = libc::MACH_TASK_BASIC_INFO_COUNT;
         // SAFETY: task_info writes at most count integer_t words to the live
-        // output structure. mach_task_self is a borrowed task port.
+        // output structure. mach_task_self_ is a borrowed task port initialized at process startup.
         let status = unsafe {
             libc::task_info(
-                libc::mach_task_self(),
+                mach_task_self_,
                 libc::MACH_TASK_BASIC_INFO,
                 (&raw mut info).cast(),
                 &mut count,

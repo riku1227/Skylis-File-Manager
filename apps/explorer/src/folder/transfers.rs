@@ -225,6 +225,7 @@ fn file_transfer_events(cx: &mut App) -> Entity<FileTransferEvents> {
     }
 }
 
+#[cfg(any(windows, test))]
 fn cut_sequence_to_clear(
     kind: TransferKind,
     result: &Result<TransferOutcome, String>,
@@ -629,17 +630,22 @@ impl FolderView {
                 );
                 cx.spawn(async move |_, cx| {
                     let result = receiver.recv().await.unwrap_or_else(|_| Err("ファイル操作の結果を取得できませんでした。元と保存先を確認してください".into()));
-                    let mut clipboard_error = None;
                     #[cfg(windows)]
-                    if let Some(sequence) = cut_sequence_to_clear(kind, &result, cut_sequence) {
-                        // Independent of the folder entity: a completed move may outlive its tab.
-                        // A changed clipboard is deliberately preserved by the native sequence check.
-                        if let Err(error) = file_operations::clear_file_clipboard(sequence) {
-                            clipboard_error = Some(format!("移動は完了しましたが、切り取り情報を消去できませんでした: {error}"));
-                        }
-                    }
+                    let clipboard_error = cut_sequence_to_clear(kind, &result, cut_sequence)
+                        .and_then(|sequence| {
+                            // Independent of the folder entity: a completed move may outlive its tab.
+                            // A changed clipboard is deliberately preserved by the native sequence check.
+                            file_operations::clear_file_clipboard(sequence)
+                                .err()
+                                .map(|error| {
+                                    format!("移動は完了しましたが、切り取り情報を消去できませんでした: {error}")
+                                })
+                        });
                     #[cfg(not(windows))]
-                    let _ = cut_sequence;
+                    let clipboard_error: Option<String> = {
+                        let _ = cut_sequence;
+                        None
+                    };
                     let text = clipboard_error.unwrap_or_else(|| match result {
                                 Ok(TransferOutcome::Completed) => match kind { TransferKind::Copy => "ファイルをコピーしました", TransferKind::Move => "ファイルを移動しました", TransferKind::Automatic => "ファイルを転送しました" }.into(),
                                 Ok(TransferOutcome::CompletedWithIssues) => "一部の操作に問題がありました。アクティビティを確認してください".into(),

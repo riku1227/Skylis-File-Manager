@@ -32,6 +32,7 @@ pub(crate) fn windows_path_wide(path: &Path) -> anyhow::Result<Vec<u16>> {
         .collect())
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MenuOutcome {
     Cancelled,
@@ -40,6 +41,7 @@ pub enum MenuOutcome {
 
 pub type MenuResult = Result<MenuOutcome, String>;
 
+#[cfg_attr(not(windows), allow(dead_code))]
 #[derive(Debug)]
 enum Target {
     Selection(Vec<PathBuf>),

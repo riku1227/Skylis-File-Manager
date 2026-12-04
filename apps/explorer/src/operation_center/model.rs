@@ -110,10 +110,8 @@ pub(crate) enum ProgressMeasure {
         bytes_per_sec: Option<u64>,
         eta_seconds: Option<u64>,
     },
-    Relative {
-        work_done: u32,
-        work_total: u32,
-    },
+    #[cfg_attr(not(windows), allow(dead_code))]
+    Relative { work_done: u32, work_total: u32 },
     #[default]
     Indeterminate,
 }
@@ -356,6 +354,7 @@ fn truncate_with_ellipsis(text: &mut String, budget: usize) {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PermanentDeleteReason {
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
     Explicit,
     RecycleUnavailable,
 }

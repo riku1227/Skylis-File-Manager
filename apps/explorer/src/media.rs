@@ -54,8 +54,14 @@ impl Default for MediaScope {
 pub enum PreviewContent {
     Loading,
     Image(Arc<RenderImage>),
-    Text { text: Arc<str>, truncated: bool },
-    Metadata { reason: Arc<str> },
+    Text {
+        text: Arc<str>,
+        #[cfg_attr(target_os = "macos", allow(dead_code))]
+        truncated: bool,
+    },
+    Metadata {
+        reason: Arc<str>,
+    },
 }
 
 pub fn is_image_path(path: &Path) -> bool {
@@ -432,6 +438,7 @@ impl MediaCache {
         }
     }
 
+    #[cfg_attr(all(target_os = "macos", not(test)), allow(dead_code))]
     pub fn get_preview(
         &mut self,
         entry: &Entry,

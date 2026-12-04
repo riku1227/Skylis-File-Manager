@@ -299,6 +299,15 @@ int32_t skylis_show_share(void *viewAddress, const char *const *paths, size_t co
     } @catch (NSException *exception) { (void)exception; closeShare(); return -3; }
 }
 
+static NSPasteboardType legacyFilenamesPboardType(void) {
+    // Many macOS Services (including system and Automator actions) still declare
+    // NSFilenamesPboardType in NSSendTypes alongside NSPasteboardTypeFileURL.
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    return NSFilenamesPboardType;
+#pragma clang diagnostic pop
+}
+
 @interface SkylisFileServices : NSResponder <NSServicesMenuRequestor>
 @property(nonatomic, strong) NSArray<NSURL *> *urls;
 @end
@@ -306,7 +315,8 @@ int32_t skylis_show_share(void *viewAddress, const char *const *paths, size_t co
 @implementation SkylisFileServices
 - (BOOL)acceptsFirstResponder { return YES; }
 - (id)validRequestorForSendType:(NSPasteboardType)sendType returnType:(NSPasteboardType)returnType {
-    BOOL fileType = [sendType isEqualToString:NSPasteboardTypeFileURL] || [sendType isEqualToString:NSFilenamesPboardType];
+    BOOL fileType = [sendType isEqualToString:NSPasteboardTypeFileURL] ||
+                    [sendType isEqualToString:legacyFilenamesPboardType()];
     if (self.urls.count && fileType && returnType == nil) return self;
     return [super validRequestorForSendType:sendType returnType:returnType];
 }
@@ -315,11 +325,12 @@ int32_t skylis_show_share(void *viewAddress, const char *const *paths, size_t co
         [pasteboard clearContents];
         return [pasteboard writeObjects:self.urls];
     }
-    if ([types containsObject:NSFilenamesPboardType]) {
+    NSPasteboardType legacyType = legacyFilenamesPboardType();
+    if ([types containsObject:legacyType]) {
         NSMutableArray<NSString *> *paths = [NSMutableArray arrayWithCapacity:self.urls.count];
         for (NSURL *url in self.urls) [paths addObject:url.path];
-        [pasteboard declareTypes:@[NSFilenamesPboardType] owner:nil];
-        return [pasteboard setPropertyList:paths forType:NSFilenamesPboardType];
+        [pasteboard declareTypes:@[legacyType] owner:nil];
+        return [pasteboard setPropertyList:paths forType:legacyType];
     }
     return NO;
 }
@@ -347,7 +358,7 @@ int32_t skylis_show_services(void *viewAddress, const char *const *paths, size_t
         if (![owner makeFirstResponder:requestor]) return -3;
         NSMenu *menu = [[NSMenu alloc] initWithTitle:@"サービス"];
         NSApp.servicesMenu = menu;
-        [NSApp registerServicesMenuSendTypes:@[NSPasteboardTypeFileURL, NSFilenamesPboardType] returnTypes:@[]];
+        [NSApp registerServicesMenuSendTypes:@[NSPasteboardTypeFileURL, legacyFilenamesPboardType()] returnTypes:@[]];
         [menu update];
         if (menu.numberOfItems == 0) {
             result = -4;

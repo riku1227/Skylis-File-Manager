@@ -90,12 +90,17 @@ impl Explorer {
         cx: &App,
     ) -> crate::session_data::SavedWindow {
         let bounds = window.window_bounds();
-        let mut rect = bounds.get_bounds();
         let display = window.display(cx);
         #[cfg(not(target_os = "macos"))]
-        if let Some(display) = &display {
-            rect.origin -= display.bounds().origin;
-        }
+        let rect = {
+            let mut rect = bounds.get_bounds();
+            if let Some(display) = &display {
+                rect.origin -= display.bounds().origin;
+            }
+            rect
+        };
+        #[cfg(target_os = "macos")]
+        let rect = bounds.get_bounds();
         crate::session_data::SavedWindow {
             pane: self.pane,
             tab_display: self

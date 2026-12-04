@@ -2,6 +2,7 @@
 //! Native source identity stays in a short-lived COM server; the UI holds only event handles.
 
 pub const RETAINED_NOTICE: &str = "Skylisで開きました。元のExplorerを安全に特定できないか、複数のタブがあるため、そのまま残しています。";
+#[cfg(windows)]
 const UNCERTAIN_NOTICE: &str = "Skylisで開きました。元のExplorerが閉じたか確認できませんでした。終了要求の処理が続いている可能性があります。";
 
 pub struct PendingHandoff {
