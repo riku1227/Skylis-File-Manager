@@ -6,9 +6,10 @@
 #include <stdint.h>
 #include <string.h>
 
-@interface SkylisQuickLookController : NSResponder <QLPreviewPanelDataSource>
+@interface SkylisQuickLookController : NSResponder <QLPreviewPanelDataSource, QLPreviewPanelDelegate>
 @property(nonatomic, strong) NSURL *item;
 @property(nonatomic, weak) NSWindow *owner;
+@property(nonatomic, weak) NSView *ownerView;
 @property(nonatomic, weak) NSResponder *previousResponder;
 @property(nonatomic) void *viewAddress;
 - (void)ownerWillClose:(NSNotification *)notification;
@@ -27,6 +28,7 @@ static void closeActive(void) {
         // Never mutate or hide that controller's preview during our cleanup.
         if (panel.currentController == controller) {
             if (panel.dataSource == controller) panel.dataSource = nil;
+            if (panel.delegate == controller) panel.delegate = nil;
             [panel orderOut:nil];
         }
     }
@@ -43,9 +45,11 @@ static void closeActive(void) {
 }
 - (void)beginPreviewPanelControl:(QLPreviewPanel *)panel {
     panel.dataSource = self;
+    panel.delegate = self;
 }
 - (void)endPreviewPanelControl:(QLPreviewPanel *)panel {
     if (panel.dataSource == self) panel.dataSource = nil;
+    if (panel.delegate == self) panel.delegate = nil;
 }
 - (NSInteger)numberOfPreviewItemsInPreviewPanel:(QLPreviewPanel *)panel {
     (void)panel;
@@ -55,10 +59,63 @@ static void closeActive(void) {
     (void)panel;
     return index == 0 ? self.item : nil;
 }
+- (BOOL)previewPanel:(QLPreviewPanel *)panel handleEvent:(NSEvent *)event {
+    (void)panel;
+    if (self != activeController || event.type != NSEventTypeKeyDown) return NO;
+    NSEventModifierFlags blocked = NSEventModifierFlagShift | NSEventModifierFlagCommand |
+                                   NSEventModifierFlagControl | NSEventModifierFlagOption;
+    if ((event.modifierFlags & blocked) != 0) return NO;
+    NSString *chars = event.charactersIgnoringModifiers;
+    if (chars.length != 1) return NO;
+    unichar key = [chars characterAtIndex:0];
+    if (key != NSUpArrowFunctionKey && key != NSDownArrowFunctionKey &&
+        key != NSLeftArrowFunctionKey && key != NSRightArrowFunctionKey) {
+        return NO;
+    }
+    NSView *view = self.ownerView;
+    if (!view || view.window != self.owner) return NO;
+    [view keyDown:event];
+    return YES;
+}
 - (void)ownerWillClose:(NSNotification *)notification {
     if (notification.object == self.owner && self == activeController) closeActive();
 }
 @end
+
+static BOOL controllerOwnsPanel(QLPreviewPanel *panel, SkylisQuickLookController *controller) {
+    return controller && panel.isVisible &&
+           panel.currentController == controller &&
+           panel.dataSource == controller &&
+           panel.delegate == controller;
+}
+
+static BOOL canTakePreviewPanelControl(NSWindow *owner,
+                                       SkylisQuickLookController *controller,
+                                       QLPreviewPanel *panel) {
+    if (!owner || !controller) return NO;
+    if (owner != NSApp.keyWindow && owner != NSApp.mainWindow) return NO;
+    NSResponder *responder = owner.firstResponder;
+    BOOL reachedOwner = NO;
+    for (int depth = 0; responder && depth < 128; ++depth, responder = responder.nextResponder) {
+        if (responder == controller) return YES;
+        if (responder == owner) reachedOwner = YES;
+        if ([responder respondsToSelector:@selector(acceptsPreviewPanelControl:)] &&
+            [responder acceptsPreviewPanelControl:panel]) {
+            return NO;
+        }
+    }
+    if (!reachedOwner) {
+        responder = owner;
+        for (int depth = 0; responder && depth < 128; ++depth, responder = responder.nextResponder) {
+            if (responder == controller) return YES;
+            if ([responder respondsToSelector:@selector(acceptsPreviewPanelControl:)] &&
+                [responder acceptsPreviewPanelControl:panel]) {
+                return NO;
+            }
+        }
+    }
+    return NO;
+}
 
 int32_t skylis_quicklook_show(void *viewAddress, const char *path) {
     if (![NSThread isMainThread]) return -1;
@@ -73,6 +130,7 @@ int32_t skylis_quicklook_show(void *viewAddress, const char *path) {
             closeActive();
             SkylisQuickLookController *controller = [[SkylisQuickLookController alloc] init];
             controller.owner = owner;
+            controller.ownerView = view;
             controller.viewAddress = viewAddress;
             controller.previousResponder = owner.nextResponder;
             controller.nextResponder = owner.nextResponder;
@@ -83,16 +141,33 @@ int32_t skylis_quicklook_show(void *viewAddress, const char *path) {
         }
         activeController.item = url;
         QLPreviewPanel *panel = [QLPreviewPanel sharedPreviewPanel];
-        [panel updateController];
-        if (panel.currentController != activeController || panel.dataSource != activeController) {
+        BOOL wasVisible = panel.isVisible;
+        BOOL alreadyControlling = controllerOwnsPanel(panel, activeController);
+        if (alreadyControlling) {
+            [panel updateController];
+        } else {
+            if (!canTakePreviewPanelControl(owner, activeController, panel)) {
+                closeActive();
+                return -3;
+            }
+            // QLPreviewPanel only walks the responder chain and calls
+            // beginPreviewPanelControl: once the panel is ordered on screen.
+            [panel makeKeyAndOrderFront:nil];
+        }
+        if (!controllerOwnsPanel(panel, activeController)) {
             // Do not assign outside beginPreviewPanelControl: that would bypass
             // the system's responder-chain ownership and break other controllers.
+            if (!wasVisible && panel.isVisible && panel.currentController == nil) {
+                [panel orderOut:nil];
+            }
             closeActive();
             return -3;
         }
         [panel reloadData];
         panel.currentPreviewItemIndex = 0;
-        [panel makeKeyAndOrderFront:nil];
+        if (alreadyControlling) {
+            [panel makeKeyAndOrderFront:nil];
+        }
         return 0;
     } @catch (NSException *exception) {
         (void)exception;
@@ -110,7 +185,7 @@ int32_t skylis_quicklook_update(void *viewAddress, const char *path) {
         if (!activeController || activeController.viewAddress != viewAddress ||
             ![QLPreviewPanel sharedPreviewPanelExists]) return 0;
         QLPreviewPanel *panel = [QLPreviewPanel sharedPreviewPanel];
-        if (!panel.isVisible || panel.currentController != activeController) {
+        if (!controllerOwnsPanel(panel, activeController)) {
             closeActive();
             return 0;
         }
@@ -139,7 +214,7 @@ int32_t skylis_quicklook_visible(void *viewAddress) {
     @try {
         if (activeController.viewAddress != viewAddress || ![QLPreviewPanel sharedPreviewPanelExists]) return 0;
         QLPreviewPanel *panel = [QLPreviewPanel sharedPreviewPanel];
-        return panel.isVisible && panel.currentController == activeController ? 1 : 0;
+        return controllerOwnsPanel(panel, activeController) ? 1 : 0;
     } @catch (NSException *exception) { (void)exception; return 0; }
 }
 
