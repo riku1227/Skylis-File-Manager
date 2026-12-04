@@ -27,16 +27,75 @@ pub enum WatchEvent {
     Unavailable(String),
 }
 
+/// Lightweight worker-exit barrier so callers (e.g. safe volume eject) can wait
+/// for background watchers/listings to release OS handles without a fixed sleep.
+pub struct CompletionGuard {
+    state: Arc<(Mutex<bool>, Condvar)>,
+}
+
+impl Drop for CompletionGuard {
+    fn drop(&mut self) {
+        let (done, wake) = &*self.state;
+        *done.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        wake.notify_all();
+    }
+}
+
+#[derive(Clone)]
+pub struct CompletionWaiter {
+    state: Arc<(Mutex<bool>, Condvar)>,
+}
+
+impl CompletionWaiter {
+    pub fn is_done(&self) -> bool {
+        *self.state.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn wait_until(&self, deadline: Instant) -> bool {
+        let (done, wake) = &*self.state;
+        let mut finished = done.lock().unwrap_or_else(|e| e.into_inner());
+        while !*finished {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return false;
+            };
+            if remaining.is_zero() {
+                return false;
+            }
+            finished = wake
+                .wait_timeout(finished, remaining)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+        true
+    }
+}
+
+pub fn completion_pair() -> (CompletionGuard, CompletionWaiter) {
+    let state = Arc::new((Mutex::new(false), Condvar::new()));
+    (
+        CompletionGuard {
+            state: state.clone(),
+        },
+        CompletionWaiter { state },
+    )
+}
+
 /// Dropping this handle only signals cancellation; native cleanup stays on its worker.
 /// Use a navigation-lifetime CancelToken, not the token replaced by each listing reload.
 pub struct WatchHandle {
     shared: Arc<Shared>,
+    finished: CompletionWaiter,
 }
 
 impl WatchHandle {
     pub fn cancel(&self) {
         self.shared.state.lock().unwrap().stopped = true;
         self.shared.wake.notify_one();
+    }
+
+    pub fn cancel_and_waiter(&self) -> CompletionWaiter {
+        self.cancel();
+        self.finished.clone()
     }
 }
 
@@ -58,16 +117,18 @@ pub fn watch(
     }
     let slot = WatchSlot::acquire()?;
     let shared = Arc::new(Shared::default());
+    let (guard, finished) = completion_pair();
     let (sender, receiver) = async_channel::bounded(1);
     let worker_shared = shared.clone();
     std::thread::Builder::new()
         .name("directory-watch".into())
         .spawn(move || {
+            let _guard = guard;
             let _slot = slot;
             run(path, cancel, worker_shared, sender);
         })
         .map_err(|error| format!("自動更新を開始できません。F5で更新してください: {error}"))?;
-    Ok((WatchHandle { shared }, receiver))
+    Ok((WatchHandle { shared, finished }, receiver))
 }
 
 struct WatchSlot;
@@ -191,7 +252,23 @@ fn check_local_drive(path: &Path) -> Result<(), String> {
             }
         }
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        use std::{ffi::CString, os::unix::ffi::OsStrExt};
+        if let Ok(cpath) = CString::new(path.as_os_str().as_bytes()) {
+            let mut stats = std::mem::MaybeUninit::<libc::statfs>::uninit();
+            // SAFETY: valid C path and writable output; initialized only on success.
+            if unsafe { libc::statfs(cpath.as_ptr(), stats.as_mut_ptr()) } == 0 {
+                let stats = unsafe { stats.assume_init() };
+                // Network mounts (SMB/NFS/AFP) lack MNT_LOCAL and do not emit reliable
+                // remote FSEvents notifications. Local external USB/SSD drives keep MNT_LOCAL.
+                if stats.f_flags & (libc::MNT_LOCAL as u32) == 0 {
+                    return Err("ネットワークドライブはF5で更新してください".into());
+                }
+            }
+        }
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     let _ = path;
     Ok(())
 }
@@ -315,6 +392,7 @@ mod tests {
         assert!(shared.state.lock().unwrap().pending.is_some());
         let handle = WatchHandle {
             shared: shared.clone(),
+            finished: completion_pair().1,
         };
         drop(handle);
         let (sender, receiver) = async_channel::bounded(1);
@@ -327,6 +405,7 @@ mod tests {
         let shared = Arc::new(Shared::default());
         let handle = WatchHandle {
             shared: shared.clone(),
+            finished: completion_pair().1,
         };
         let (sender, receiver) = async_channel::bounded(1);
         sender.try_send(WatchEvent::Changed).unwrap();

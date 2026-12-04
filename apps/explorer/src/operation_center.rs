@@ -683,6 +683,7 @@ struct ArchiveCommand {
 
 enum WorkerEvent {
     Progress,
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
     Prompt(PromptKind, Sender<PromptResponse>),
     #[cfg(windows)]
     Owner(Vec<WindowId>, Sender<Option<transfer::NativeOwner>>),
@@ -784,6 +785,7 @@ impl JobWorker {
             .add(issue);
     }
 
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
     pub fn prompt(&mut self, kind: PromptKind) -> Option<PromptResponse> {
         if let Some(newest) = self.latest_progress() {
             let mut state = self.progress.lock().unwrap_or_else(|err| err.into_inner());
@@ -808,6 +810,7 @@ impl JobWorker {
 struct CancelToken {
     core: explorer_core::CancelToken,
     signal: Sender<()>,
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
     cancelled: Receiver<()>,
 }
 
@@ -826,6 +829,7 @@ impl CancelToken {
         self.signal.close();
     }
 
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
     async fn until_cancelled<T>(&self, task: impl Future<Output = T>) -> Option<T> {
         use std::task::Poll;
         let mut task = std::pin::pin!(task);

@@ -53,7 +53,7 @@ impl FolderView {
         for place in self
             .pinned
             .iter()
-            .chain(self.drives.iter())
+            .chain(self.drives.iter().map(|d| &d.place))
             .chain(self.favorites.iter())
             .filter(|place| {
                 place.label.to_lowercase().contains(&query)
@@ -96,7 +96,7 @@ impl FolderView {
             let mut cards = div().flex().flex_wrap().gap(px(12.));
             let mut count = 0;
             for (index, place) in places.iter().enumerate() {
-                let drive = place.icon == platform::PlaceIcon::Drive;
+                let drive = place.icon.is_drive();
                 let pinned = self.is_pinned(&place.path);
                 if (section == 0 && !pinned)
                     || (section == 1 && (!drive || pinned))
@@ -118,7 +118,7 @@ impl FolderView {
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .child(if place.icon == platform::PlaceIcon::Home {
                                 "ユーザーフォルダー".into()
-                            } else if drive {
+                            } else if drive && cfg!(windows) {
                                 format!("ドライブ ({})", place.label)
                             } else {
                                 place.label.clone()

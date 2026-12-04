@@ -1,12 +1,15 @@
 //! Optional per-user folder association. Registry access runs on a worker or in the headless restore command.
 //! Each changed value has a durable journal; unrelated later changes are preserved.
+#[cfg(any(windows, test))]
 use std::path::Path;
 
+#[cfg(any(windows, test))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Value {
     kind: u32,
     data: Vec<u8>,
 }
+#[cfg(any(windows, test))]
 impl Value {
     fn string(text: &str) -> Self {
         Self {
@@ -19,12 +22,14 @@ impl Value {
         }
     }
 }
+#[cfg(any(windows, test))]
 #[derive(Clone)]
 struct Change {
     key: String,
     name: &'static str,
     value: Value,
 }
+#[cfg(any(windows, test))]
 fn plan(exe: &Path) -> Result<Vec<Change>, String> {
     let exe = exe.to_str().ok_or("実行ファイルのパスを登録できません")?;
     if !Path::new(exe).is_absolute() || exe.len() > 8192 || exe.contains(['"', '\0', '\r', '\n']) {
@@ -51,6 +56,7 @@ fn plan(exe: &Path) -> Result<Vec<Change>, String> {
     Ok(changes)
 }
 
+#[cfg(any(windows, test))]
 trait Registry {
     fn read(&self, key: &str, name: &str) -> Result<Option<Value>, String>;
     fn write(&self, key: &str, name: &str, value: Option<&Value>) -> Result<(), String>;
@@ -60,9 +66,13 @@ trait Registry {
     /// Never recursively deletes or removes a key containing any values/subkeys.
     fn delete_empty_key(&self, key: &str) -> Result<bool, String>;
 }
+#[cfg(any(windows, test))]
 const JOURNAL: &str = "Software\\Skylis\\FolderIntegrationBackupV1";
+#[cfg(any(windows, test))]
 const WIN_E_JOURNAL: &str = "Software\\Skylis\\WinEIntegrationBackupV1";
+#[cfg(any(windows, test))]
 const SWITCH_JOURNAL: &str = "Software\\Skylis\\SwitchIntegrationBackupV1";
+#[cfg(any(windows, test))]
 pub const SWITCH_CLSID: &str = "{8459D65F-75C4-4AA0-B873-147A17E12C60}";
 
 #[derive(Clone, Copy, Debug)]
@@ -74,6 +84,7 @@ pub enum Integration {
 
 // V1's value and key indices are persisted. Keep plan() and its key order frozen.
 // New registrations have their own journal, including when upgrading an enabled V1.
+#[cfg(any(windows, test))]
 fn capability_plan(kind: Integration, exe: &Path) -> Result<Vec<Change>, String> {
     let base = plan(exe)?;
     if matches!(kind, Integration::Folders) {
@@ -125,6 +136,7 @@ fn capability_plan(kind: Integration, exe: &Path) -> Result<Vec<Change>, String>
     ])
 }
 
+#[cfg(any(windows, test))]
 fn journal(kind: Integration) -> &'static str {
     match kind {
         Integration::Folders => JOURNAL,
@@ -132,10 +144,12 @@ fn journal(kind: Integration) -> &'static str {
         Integration::Switch => SWITCH_JOURNAL,
     }
 }
+#[cfg(any(windows, test))]
 struct ScopedRegistry<'a, R> {
     registry: &'a R,
     journal: &'static str,
 }
+#[cfg(any(windows, test))]
 impl<R: Registry> Registry for ScopedRegistry<'_, R> {
     fn read(&self, key: &str, name: &str) -> Result<Option<Value>, String> {
         self.registry
@@ -155,10 +169,14 @@ impl<R: Registry> Registry for ScopedRegistry<'_, R> {
         self.registry.delete_empty_key(key)
     }
 }
+#[cfg(any(windows, test))]
 const KEY_PREEXISTING: u8 = 0;
+#[cfg(any(windows, test))]
 const KEY_PENDING: u8 = 1;
+#[cfg(any(windows, test))]
 const KEY_CREATED: u8 = 2;
 
+#[cfg(any(windows, test))]
 fn key_paths(changes: &[Change]) -> Vec<String> {
     let mut keys = Vec::new();
     for change in changes {
@@ -175,18 +193,21 @@ fn key_paths(changes: &[Change]) -> Vec<String> {
     }
     keys
 }
+#[cfg(any(windows, test))]
 fn key_record(state: u8) -> Value {
     Value {
         kind: 3,
         data: vec![state],
     }
 }
+#[cfg(any(windows, test))]
 fn key_state(value: &Value) -> Result<u8, String> {
     match value.data.as_slice() {
         [state @ (KEY_PREEXISTING | KEY_PENDING | KEY_CREATED)] if value.kind == 3 => Ok(*state),
         _ => Err("フォルダー連携のキー復元情報が壊れています".into()),
     }
 }
+#[cfg(any(windows, test))]
 fn prepare_keys(registry: &impl Registry, changes: &[Change]) -> Result<(), String> {
     for (i, key) in key_paths(changes).iter().enumerate() {
         let name = format!("key:{i}");
@@ -218,6 +239,7 @@ fn prepare_keys(registry: &impl Registry, changes: &[Change]) -> Result<(), Stri
     }
     Ok(())
 }
+#[cfg(any(windows, test))]
 fn restore_keys(registry: &impl Registry, changes: &[Change]) -> Result<bool, String> {
     let mut complete = true;
     for (i, key) in key_paths(changes).iter().enumerate().rev() {
@@ -240,6 +262,7 @@ fn restore_keys(registry: &impl Registry, changes: &[Change]) -> Result<bool, St
     Ok(complete)
 }
 
+#[cfg(any(windows, test))]
 fn pack(previous: Option<&Value>, installed: &Value) -> Value {
     let mut data = Vec::new();
     for value in [previous, Some(installed)] {
@@ -251,6 +274,7 @@ fn pack(previous: Option<&Value>, installed: &Value) -> Value {
     }
     Value { kind: 3, data }
 }
+#[cfg(any(windows, test))]
 fn unpack(value: &Value) -> Result<(Option<Value>, Value), String> {
     let mut bytes = value.data.as_slice();
     let mut next = || -> Option<Option<Value>> {
@@ -274,6 +298,7 @@ fn unpack(value: &Value) -> Result<(Option<Value>, Value), String> {
     }
 }
 
+#[cfg(any(windows, test))]
 fn restore(registry: &impl Registry, changes: &[Change]) -> Result<(), String> {
     let mut conflict = false;
     for (i, change) in changes.iter().enumerate().rev() {
@@ -299,6 +324,7 @@ fn restore(registry: &impl Registry, changes: &[Change]) -> Result<(), String> {
     }
 }
 
+#[cfg(any(windows, test))]
 fn install(registry: &impl Registry, changes: &[Change]) -> Result<(), String> {
     // Preflight every value before changing anything, including unfinished prior runs.
     for (i, change) in changes.iter().enumerate() {
@@ -349,6 +375,7 @@ pub struct CapabilityStatus {
     pub can_restore: bool,
 }
 
+#[cfg(any(windows, test))]
 fn plan_status(registry: &impl Registry, changes: &[Change]) -> Result<CapabilityStatus, String> {
     let mut status = CapabilityStatus {
         enabled: true,

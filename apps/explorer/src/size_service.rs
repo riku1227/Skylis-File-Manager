@@ -211,10 +211,9 @@ fn automatic_allowed(path: &Path) -> bool {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod tests {
     use super::*;
-    #[cfg(windows)]
     #[test]
     fn automatic_sizes_never_probe_unc_or_relative_paths() {
         for path in [

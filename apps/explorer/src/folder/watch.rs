@@ -20,9 +20,27 @@ pub(super) struct WatchState {
     dirty: bool,
     refresh_cancel: CancelToken,
     refresh_task: Option<Task<()>>,
+    refresh_finished: Option<crate::directory_watch::CompletionWaiter>,
     completed: Option<Result<Snapshot, std::io::Error>>,
     last_error_notice: Option<String>,
     retry: Option<Task<()>>,
+}
+
+impl WatchState {
+    pub(super) fn cancel_and_collect_waiters(
+        &mut self,
+    ) -> Vec<crate::directory_watch::CompletionWaiter> {
+        let mut waiters = Vec::new();
+        self.navigation.cancel();
+        self.refresh_cancel.cancel();
+        if let Some(handle) = self.handle.take() {
+            waiters.push(handle.cancel_and_waiter());
+        }
+        if let Some(waiter) = self.refresh_finished.take() {
+            waiters.push(waiter);
+        }
+        waiters
+    }
 }
 
 impl Drop for WatchState {
@@ -88,6 +106,11 @@ impl FolderView {
         self.watch_state.retry = None;
         if self.watch_state.path.as_deref() == path {
             return;
+        }
+        if let Some(old_path) = self.watch_state.path.clone() {
+            for waiter in self.watch_state.cancel_and_collect_waiters() {
+                self.track_volume_worker(old_path.clone(), waiter);
+            }
         }
         self.watch_state = WatchState::default();
         self.watch_state.path = path.map(Path::to_path_buf);
@@ -200,9 +223,11 @@ impl FolderView {
         let path = self.watch_state.path.clone().unwrap();
         let sort = self.sort;
         let (sender, receiver) = async_channel::bounded(1);
+        let (refresh_guard, refresh_waiter) = crate::directory_watch::completion_pair();
         let worker = std::thread::Builder::new()
             .name("refresh-directory".into())
             .spawn(move || {
+                let _guard = refresh_guard;
                 let _slot = slot;
                 let result = collect_snapshot(&path, sort, &worker_token);
                 if !worker_token.is_cancelled() {
@@ -214,6 +239,11 @@ impl FolderView {
             cx.notify();
             return;
         }
+        self.track_volume_worker(
+            self.watch_state.path.clone().unwrap(),
+            refresh_waiter.clone(),
+        );
+        self.watch_state.refresh_finished = Some(refresh_waiter);
         self.watch_state.refresh_task = Some(cx.spawn(async move |view, cx| {
             let result = receiver
                 .recv()
@@ -224,6 +254,7 @@ impl FolderView {
                     return;
                 }
                 view.watch_state.refresh_task = None;
+                view.watch_state.refresh_finished = None;
                 view.watch_state.completed = Some(result);
                 view.flush_directory_refresh(cx);
             });
@@ -414,11 +445,12 @@ mod tests {
                 ));
                 view.loading = true;
                 let obsolete = view.cancel.clone();
+                let before_refresh = view.volumes.read(cx).refresh_requests();
                 view.refresh(&Refresh, window, cx);
                 assert!(obsolete.is_cancelled());
                 assert!(!view.cancel.is_cancelled());
                 assert!(view.loading);
-                assert!(view._drive_task.is_some());
+                assert!(view.volumes.read(cx).refresh_requests() > before_refresh);
             })
             .unwrap();
     }

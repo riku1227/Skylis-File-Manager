@@ -12,6 +12,7 @@ mod folder;
 mod folder_integration;
 mod launch_request;
 mod macos_permissions;
+mod macos_volumes;
 mod motion;
 mod motion_preferences;
 mod name_search;
@@ -112,6 +113,7 @@ fn main() {
         .with_assets(assets::Assets)
         .run(move |cx: &mut App| {
             motion_preferences::init(cx);
+            macos_volumes::init(cx);
             let preferences = cx.new(|cx| settings::Preferences::new(preferences, cx));
             cx.set_global(settings::SharedPreferences(preferences));
             let startup = previous.0.startup(

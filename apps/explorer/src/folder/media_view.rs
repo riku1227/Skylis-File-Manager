@@ -18,6 +18,10 @@ impl FolderView {
         if self.is_archive() || self.input_focused(w, cx) {
             return;
         }
+        #[cfg(target_os = "macos")]
+        if self.preview_open && !crate::media::quicklook::is_visible(w) {
+            self.close_preview(cx);
+        }
         if self.preview_open {
             #[cfg(target_os = "macos")]
             let _ = crate::media::quicklook::close(w);

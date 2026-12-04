@@ -32,7 +32,6 @@ mod tests {
                     .join(format!("skylis-editor-model-{}", std::process::id()));
                 let target = directory.join("original.txt");
                 view.history = History::new(Location::Folder(directory.clone()));
-                view._drive_task = None;
                 view._wsl_task = None;
                 view.grouped = false;
                 view.pane = false;
@@ -181,7 +180,6 @@ mod tests {
         window
             .update(cx, |view, window, cx| {
                 window.activate_window();
-                view._drive_task = None;
                 view._wsl_task = None;
                 view.navigate(Location::Folder(directory.clone()), window, cx);
             })
