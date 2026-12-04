@@ -113,13 +113,24 @@ The existing bounded pending queue, image cache and fallback flow apply.
 See Apple's [thread-safety guidance](https://developer.apple.com/library/archive/documentation/Cocoa/Conceptual/Multithreading/ThreadSafetySummary/ThreadSafetySummary.html)
 for NSImage and per-thread graphics contexts/autorelease pools.
 
-The existing asynchronous capacity service now uses macOS `statfs`, with checked
-64-bit multiplication and available-to-user `f_bavail` bytes. It queries `/` and
-the home volume for the home cards; it does not enumerate mounted volumes.
-APFS volumes share container free space, so root and home can have the same
-available bytes. Finder's purgeable-space estimates can differ from `df`/`statfs`.
-Invalid paths preserve OS errors; embedded NUL is rejected. Other unsupported
-platforms keep reporting unavailable capacity.
+The existing asynchronous capacity service uses macOS `statfs`, with checked
+64-bit multiplication and available-to-user `f_bavail` bytes. Mounted volumes
+and their cached capacities are enumerated by a single shared, coalesced worker
+via non-blocking `getfsstat(..., MNT_NOWAIT)`, excluding `MNT_DONTBROWSE`,
+non-root `MNT_SNAPSHOT`, and virtual system filesystems so external USB/SSD
+drives, disk images, secondary internal volumes, and mounted network shares
+appear in the sidebar and Home with capacity bars. Eject eligibility is queried
+separately (`NSURLVolumeIsInternalKey`, `IsRemovableKey`, `IsEjectableKey` for
+local non-root volumes; network shares are unmountable directly), keeping
+secondary internal APFS volumes non-ejectable. `NSWorkspace` mount/unmount/rename
+notifications trigger a coalesced re-scan, diff mount IDs (`f_fsid`) to evacuate
+tabs on removed/replaced volumes, rebase tabs on renamed volumes, and safe eject
+waits for active watcher/listing handles and re-verifies the mount ID before
+calling `unmountAndEjectDeviceAtURL:`. APFS volumes share container free space,
+so root and home can have the same available bytes. Finder's purgeable-space
+estimates can differ from `df`/`statfs`. Invalid paths preserve OS errors;
+embedded NUL is rejected. Other unsupported platforms keep reporting unavailable
+capacity.
 
 ## Verification record
 

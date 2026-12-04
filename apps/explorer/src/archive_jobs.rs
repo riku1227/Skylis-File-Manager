@@ -17,6 +17,7 @@ struct InspectRequest {
     cancel: CancelToken,
     cached: Option<Arc<ArchiveIndex>>,
     result: async_channel::Sender<InspectionResult>,
+    _done: crate::directory_watch::CompletionGuard,
 }
 struct Inspections {
     pending: Mutex<VecDeque<InspectRequest>>,
@@ -30,7 +31,13 @@ pub(crate) fn inspect_async(
     path: PathBuf,
     cancel: CancelToken,
     cached: Option<Arc<ArchiveIndex>>,
-) -> Result<async_channel::Receiver<InspectionResult>, String> {
+) -> Result<
+    (
+        async_channel::Receiver<InspectionResult>,
+        crate::directory_watch::CompletionWaiter,
+    ),
+    String,
+> {
     static SERVICE: OnceLock<Arc<Inspections>> = OnceLock::new();
     let service = SERVICE.get_or_init(|| {
         // Availability is set before publishing the service through OnceLock.
@@ -71,14 +78,16 @@ pub(crate) fn inspect_async(
         return Err("圧縮ファイルの読み込み待機数が上限（8件）に達しています".into());
     }
     let (result, receiver) = async_channel::bounded(1);
+    let (done_guard, done_waiter) = crate::directory_watch::completion_pair();
     queue.push_back(InspectRequest {
         path,
         cancel,
         cached,
         result,
+        _done: done_guard,
     });
     service.wake.notify_one();
-    Ok(receiver)
+    Ok((receiver, done_waiter))
 }
 
 impl Inspections {
@@ -162,6 +171,7 @@ mod tests {
             cancel: cancel.clone(),
             cached: Some(cached.clone()),
             result: sender,
+            _done: crate::directory_watch::completion_pair().0,
         };
         assert!(Arc::ptr_eq(&cached, &inspect_request(&request).unwrap()));
         std::fs::write(&output, b"corrupt archive with a different length").unwrap();

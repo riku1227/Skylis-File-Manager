@@ -21,6 +21,11 @@ impl<T: Clone + PartialEq> History<T> {
         &self.current
     }
 
+    /// 現在の場所をそのまま差し替える（ボリューム改名時など）
+    pub fn replace_current(&mut self, to: T) {
+        self.current = to;
+    }
+
     /// 新しい場所へ移動。`selected` は今の場所で選んでいた項目名。
     pub fn push(&mut self, to: T, selected: Option<String>) {
         if to == self.current {

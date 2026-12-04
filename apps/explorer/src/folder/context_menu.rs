@@ -8,6 +8,9 @@ pub(super) struct ContextMenu {
     item: Option<usize>,
     target: Option<PathBuf>,
     place: Option<Location>,
+    /// Volume mount ID captured when the place context menu opened so a medium swap
+    /// while the menu is open can never eject the newly mounted volume.
+    place_volume_id: Option<platform::VolumeId>,
     active: usize,
 }
 #[derive(Clone, Copy)]
@@ -36,6 +39,7 @@ pub(super) enum Command {
     Reveal,
     Share,
     Services,
+    Eject,
 }
 
 pub(crate) fn bind_keys(cx: &mut App) {
@@ -69,6 +73,20 @@ impl FolderView {
             .is_some_and(|menu| menu.place.is_some())
     }
 
+    pub(super) fn place_menu_volume_changed(&self) -> bool {
+        let Some(menu) = self.context_menu.as_ref() else {
+            return false;
+        };
+        let (Some(Location::Folder(path)), Some(expected_id)) = (&menu.place, menu.place_volume_id)
+        else {
+            return false;
+        };
+        !self
+            .drives
+            .iter()
+            .any(|drive| drive.place.path == *path && drive.volume_id == Some(expected_id))
+    }
+
     pub(super) fn place_menu_target(
         target: gpui::Stateful<gpui::Div>,
         location: Location,
@@ -81,11 +99,20 @@ impl FolderView {
                 view.close_display_settings(cx);
                 view.close_search_filters(cx);
                 view.cancel_scroll_motion();
+                let place_volume_id = match &location {
+                    Location::Folder(path) => view
+                        .drives
+                        .iter()
+                        .find(|drive| drive.place.path == *path)
+                        .and_then(|drive| drive.volume_id),
+                    _ => None,
+                };
                 view.context_menu = Some(ContextMenu {
                     position: event.position,
                     item: None,
                     target: None,
                     place: Some(location.clone()),
+                    place_volume_id,
                     active: 0,
                 });
                 w.focus(&view.menu_focus, cx);
@@ -167,6 +194,7 @@ impl FolderView {
             target: item.map(|ix| self.entries[self.visible[ix]].path.clone()),
             item,
             place: None,
+            place_volume_id: None,
             active: 0,
         });
         if event.modifiers.shift && cfg!(windows) && self.path().is_some() {
@@ -193,6 +221,7 @@ impl FolderView {
             target: self.selected_entry().map(|e| e.path.clone()),
             item: self.selected,
             place: None,
+            place_volume_id: None,
             active: 0,
         });
         window.focus(&self.menu_focus, cx);
@@ -216,12 +245,31 @@ impl FolderView {
             .clamp(px(8.), bounds.size.height.max(px(8.)));
         bounds.origin + gpui::point(px(24.), y)
     }
+    fn is_ejectable_place(
+        &self,
+        location: &Location,
+        expected_id: Option<platform::VolumeId>,
+    ) -> bool {
+        cfg!(target_os = "macos")
+            && matches!(location, Location::Folder(path) if self.drives.iter().any(|drive| {
+                drive.place.path == *path && drive.ejectable && drive.volume_id == expected_id
+            }))
+    }
+
     pub(super) fn menu_commands(&self) -> Vec<(&'static str, Command)> {
         if self.place_context_menu_open() {
-            return vec![
+            let mut commands = vec![
                 ("新しいタブで開く", Command::NewTab),
                 ("新しいウィンドウで開く", Command::NewWindow),
             ];
+            if self.context_menu.as_ref().is_some_and(|menu| {
+                menu.place
+                    .as_ref()
+                    .is_some_and(|location| self.is_ejectable_place(location, menu.place_volume_id))
+            }) {
+                commands.push(("取り出し", Command::Eject));
+            }
+            return commands;
         }
         let mut commands = Vec::new();
         let item = self.context_menu.as_ref().is_some_and(|m| m.item.is_some());
@@ -318,11 +366,35 @@ impl FolderView {
         commands
     }
     fn execute_menu(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(location) = self
+        if let Some((location, expected_id)) = self
             .context_menu
             .as_ref()
-            .and_then(|menu| menu.place.clone())
+            .and_then(|menu| menu.place.clone().map(|loc| (loc, menu.place_volume_id)))
         {
+            if matches!(command, Command::Eject) {
+                if !self.is_ejectable_place(&location, expected_id) {
+                    self.context_menu = None;
+                    window.focus(&self.focus, cx);
+                    self.notice = Some(
+                        "同じ場所に別のボリュームが接続されたため、取り出しを中止しました".into(),
+                    );
+                    cx.notify();
+                    return;
+                }
+                let Location::Folder(path) = location else {
+                    return;
+                };
+                let label = self
+                    .drives
+                    .iter()
+                    .find(|drive| drive.place.path == path && drive.volume_id == expected_id)
+                    .map(|drive| drive.place.label.clone())
+                    .unwrap_or_else(|| path.display().to_string());
+                self.context_menu = None;
+                window.focus(&self.focus, cx);
+                self.eject_volume(path, label, expected_id, cx);
+                return;
+            }
             let event = match command {
                 Command::NewTab => FolderEvent::OpenInTab(location),
                 Command::NewWindow => FolderEvent::OpenInWindow(location),
@@ -438,6 +510,7 @@ impl FolderView {
                 self.copy_path_list(&paths, cx);
             }
             Command::Refresh => self.refresh(&Refresh, window, cx),
+            Command::Eject => (),
             Command::Shell => {
                 let Some(path) = path else {
                     return;
@@ -694,11 +767,11 @@ mod tests {
                     path: favorite.clone(),
                     icon: platform::PlaceIcon::Documents,
                 }];
-                view.drives = vec![Place {
+                view.drives = vec![platform::MountedDrive::fixed(Place {
                     label: "Test drive".into(),
                     path: drive.clone(),
                     icon: platform::PlaceIcon::Drive,
-                }];
+                })];
                 view.wsl = vec![distro.clone()];
                 cx.notify();
                 cx.subscribe(
@@ -765,6 +838,136 @@ mod tests {
                 })
                 .unwrap();
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[gpui::test]
+    fn external_drive_offers_eject_in_place_context_menu_on_macos(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            cx.set_reduce_motion(true);
+            bind_keys(cx);
+        });
+        let window = super::super::tests::workflow_window(cx);
+        let root = PathBuf::from("/");
+        let external = PathBuf::from("/Volumes/FixtureExternal");
+        window
+            .update(cx, |view, _, cx| {
+                view.history = History::new(Location::Home);
+                view.pinned.clear();
+                view.favorites.clear();
+                view.drives = vec![
+                    platform::MountedDrive {
+                        place: Place {
+                            label: "Macintosh HD".into(),
+                            path: root.clone(),
+                            icon: platform::PlaceIcon::Drive,
+                        },
+                        volume_id: Some(platform::VolumeId(1)),
+                        ejectable: false,
+                    },
+                    platform::MountedDrive {
+                        place: Place {
+                            label: "InternalData".into(),
+                            path: PathBuf::from("/Volumes/InternalData"),
+                            icon: platform::PlaceIcon::Drive,
+                        },
+                        volume_id: Some(platform::VolumeId(2)),
+                        ejectable: false,
+                    },
+                    platform::MountedDrive {
+                        place: Place {
+                            label: "FixtureExternal".into(),
+                            path: external.clone(),
+                            icon: platform::PlaceIcon::ExternalDrive,
+                        },
+                        volume_id: Some(platform::VolumeId(3)),
+                        ejectable: true,
+                    },
+                ];
+                cx.notify();
+            })
+            .unwrap();
+        let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.simulate_resize(gpui::size(px(1200.), px(680.)));
+        let right_click = |visual: &mut gpui::VisualTestContext, selector| {
+            visual.update(|w, cx| w.draw(cx).clear(cx));
+            let target = visual.debug_bounds(selector).unwrap().center();
+            visual.simulate_mouse_down(target, MouseButton::Right, gpui::Modifiers::none());
+            visual.simulate_mouse_up(target, MouseButton::Right, gpui::Modifiers::none());
+        };
+
+        for selector in ["sidebar-drive-0", "sidebar-drive-1"] {
+            right_click(&mut visual, selector);
+            window
+                .read_with(&visual, |view, _| {
+                    let labels: Vec<_> = view.menu_commands().into_iter().map(|(l, _)| l).collect();
+                    assert_eq!(
+                        labels,
+                        ["新しいタブで開く", "新しいウィンドウで開く"],
+                        "non-ejectable drive {selector} must not offer eject"
+                    );
+                })
+                .unwrap();
+            visual.simulate_keystrokes("escape");
+        }
+
+        for selector in ["sidebar-drive-2", "home-card-2"] {
+            right_click(&mut visual, selector);
+            window
+                .read_with(&visual, |view, _| {
+                    let labels: Vec<_> = view.menu_commands().into_iter().map(|(l, _)| l).collect();
+                    assert_eq!(
+                        labels,
+                        ["新しいタブで開く", "新しいウィンドウで開く", "取り出し"],
+                        "selector={selector}, menu_place={:?}",
+                        view.context_menu.as_ref().and_then(|m| m.place.as_ref())
+                    );
+                })
+                .unwrap();
+            visual.simulate_keystrokes("escape");
+        }
+
+        // Swapping the medium at the same path while the menu is open must reject eject.
+        right_click(&mut visual, "home-card-2");
+        window
+            .update(&mut visual, |view, w, cx| {
+                // Swap VolumeId 3 -> 99 directly before executing Eject.
+                view.drives[2].volume_id = Some(platform::VolumeId(99));
+                view.execute_menu(Command::Eject, w, cx);
+                assert!(view.context_menu.is_none());
+                assert!(!view.volumes.read(cx).is_ejecting(&external));
+                assert_eq!(
+                    view.notice.as_deref(),
+                    Some("同じ場所に別のボリュームが接続されたため、取り出しを中止しました")
+                );
+            })
+            .unwrap();
+
+        // Snapshot update for a swapped medium also closes an open place menu immediately.
+        right_click(&mut visual, "home-card-2");
+        window
+            .update(&mut visual, |view, _, cx| {
+                assert!(view.place_context_menu_open());
+                let mut swapped = view.drives.clone();
+                swapped[2].volume_id = Some(platform::VolumeId(123));
+                view.volumes.update(cx, |m, cx| {
+                    m.apply_snapshot(
+                        crate::macos_volumes::VolumeSnapshot {
+                            drives: swapped,
+                            space: Some(HashMap::new()),
+                            renames: Vec::new(),
+                        },
+                        cx,
+                    );
+                });
+            })
+            .unwrap();
+        visual.run_until_parked();
+        window
+            .read_with(&visual, |view, _| {
+                assert!(view.context_menu.is_none());
+            })
+            .unwrap();
     }
 
     #[gpui::test]

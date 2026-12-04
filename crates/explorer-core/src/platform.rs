@@ -10,13 +10,42 @@ pub enum PlaceIcon {
     Downloads,
     Pictures,
     Drive,
+    ExternalDrive,
 }
 
-#[derive(Debug, Clone)]
+impl PlaceIcon {
+    pub fn is_drive(self) -> bool {
+        matches!(self, Self::Drive | Self::ExternalDrive)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Place {
     pub label: String,
     pub path: PathBuf,
     pub icon: PlaceIcon,
+}
+
+/// Stable OS mount identity used to detect volume unmount/replacement safely.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct VolumeId(pub u64);
+
+/// Mounted drive entry with explicit platform capabilities separated from display icon.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MountedDrive {
+    pub place: Place,
+    pub volume_id: Option<VolumeId>,
+    pub ejectable: bool,
+}
+
+impl MountedDrive {
+    pub fn fixed(place: Place) -> Self {
+        Self {
+            place,
+            volume_id: None,
+            ejectable: false,
+        }
+    }
 }
 
 /// 呼び出したユーザーのクォータを反映した容量（バイト）。
@@ -57,6 +86,10 @@ pub fn open_with_default_app(path: &Path) -> std::io::Result<()> {
 #[cfg(windows)]
 #[path = "platform/windows_photos.rs"]
 mod windows_photos;
+
+#[cfg(target_os = "macos")]
+#[path = "platform/macos_volumes.rs"]
+pub mod macos_volumes;
 
 /// Use the Photos viewer activation when Microsoft Photos owns the association.
 pub fn open_image_with_default_app(path: &Path) -> std::io::Result<()> {
@@ -246,6 +279,12 @@ mod imp {
         .collect()
     }
 
+    #[cfg(target_os = "macos")]
+    pub fn drives() -> Vec<Place> {
+        super::macos_volumes::drives()
+    }
+
+    #[cfg(not(target_os = "macos"))]
     pub fn drives() -> Vec<Place> {
         vec![Place {
             label: "/".into(),

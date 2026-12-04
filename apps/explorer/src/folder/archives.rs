@@ -30,7 +30,6 @@ mod tests {
                 window.activate_window();
                 let directory = std::env::temp_dir().join("skylis-archive-dialog-model");
                 view.history = History::new(Location::Folder(directory.clone()));
-                view._drive_task = None;
                 view._wsl_task = None;
                 view.open_archive_dialog(
                     Operation::Create {
@@ -203,12 +202,12 @@ impl FolderView {
 
     pub(super) fn load_archive(&mut self, source: PathBuf, prefix: String, cx: &mut Context<Self>) {
         let cancel = self.cancel.clone();
-        let receiver = match crate::archive_jobs::inspect_async(
-            source,
+        let (receiver, waiter) = match crate::archive_jobs::inspect_async(
+            source.clone(),
             cancel.clone(),
             self.archive_index.clone(),
         ) {
-            Ok(receiver) => receiver,
+            Ok(pair) => pair,
             Err(error) => {
                 self.loading = false;
                 self.error = Some(error);
@@ -216,6 +215,7 @@ impl FolderView {
                 return;
             }
         };
+        self.track_volume_worker(source, waiter);
         let sort = self.sort;
         self._listing = Some(cx.spawn(async move |view, cx| {
             let result = receiver
@@ -439,16 +439,20 @@ impl FolderView {
                 cached,
             } => {
                 let cancel = dialog.cancel.clone();
-                let receiver =
-                    match crate::archive_jobs::inspect_async(source, cancel.clone(), cached) {
-                        Ok(receiver) => receiver,
-                        Err(error) => {
-                            dialog.error = Some(error);
-                            cx.notify();
-                            return;
-                        }
-                    };
+                let (receiver, waiter) = match crate::archive_jobs::inspect_async(
+                    source.clone(),
+                    cancel.clone(),
+                    cached,
+                ) {
+                    Ok(pair) => pair,
+                    Err(error) => {
+                        dialog.error = Some(error);
+                        cx.notify();
+                        return;
+                    }
+                };
                 dialog.pending = true;
+                self.track_volume_worker(source, waiter);
                 cx.spawn(async move |view, cx| {
                     let result = receiver
                         .recv()

@@ -120,7 +120,9 @@ pub struct FolderView {
     address_pending: bool,
     address_generation: u64,
     _address_validation: Option<Task<()>>,
-    _drive_task: Option<Task<()>>,
+    volumes: Entity<crate::macos_volumes::VolumeMonitor>,
+    volume_snapshot_version: u64,
+    volume_seq: u64,
     _wsl_task: Option<Task<()>>,
     wsl: Vec<explorer_core::wsl::WslDistribution>,
     /// 現在のフォルダーの全項目（隠しファイル含む）、常にソート済み
@@ -151,12 +153,15 @@ pub struct FolderView {
     notice: Option<String>,
     cancel: CancelToken,
     _listing: Option<Task<()>>,
+    /// Tracks in-flight listing, watcher, refresh, and archive workers by target path
+    /// even after navigation so eject waits for all handles on that volume to close.
+    volume_workers: Vec<(PathBuf, crate::directory_watch::CompletionWaiter)>,
     watch_state: watch::WatchState,
     favorites: Vec<Place>,
     pinned: Vec<Place>,
     // Bounded by the settings pin limit; stable across paints and keyboard traversal.
     pin_remove_focus: Vec<FocusHandle>,
-    drives: Vec<Place>,
+    drives: Vec<platform::MountedDrive>,
     drive_space: HashMap<PathBuf, Option<DriveSpace>>,
     title_dirty: bool,
 }
@@ -343,6 +348,20 @@ impl FolderView {
         cx.observe(&media, |_, _, cx| cx.notify()).detach();
         let operations = crate::operation_center::init(cx);
         cx.observe(&operations, |_, _, cx| cx.notify()).detach();
+        let volumes = crate::macos_volumes::init(cx);
+        let (initial_drives, initial_space, volume_snapshot_version, volume_seq) = {
+            let monitor = volumes.read(cx);
+            (
+                monitor.drives.clone(),
+                monitor.drive_space.clone(),
+                monitor.snapshot_version,
+                monitor.latest_seq(),
+            )
+        };
+        cx.observe(&volumes, |this, volumes, cx| {
+            this.sync_volumes(&volumes, cx);
+        })
+        .detach();
         let mut this = Self {
             descendants: name_search::SearchState::new(!deferred),
             pending_select_path: None,
@@ -389,7 +408,9 @@ impl FolderView {
             address_pending: false,
             address_generation: 0,
             _address_validation: None,
-            _drive_task: None,
+            volumes,
+            volume_snapshot_version,
+            volume_seq,
             _wsl_task: None,
             wsl: Vec::new(),
             query: String::new(),
@@ -423,14 +444,15 @@ impl FolderView {
             notice: None,
             cancel: CancelToken::new(),
             _listing: None,
+            volume_workers: Vec::new(),
             watch_state: Default::default(),
             favorites: platform::favorite_places(),
             pinned,
             pin_remove_focus: (0..crate::settings_data::MAX_PINS)
                 .map(|_| cx.focus_handle())
                 .collect(),
-            drives: platform::drives(),
-            drive_space: HashMap::new(),
+            drives: initial_drives,
+            drive_space: initial_space,
             title_dirty: true,
         };
         this.attach_window(window, cx);
@@ -518,42 +540,252 @@ impl FolderView {
     }
 
     fn refresh_drives(&mut self, cx: &mut Context<Self>) {
-        self.drives = platform::drives();
-        self.drive_space.clear();
-        let paths: Vec<_> = self.drives.iter().map(|p| p.path.clone()).collect();
-        #[cfg(target_os = "macos")]
-        let paths = {
-            let mut paths = paths;
-            let home = platform::home_dir();
-            if !paths.contains(&home) {
-                paths.push(home);
-            }
-            paths
+        self.volumes
+            .update(cx, |monitor, cx| monitor.request_refresh(cx));
+    }
+
+    pub(super) fn track_volume_worker(
+        &mut self,
+        path: PathBuf,
+        waiter: crate::directory_watch::CompletionWaiter,
+    ) {
+        self.volume_workers.retain(|(_, w)| !w.is_done());
+        self.volume_workers.push((path, waiter));
+    }
+
+    /// Collect all still-running waiters on `volume` WITHOUT removing unfinished ones,
+    /// so retrying an eject after a timeout still waits for the same running workers.
+    fn collect_volume_waiters(
+        &mut self,
+        volume: &Path,
+    ) -> Vec<crate::directory_watch::CompletionWaiter> {
+        self.volume_workers.retain(|(_, w)| !w.is_done());
+        self.volume_workers
+            .iter()
+            .filter(|(path, _)| path.starts_with(volume))
+            .map(|(_, waiter)| waiter.clone())
+            .collect()
+    }
+
+    fn sync_volumes(
+        &mut self,
+        volumes: &Entity<crate::macos_volumes::VolumeMonitor>,
+        cx: &mut Context<Self>,
+    ) {
+        let (snapshot_version, latest_seq, transitions, truncated, snapshot_data) = {
+            let monitor = volumes.read(cx);
+            let (transitions, truncated) = monitor.transitions_since(self.volume_seq);
+            let data = (monitor.snapshot_version != self.volume_snapshot_version)
+                .then(|| (monitor.drives.clone(), monitor.drive_space.clone()));
+            (
+                monitor.snapshot_version,
+                monitor.latest_seq(),
+                transitions,
+                truncated,
+                data,
+            )
         };
-        let (tx, rx) = async_channel::bounded(paths.len().max(1));
-        let _ = std::thread::Builder::new()
-            .name("drive-space".into())
-            .spawn(move || {
-                for path in paths {
-                    let space = platform::drive_space(&path);
-                    if tx.send_blocking((path, space)).is_err() {
-                        break;
+
+        let previous_drives = snapshot_data
+            .as_ref()
+            .map(|_| self.drives.clone())
+            .unwrap_or_default();
+
+        if let Some((drives, space)) = snapshot_data {
+            enum HomeSelection {
+                RecycleBin,
+                Path(PathBuf),
+            }
+            let preserved = if self.is_home() {
+                self.selected.and_then(|ix| {
+                    if Some(ix) == self.recycle_bin_index() {
+                        Some(HomeSelection::RecycleBin)
+                    } else {
+                        self.home_places()
+                            .get(ix)
+                            .map(|place| HomeSelection::Path(place.path.clone()))
                     }
-                }
-            });
-        self._drive_task = Some(cx.spawn(async move |view, cx| {
-            while let Ok((path, space)) = rx.recv().await {
-                if view
-                    .update(cx, |view, cx| {
-                        view.drive_space.insert(path, space.ok());
-                        cx.notify();
-                    })
-                    .is_err()
-                {
-                    break;
+                })
+            } else {
+                None
+            };
+            self.drives = drives;
+            self.drive_space = space;
+            self.volume_snapshot_version = snapshot_version;
+            if let Some(target) = preserved {
+                self.selected = match target {
+                    HomeSelection::RecycleBin => self.recycle_bin_index(),
+                    HomeSelection::Path(path) => self
+                        .home_places()
+                        .iter()
+                        .position(|place| crate::settings_data::same_pin(&place.path, &path)),
+                };
+            }
+            // If a place context menu is open for a volume that disappeared or swapped ID, close it.
+            if self.place_menu_volume_changed() {
+                self.context_menu = None;
+            }
+        }
+
+        if truncated {
+            for transition in
+                crate::macos_volumes::reconcile_volumes(&previous_drives, &self.drives, &[])
+            {
+                self.handle_volume_transition(volumes, transition, cx);
+            }
+            for (_, transition) in transitions {
+                if matches!(
+                    transition,
+                    crate::macos_volumes::VolumeTransition::PreparingEject { .. }
+                ) {
+                    self.handle_volume_transition(volumes, transition, cx);
                 }
             }
-        }));
+            self.volume_seq = latest_seq;
+        } else {
+            for (seq, transition) in transitions {
+                self.volume_seq = seq;
+                self.handle_volume_transition(volumes, transition, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn location_on_volume(&self, volume: &Path) -> bool {
+        match self.history.current() {
+            Location::Home => false,
+            Location::Folder(path) => path.starts_with(volume),
+            Location::Archive { archive, .. } => archive.starts_with(volume),
+        }
+    }
+
+    fn leave_volume_to_home(
+        &mut self,
+        volume: &Path,
+        notice: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> Vec<crate::directory_watch::CompletionWaiter> {
+        let mut waiters = self.watch_state.cancel_and_collect_waiters();
+        let preserved = notice.or_else(|| self.notice.clone());
+        self.history.push(Location::Home, None);
+        self.load(Location::Home, None, cx);
+        self.notice = preserved;
+        waiters.extend(self.collect_volume_waiters(volume));
+        cx.notify();
+        waiters
+    }
+
+    fn rebase_renamed_volume(&mut self, old_root: &Path, new_root: &Path, cx: &mut Context<Self>) {
+        let rebased = match self.history.current() {
+            Location::Home => None,
+            Location::Folder(path) => path
+                .strip_prefix(old_root)
+                .ok()
+                .map(|rel| Location::Folder(new_root.join(rel))),
+            Location::Archive { archive, prefix } => {
+                archive
+                    .strip_prefix(old_root)
+                    .ok()
+                    .map(|rel| Location::Archive {
+                        archive: new_root.join(rel),
+                        prefix: prefix.clone(),
+                    })
+            }
+        };
+        let Some(next) = rebased else {
+            return;
+        };
+        let selected = self.selected_name();
+        self.history.replace_current(next.clone());
+        if !self.session_deferred {
+            self.load(next, selected, cx);
+        }
+        cx.notify();
+    }
+
+    fn handle_volume_transition(
+        &mut self,
+        volumes: &Entity<crate::macos_volumes::VolumeMonitor>,
+        transition: crate::macos_volumes::VolumeTransition,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::macos_volumes::VolumeTransition;
+        match transition {
+            VolumeTransition::PreparingEject { path, .. } => {
+                let mut waiters = if self.location_on_volume(&path) {
+                    self.leave_volume_to_home(&path, None, cx)
+                } else {
+                    self.collect_volume_waiters(&path)
+                };
+                waiters.retain(|w| !w.is_done());
+                if !waiters.is_empty() {
+                    volumes.update(cx, |monitor, _| {
+                        monitor.register_eject_waiters(&path, waiters);
+                    });
+                }
+            }
+            VolumeTransition::Unmounted { path, label, .. } => {
+                if self.location_on_volume(&path) {
+                    let _ = self.leave_volume_to_home(
+                        &path,
+                        Some(format!("「{label}」が取り出されました")),
+                        cx,
+                    );
+                }
+            }
+            VolumeTransition::Renamed { old_path, new_path } => {
+                self.rebase_renamed_volume(&old_path, &new_path, cx);
+            }
+        }
+    }
+
+    pub(super) fn eject_volume(
+        &mut self,
+        path: PathBuf,
+        label: String,
+        volume_id: Option<platform::VolumeId>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.volumes.update(cx, |monitor, cx| {
+            monitor.begin_eject(path.clone(), volume_id, cx)
+        }) {
+            return;
+        }
+        self.notice = Some(format!("{label} を取り出しています…"));
+        cx.notify();
+        let volumes = self.volumes.clone();
+        // Run after GPUI flushes `PreparingEject` observers on all tabs/windows so
+        // `take_eject_waiters` collects every active watcher and listing handle.
+        cx.spawn(async move |view, cx| {
+            let waiters = volumes.update(cx, |monitor, _| monitor.take_eject_waiters(&path));
+            let (tx, rx) = async_channel::bounded(1);
+            let worker_path = path.clone();
+            let spawned = std::thread::Builder::new()
+                .name("volume-eject".into())
+                .spawn(move || {
+                    let _ = tx.send_blocking(crate::macos_volumes::eject_with_verification(
+                        &worker_path,
+                        volume_id,
+                        waiters,
+                    ));
+                });
+            let result = match spawned {
+                Ok(_) => rx
+                    .recv()
+                    .await
+                    .unwrap_or_else(|_| Err("取り出し処理が中断されました".into())),
+                Err(error) => Err(error.to_string()),
+            };
+            let _ = volumes.update(cx, |monitor, cx| monitor.finish_eject(&path, cx));
+            let _ = view.update(cx, |view, cx| {
+                view.notice = Some(match result {
+                    Ok(()) => format!("{label} を取り出しました"),
+                    Err(error) => format!("{label} を取り出せませんでした: {error}"),
+                });
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     // ───────────── 読み込み ─────────────
@@ -667,17 +899,21 @@ impl FolderView {
         };
 
         let (tx, rx) = async_channel::bounded::<ListingEvent>(16);
+        let (listing_guard, listing_waiter) = crate::directory_watch::completion_pair();
         let token = self.cancel.clone();
+        let list_path = path.clone();
         let spawned = std::thread::Builder::new()
             .name("list-dir".into())
             .spawn(move || {
-                list_dir(&path, &token, |ev| tx.send_blocking(ev).is_ok());
+                let _guard = listing_guard;
+                list_dir(&list_path, &token, |ev| tx.send_blocking(ev).is_ok());
             });
         if let Err(e) = spawned {
             self.loading = false;
             self.error = Some(format!("列挙スレッドを起動できません: {e}"));
             return;
         }
+        self.track_volume_worker(path, listing_waiter);
 
         let listing_token = self.cancel.clone();
         self._listing = Some(cx.spawn(async move |this, cx| {
@@ -1479,6 +1715,7 @@ impl FolderView {
                 platform::PlaceIcon::Downloads => "icons/downloads.svg",
                 platform::PlaceIcon::Pictures => "icons/pictures.svg",
                 platform::PlaceIcon::Drive => "icons/drive.svg",
+                platform::PlaceIcon::ExternalDrive => "icons/external-drive.svg",
             };
             return svg()
                 .path(asset)
@@ -1790,10 +2027,11 @@ impl FolderView {
                     this.navigate(Location::Home, w, cx);
                 })),
         );
+        let drive_places: Vec<Place> = self.drives.iter().map(|d| d.place.clone()).collect();
         for (title, places) in [
             ("ピン留め", &self.pinned),
             ("よく使う場所", &self.favorites),
-            ("ストレージ", &self.drives),
+            ("ストレージ", &drive_places),
         ] {
             if places.is_empty() {
                 continue;
@@ -1819,21 +2057,72 @@ impl FolderView {
                 } else {
                     "fav"
                 };
+                let mounted_drive = drive.then(|| &self.drives[i]);
+                let ejectable =
+                    cfg!(target_os = "macos") && mounted_drive.is_some_and(|d| d.ejectable);
+                let ejecting = ejectable && self.volumes.read(cx).is_ejecting(&path);
+                let eject_path = path.clone();
+                let eject_label = place.label.clone();
+                let eject_volume_id = mounted_drive.and_then(|d| d.volume_id);
                 let space = self.drive_space.get(&path);
-                let mut label =
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .gap(px(5.))
-                        .child(div().truncate().child(
-                            if place.icon == platform::PlaceIcon::Home {
-                                "ユーザーフォルダー".to_string()
-                            } else {
-                                place.label.clone()
-                            },
-                        ));
+                let title_text = if place.icon == platform::PlaceIcon::Home {
+                    "ユーザーフォルダー".to_string()
+                } else {
+                    place.label.clone()
+                };
+                let mut label = div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(5.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(4.))
+                            .child(div().flex_1().min_w_0().truncate().child(title_text))
+                            .when(ejectable, |d| {
+                                d.child(
+                                    div()
+                                        .id(("eject-drive", i))
+                                        .debug_selector(move || format!("eject-drive-{i}"))
+                                        .size(px(20.))
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .rounded(px(4.))
+                                        .when(ejecting, |d| d.opacity(0.4))
+                                        .when(!ejecting, |d| {
+                                            d.hover(|s| s.bg(t.c("state.hover"))).cursor_pointer()
+                                        })
+                                        .child(
+                                            svg().path("icons/eject.svg").size(px(13.)).text_color(
+                                                t.c(if active {
+                                                    "nav.current.fg"
+                                                } else {
+                                                    "icon.default"
+                                                }),
+                                            ),
+                                        )
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation();
+                                        })
+                                        .on_click(cx.listener(move |this, _, w, cx| {
+                                            cx.stop_propagation();
+                                            w.focus(&this.focus, cx);
+                                            this.eject_volume(
+                                                eject_path.clone(),
+                                                eject_label.clone(),
+                                                eject_volume_id,
+                                                cx,
+                                            );
+                                        })),
+                                )
+                            }),
+                    );
                 if drive {
                     if let Some(Some(space)) = space {
                         let used = if space.total == 0 {

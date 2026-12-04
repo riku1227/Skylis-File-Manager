@@ -39,6 +39,8 @@ icons!(
     "downloads",
     "pictures",
     "drive",
+    "external-drive",
+    "eject",
     "eye",
     "activity",
     "folder-outline",

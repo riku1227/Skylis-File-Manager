@@ -940,7 +940,6 @@ pub(super) fn workflow_window(cx: &mut gpui::TestAppContext) -> gpui::WindowHand
             view.history = History::new(Location::Folder(
                 Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
             ));
-            view._drive_task = None;
             view._wsl_task = None;
             view.grouped = false;
             view.pane = false;
@@ -2577,5 +2576,420 @@ fn closed_popup_and_menu_fade_out_as_inert_ghosts(cx: &mut gpui::TestAppContext)
     assert!(visual.debug_bounds("context-menu").is_none());
     window
         .read_with(&visual, |v, _| assert!(!v.menu_presence.mounted()))
+        .unwrap();
+}
+
+#[gpui::test]
+fn external_drive_lifecycle_rename_unmount_and_home_selection_preservation(
+    cx: &mut gpui::TestAppContext,
+) {
+    use crate::macos_volumes::VolumeSnapshot;
+
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let window = workflow_window(cx);
+    let volume_path = |name: &str| {
+        #[cfg(windows)]
+        {
+            PathBuf::from(format!(r"E:\{name}"))
+        }
+        #[cfg(not(windows))]
+        {
+            PathBuf::from(format!("/Volumes/{name}"))
+        }
+    };
+    let root_path = {
+        #[cfg(windows)]
+        {
+            PathBuf::from(r"C:\")
+        }
+        #[cfg(not(windows))]
+        {
+            PathBuf::from("/")
+        }
+    };
+
+    let root_drive = platform::MountedDrive {
+        place: Place {
+            label: "Macintosh HD".into(),
+            path: root_path,
+            icon: platform::PlaceIcon::Drive,
+        },
+        volume_id: Some(platform::VolumeId(1)),
+        ejectable: false,
+    };
+    let internal_data = platform::MountedDrive {
+        place: Place {
+            label: "InternalData".into(),
+            path: volume_path("InternalData"),
+            icon: platform::PlaceIcon::Drive,
+        },
+        volume_id: Some(platform::VolumeId(2)),
+        ejectable: false,
+    };
+    let usb = volume_path("FixtureUSB");
+    let usb_drive = platform::MountedDrive {
+        place: Place {
+            label: "FixtureUSB".into(),
+            path: usb.clone(),
+            icon: platform::PlaceIcon::ExternalDrive,
+        },
+        volume_id: Some(platform::VolumeId(10)),
+        ejectable: true,
+    };
+    let usb_child = usb.join("Photos");
+    let sibling_usb = volume_path("FixtureUSB2").join("Docs");
+    let renamed_usb = volume_path("RenamedUSB");
+    let usb_archive = usb.join("backup.zip");
+
+    window
+        .update(cx, |view, _, cx| {
+            view.history = History::new(Location::Home);
+            view.pinned.clear();
+            view.favorites.clear();
+            view.volumes.update(cx, |m, cx| {
+                m.apply_snapshot(
+                    VolumeSnapshot {
+                        drives: vec![root_drive.clone(), internal_data.clone(), usb_drive.clone()],
+                        space: Some(HashMap::new()),
+                        renames: Vec::new(),
+                    },
+                    cx,
+                );
+            });
+        })
+        .unwrap();
+
+    let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+    visual.simulate_resize(gpui::size(px(1200.), px(680.)));
+    visual.run_until_parked();
+    visual.update(|w, cx| w.draw(cx).clear(cx));
+
+    // Only ejectable volumes show an eject button; root and secondary internal APFS do not.
+    assert!(visual.debug_bounds("eject-drive-0").is_none());
+    assert!(visual.debug_bounds("eject-drive-1").is_none());
+    #[cfg(target_os = "macos")]
+    assert!(visual.debug_bounds("eject-drive-2").is_some());
+
+    // Home selection follows the same target path when a drive is inserted before it.
+    let alpha_drive = platform::MountedDrive {
+        place: Place {
+            label: "AlphaUSB".into(),
+            path: volume_path("AlphaUSB"),
+            icon: platform::PlaceIcon::ExternalDrive,
+        },
+        volume_id: Some(platform::VolumeId(20)),
+        ejectable: true,
+    };
+    window
+        .update(&mut visual, |view, _, cx| {
+            view.query = "fixtureusb".into();
+            let filtered = view.home_places();
+            assert_eq!(filtered.len(), 1);
+            assert_eq!(filtered[0].path, usb);
+            view.query.clear();
+            view.selected = Some(2); // FixtureUSB
+            view.volumes.update(cx, |m, cx| {
+                m.apply_snapshot(
+                    VolumeSnapshot {
+                        drives: vec![
+                            root_drive.clone(),
+                            alpha_drive.clone(),
+                            internal_data.clone(),
+                            usb_drive.clone(),
+                        ],
+                        space: Some(HashMap::new()),
+                        renames: Vec::new(),
+                    },
+                    cx,
+                );
+            });
+        })
+        .unwrap();
+    visual.run_until_parked();
+    window
+        .read_with(&visual, |view, _| {
+            assert_eq!(view.selected, Some(3));
+            assert_eq!(view.home_places()[3].path, usb);
+        })
+        .unwrap();
+
+    // Removing the selected drive clears selection instead of shifting to another drive.
+    window
+        .update(&mut visual, |view, _, cx| {
+            view.volumes.update(cx, |m, cx| {
+                m.apply_snapshot(
+                    VolumeSnapshot {
+                        drives: vec![root_drive.clone(), alpha_drive.clone()],
+                        space: Some(HashMap::new()),
+                        renames: Vec::new(),
+                    },
+                    cx,
+                );
+            });
+        })
+        .unwrap();
+    visual.run_until_parked();
+    window
+        .read_with(&visual, |view, _| {
+            assert_eq!(view.selected, None);
+        })
+        .unwrap();
+
+    // Volume rename rebases open folder and archive tabs to the new mount point.
+    window
+        .update(&mut visual, |view, _, cx| {
+            view.volumes.update(cx, |m, cx| {
+                m.apply_snapshot(
+                    VolumeSnapshot {
+                        drives: vec![root_drive.clone(), usb_drive.clone()],
+                        space: Some(HashMap::new()),
+                        renames: Vec::new(),
+                    },
+                    cx,
+                );
+            });
+        })
+        .unwrap();
+    visual.run_until_parked();
+    window
+        .update(&mut visual, |view, _, cx| {
+            view.history = History::new(Location::Folder(usb_child.clone()));
+            let mut renamed_drive = usb_drive.clone();
+            renamed_drive.place.path = renamed_usb.clone();
+            renamed_drive.place.label = "RenamedUSB".into();
+            view.volumes.update(cx, |m, cx| {
+                m.apply_snapshot(
+                    VolumeSnapshot {
+                        drives: vec![root_drive.clone(), renamed_drive],
+                        space: Some(HashMap::new()),
+                        renames: vec![(usb.clone(), renamed_usb.clone())],
+                    },
+                    cx,
+                );
+            });
+        })
+        .unwrap();
+    visual.run_until_parked();
+    window
+        .read_with(&visual, |view, _| {
+            assert_eq!(view.path(), Some(renamed_usb.join("Photos").as_path()));
+        })
+        .unwrap();
+
+    window
+        .update(&mut visual, |view, _, cx| {
+            view.history = History::new(Location::Archive {
+                archive: renamed_usb.join("backup.zip"),
+                prefix: "inner".into(),
+            });
+            view.volumes.update(cx, |m, cx| {
+                m.apply_snapshot(
+                    VolumeSnapshot {
+                        drives: vec![root_drive.clone(), usb_drive.clone()],
+                        space: Some(HashMap::new()),
+                        renames: vec![(renamed_usb.clone(), usb.clone())],
+                    },
+                    cx,
+                );
+            });
+        })
+        .unwrap();
+    visual.run_until_parked();
+    window
+        .read_with(&visual, |view, _| {
+            assert_eq!(
+                view.tab_location(),
+                &Location::Archive {
+                    archive: usb_archive.clone(),
+                    prefix: "inner".into(),
+                }
+            );
+        })
+        .unwrap();
+
+    // Sibling volume with a shared string prefix must not be evacuated on unmount.
+    window
+        .update(&mut visual, |view, _, cx| {
+            view.history = History::new(Location::Folder(sibling_usb.clone()));
+            view.volumes.update(cx, |m, cx| {
+                m.apply_snapshot(
+                    VolumeSnapshot {
+                        drives: vec![root_drive.clone()],
+                        space: Some(HashMap::new()),
+                        renames: Vec::new(),
+                    },
+                    cx,
+                );
+            });
+        })
+        .unwrap();
+    visual.run_until_parked();
+    window
+        .read_with(&visual, |view, _| {
+            assert_eq!(view.path(), Some(sibling_usb.as_path()));
+        })
+        .unwrap();
+
+    // Same-path medium replacement (different VolumeId) evacuates tabs on the old medium.
+    window
+        .update(&mut visual, |view, _, cx| {
+            view.volumes.update(cx, |m, cx| {
+                m.apply_snapshot(
+                    VolumeSnapshot {
+                        drives: vec![root_drive.clone(), usb_drive.clone()],
+                        space: Some(HashMap::new()),
+                        renames: Vec::new(),
+                    },
+                    cx,
+                );
+            });
+        })
+        .unwrap();
+    visual.run_until_parked();
+    window
+        .update(&mut visual, |view, _, cx| {
+            view.history = History::new(Location::Folder(usb_child.clone()));
+            let mut swapped_drive = usb_drive.clone();
+            swapped_drive.volume_id = Some(platform::VolumeId(99));
+            view.volumes.update(cx, |m, cx| {
+                m.apply_snapshot(
+                    VolumeSnapshot {
+                        drives: vec![root_drive.clone(), swapped_drive],
+                        space: Some(HashMap::new()),
+                        renames: Vec::new(),
+                    },
+                    cx,
+                );
+            });
+        })
+        .unwrap();
+    visual.run_until_parked();
+    window
+        .read_with(&visual, |view, _| {
+            assert!(view.is_home());
+            assert_eq!(
+                view.notice.as_deref(),
+                Some("「FixtureUSB」が取り出されました")
+            );
+        })
+        .unwrap();
+
+    // Archive inside a volume being ejected leaves to Home and preserves the ejecting notice.
+    window
+        .update(&mut visual, |view, _, cx| {
+            view.history = History::new(Location::Archive {
+                archive: usb_archive.clone(),
+                prefix: "inner".into(),
+            });
+            view.notice = Some("FixtureUSB を取り出しています…".into());
+            view.volumes.update(cx, |m, cx| {
+                assert!(m.begin_eject(usb.clone(), Some(platform::VolumeId(99)), cx));
+            });
+        })
+        .unwrap();
+    visual.run_until_parked();
+    window
+        .read_with(&visual, |view, _| {
+            assert!(view.is_home());
+            assert_eq!(
+                view.notice.as_deref(),
+                Some("FixtureUSB を取り出しています…")
+            );
+        })
+        .unwrap();
+
+    // Workers tracked on a volume after navigating away are collected on PreparingEject
+    // AND retained across retry until the worker actually finishes.
+    let (worker_guard, worker_waiter) = crate::directory_watch::completion_pair();
+    let other_usb = volume_path("OtherUSB");
+    window
+        .update(&mut visual, |view, _, cx| {
+            view.track_volume_worker(other_usb.join("sub"), worker_waiter);
+            view.volumes.update(cx, |m, cx| {
+                assert!(m.begin_eject(other_usb.clone(), Some(platform::VolumeId(500)), cx));
+            });
+        })
+        .unwrap();
+    visual.run_until_parked();
+    window
+        .update(&mut visual, |view, _, cx| {
+            let waiters = view
+                .volumes
+                .update(cx, |m, _| m.take_eject_waiters(&other_usb));
+            assert_eq!(waiters.len(), 1);
+            // Finish failed/timed-out attempt and retry while worker is still running.
+            view.volumes
+                .update(cx, |m, cx| m.finish_eject(&other_usb, cx));
+            assert!(view.volumes.update(cx, |m, cx| {
+                m.begin_eject(other_usb.clone(), Some(platform::VolumeId(500)), cx)
+            }));
+        })
+        .unwrap();
+    visual.run_until_parked();
+    window
+        .update(&mut visual, |view, _, cx| {
+            let retry_waiters = view
+                .volumes
+                .update(cx, |m, _| m.take_eject_waiters(&other_usb));
+            assert_eq!(
+                retry_waiters.len(),
+                1,
+                "unfinished worker must still be awaited on retry"
+            );
+            view.volumes
+                .update(cx, |m, cx| m.finish_eject(&other_usb, cx));
+        })
+        .unwrap();
+    drop(worker_guard);
+
+    // 70 simultaneous unmounts (>64 transition ring) still evacuate a tab on the very first volume.
+    let many_drives: Vec<_> = (0..70u64)
+        .map(|i| platform::MountedDrive {
+            place: Place {
+                label: format!("Bulk{i}"),
+                path: volume_path(&format!("Bulk{i}")),
+                icon: platform::PlaceIcon::ExternalDrive,
+            },
+            volume_id: Some(platform::VolumeId(1000 + i)),
+            ejectable: true,
+        })
+        .collect();
+    let first_bulk_dir = many_drives[0].place.path.join("nested");
+    window
+        .update(&mut visual, |view, _, cx| {
+            view.volumes.update(cx, |m, cx| {
+                m.apply_snapshot(
+                    VolumeSnapshot {
+                        drives: many_drives,
+                        space: Some(HashMap::new()),
+                        renames: Vec::new(),
+                    },
+                    cx,
+                );
+            });
+        })
+        .unwrap();
+    visual.run_until_parked();
+    window
+        .update(&mut visual, |view, _, cx| {
+            view.history = History::new(Location::Folder(first_bulk_dir));
+            view.volumes.update(cx, |m, cx| {
+                m.apply_snapshot(
+                    VolumeSnapshot {
+                        drives: vec![root_drive.clone()],
+                        space: Some(HashMap::new()),
+                        renames: Vec::new(),
+                    },
+                    cx,
+                );
+            });
+        })
+        .unwrap();
+    visual.run_until_parked();
+    window
+        .read_with(&visual, |view, _| {
+            assert!(view.is_home());
+            assert_eq!(view.notice.as_deref(), Some("「Bulk0」が取り出されました"));
+        })
         .unwrap();
 }
