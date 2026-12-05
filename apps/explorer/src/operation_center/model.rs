@@ -17,6 +17,7 @@ pub(crate) enum JobKind {
     Copy,
     Move,
     CopyOrMove,
+    #[cfg_attr(not(any(windows, target_os = "macos", test)), allow(dead_code))]
     CopyAndMove,
     Trash,
     PermanentDelete,

@@ -778,6 +778,7 @@ impl JobWorker {
         }
     }
 
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub fn issue(&self, issue: JobIssue) {
         self.issues
             .lock()

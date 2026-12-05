@@ -304,6 +304,7 @@ pub(crate) fn transfer(
     .map_err(|error: anyhow::Error| format!("{error:#}"))
 }
 
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 struct Prepared {
     paths: Vec<PathBuf>,
     destination: PathBuf,
