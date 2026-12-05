@@ -397,7 +397,7 @@ impl MediaCache {
                                 Stage::Shell => this.shell.complete(&completed.job),
                             }
                             if completed.job.current() {
-                                this.accept(completed);
+                                this.accept(completed, cx);
                                 changed = true;
                             }
                         }
@@ -523,7 +523,7 @@ impl MediaCache {
         PreviewContent::Loading
     }
 
-    fn accept(&mut self, completed: Completed) {
+    fn accept(&mut self, completed: Completed, cx: &mut Context<Self>) {
         let key = completed.job.key;
         // A late fast result must never replace an already refined image.
         if completed.job.stage == Stage::Fast
@@ -550,8 +550,20 @@ impl MediaCache {
         if bytes > CACHE_BYTES {
             return;
         }
+        fn drop_if_replaced(old: Cached, value: &PreviewContent, cx: &mut Context<MediaCache>) {
+            if let PreviewContent::Image(old_image) = old.value {
+                let keep = matches!(
+                    value,
+                    PreviewContent::Image(new_image) if Arc::ptr_eq(&old_image, new_image)
+                );
+                if !keep {
+                    cx.drop_image(old_image, None);
+                }
+            }
+        }
         if let Some(old) = self.entries.remove(&key) {
             self.bytes -= old.bytes;
+            drop_if_replaced(old, &value, cx);
         }
         while self.entries.len() >= CACHE_ENTRIES || self.bytes + bytes > CACHE_BYTES {
             let Some(oldest) = self
@@ -564,6 +576,7 @@ impl MediaCache {
             };
             if let Some(old) = self.entries.remove(&oldest) {
                 self.bytes -= old.bytes;
+                drop_if_replaced(old, &value, cx);
             }
         }
         self.clock += 1;
@@ -790,43 +803,55 @@ mod tests {
             _receiver: cx.spawn(async |_, _| {}),
         });
         let scope = MediaScope::new();
-        cache.update(cx, |cache, _| {
+        cache.update(cx, |cache, cx| {
             let value = render_image(image::RgbaImage::new(512, 512));
             for i in 0..100 {
-                cache.accept(Completed {
-                    job: job(&i.to_string(), &scope, Kind::Thumbnail(512)),
-                    value: Some(value.clone()),
-                    final_stage: true,
-                });
+                cache.accept(
+                    Completed {
+                        job: job(&i.to_string(), &scope, Kind::Thumbnail(512)),
+                        value: Some(value.clone()),
+                        final_stage: true,
+                    },
+                    cx,
+                );
             }
             assert!(cache.bytes <= CACHE_BYTES);
             assert!(cache.entries.len() <= CACHE_ENTRIES);
             let mut refined = job("latest", &scope, Kind::Thumbnail(512));
             refined.stage = Stage::Shell;
-            cache.accept(Completed {
-                job: refined.clone(),
-                value: Some(value.clone()),
-                final_stage: true,
-            });
+            cache.accept(
+                Completed {
+                    job: refined.clone(),
+                    value: Some(value.clone()),
+                    final_stage: true,
+                },
+                cx,
+            );
             let PreviewContent::Image(expected) = value else {
                 unreachable!()
             };
             let mut fast = refined.clone();
             fast.stage = Stage::Fast;
-            cache.accept(Completed {
-                job: fast,
-                value: Some(render_image(image::RgbaImage::new(160, 160))),
-                final_stage: false,
-            });
+            cache.accept(
+                Completed {
+                    job: fast,
+                    value: Some(render_image(image::RgbaImage::new(160, 160))),
+                    final_stage: false,
+                },
+                cx,
+            );
             let PreviewContent::Image(actual) = &cache.entries[&refined.key].value else {
                 panic!("image missing")
             };
             assert!(Arc::ptr_eq(&expected, actual));
-            cache.accept(Completed {
-                job: refined.clone(),
-                value: None,
-                final_stage: true,
-            });
+            cache.accept(
+                Completed {
+                    job: refined.clone(),
+                    value: None,
+                    final_stage: true,
+                },
+                cx,
+            );
             let PreviewContent::Image(actual) = &cache.entries[&refined.key].value else {
                 panic!("failed refinement discarded fallback")
             };
@@ -877,11 +902,14 @@ mod tests {
             for edge in [64, 128] {
                 let mut job = job("preview-fixture.png", &scope, Kind::Thumbnail(edge));
                 job.key.len = entry.size;
-                cache.accept(Completed {
-                    job,
-                    value: Some(render_image(image::RgbaImage::new(edge, edge))),
-                    final_stage: true,
-                });
+                cache.accept(
+                    Completed {
+                        job,
+                        value: Some(render_image(image::RgbaImage::new(edge, edge))),
+                        final_stage: true,
+                    },
+                    cx,
+                );
             }
             let PreviewContent::Image(image) = cache.get_preview(&entry, &scope, cx) else {
                 panic!("cached thumbnail should appear without waiting for full decode");

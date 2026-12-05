@@ -85,17 +85,33 @@ impl IconCache {
         Some(entry.image.clone())
     }
 
-    fn insert(&mut self, key: Key, image: Option<Arc<RenderImage>>) {
+    fn insert(&mut self, key: Key, image: Option<Arc<RenderImage>>) -> Vec<Arc<RenderImage>> {
+        fn collect_evicted(
+            old: CachedIcon,
+            incoming: &Option<Arc<RenderImage>>,
+            evicted: &mut Vec<Arc<RenderImage>>,
+        ) {
+            if let Some(old_image) = old.image {
+                let keep = incoming
+                    .as_ref()
+                    .is_some_and(|new_image| Arc::ptr_eq(&old_image, new_image));
+                if !keep {
+                    evicted.push(old_image);
+                }
+            }
+        }
+        let mut evicted = Vec::new();
         if let Some(old) = self.entries.remove(&key) {
             self.recency.remove(&old.touched);
             self.bytes -= old.bytes;
+            collect_evicted(old, &image, &mut evicted);
         }
         let bytes = image
             .as_ref()
             .and_then(|image| image.as_bytes(0))
             .map_or(0, <[u8]>::len);
         if bytes > self.max_bytes || self.max_entries == 0 {
-            return;
+            return evicted;
         }
         while self.entries.len() >= self.max_entries || self.bytes + bytes > self.max_bytes {
             let Some((_, oldest)) = self.recency.pop_first() else {
@@ -103,6 +119,7 @@ impl IconCache {
             };
             if let Some(old) = self.entries.remove(&oldest) {
                 self.bytes -= old.bytes;
+                collect_evicted(old, &image, &mut evicted);
             }
         }
         self.clock += 1;
@@ -116,6 +133,7 @@ impl IconCache {
                 bytes,
             },
         );
+        evicted
     }
 }
 
@@ -206,7 +224,7 @@ impl ShellIcons {
         let worker_requests = requests.clone();
         let (results_tx, results_rx) = async_channel::bounded(16);
         // One worker bounds shell extension concurrency. A slow extension cannot block paint.
-        let _ = std::thread::Builder::new()
+        if std::thread::Builder::new()
             .name("shell-icons".into())
             .spawn(move || {
                 #[cfg(windows)]
@@ -233,7 +251,16 @@ impl ShellIcons {
                         windows_sys::Win32::System::Com::CoUninitialize();
                     }
                 }
-            });
+            })
+            .is_err()
+        {
+            let mut queue = requests
+                .queue
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            queue.closed = true;
+            queue.queued.clear();
+        }
         let receiver = cx.spawn(async move |this, cx| {
             while let Ok(first) = results_rx.recv().await {
                 // At most one short frame fraction of latency: coalesce fast completions,
@@ -263,7 +290,9 @@ impl ShellIcons {
                                 .map(|buffer| {
                                     Arc::new(RenderImage::new(vec![image::Frame::new(buffer)]))
                                 });
-                            this.cache.insert(key, rendered);
+                            for evicted in this.cache.insert(key, rendered) {
+                                cx.drop_image(evicted, None);
+                            }
                         }
                         cx.notify();
                     })

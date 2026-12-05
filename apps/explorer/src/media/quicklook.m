@@ -10,7 +10,6 @@
 @property(nonatomic, strong) NSURL *item;
 @property(nonatomic, weak) NSWindow *owner;
 @property(nonatomic, weak) NSView *ownerView;
-@property(nonatomic, weak) NSResponder *previousResponder;
 @property(nonatomic) void *viewAddress;
 - (void)ownerWillClose:(NSNotification *)notification;
 @end
@@ -32,8 +31,13 @@ static void closeActive(void) {
             [panel orderOut:nil];
         }
     }
-    NSWindow *owner = controller.owner;
-    if (owner.nextResponder == controller) owner.nextResponder = controller.previousResponder;
+    NSResponder *responder = controller.owner;
+    for (int depth = 0; responder && depth < 128; ++depth, responder = responder.nextResponder) {
+        if (responder.nextResponder == controller) {
+            responder.nextResponder = controller.nextResponder;
+            break;
+        }
+    }
     controller.nextResponder = nil;
     controller.item = nil;
 }
@@ -132,7 +136,6 @@ int32_t skylis_quicklook_show(void *viewAddress, const char *path) {
             controller.owner = owner;
             controller.ownerView = view;
             controller.viewAddress = viewAddress;
-            controller.previousResponder = owner.nextResponder;
             controller.nextResponder = owner.nextResponder;
             owner.nextResponder = controller;
             activeController = controller;
