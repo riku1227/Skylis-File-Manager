@@ -495,7 +495,49 @@ fn extract(path: Option<&Path>, is_dir: bool, size: u32, attributes_only: bool) 
         .encode_wide()
         .chain(Some(0))
         .collect();
-    // SAFETY: all handles are thread-local, owned and released below. Shell writes only
+    struct IconGuard(HICON);
+    impl Drop for IconGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    DestroyIcon(self.0);
+                }
+            }
+        }
+    }
+    struct DcGuard(HDC);
+    impl Drop for DcGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    DeleteDC(self.0);
+                }
+            }
+        }
+    }
+    struct BitmapGuard(HBITMAP);
+    impl Drop for BitmapGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    DeleteObject(self.0);
+                }
+            }
+        }
+    }
+    struct SelectedObjectGuard {
+        dc: HDC,
+        old: HGDIOBJ,
+    }
+    impl Drop for SelectedObjectGuard {
+        fn drop(&mut self) {
+            unsafe {
+                SelectObject(self.dc, self.old);
+            }
+        }
+    }
+    // SAFETY: all handles are thread-local, owned by RAII guards declared in
+    // reverse release order (selected -> bitmap -> dc -> icon). Shell writes only
     // the supplied SHFILEINFOW. DIB buffers have size*size*4 bytes and size <= 256.
     unsafe {
         let mut info: SHFILEINFOW = zeroed();
@@ -562,12 +604,10 @@ fn extract(path: Option<&Path>, is_dir: bool, size: u32, attributes_only: bool) 
                 flags | SHGFI_USEFILEATTRIBUTES,
             );
         }
-        if attributes_only && (ok == 0 || info.hIcon.is_null()) {
+        let mut icon = IconGuard(info.hIcon);
+        if attributes_only && (ok == 0 || icon.0.is_null()) {
             // Association handlers are optional and can fail transiently. Keep the
             // type placeholder a real OS icon even when that handler is unavailable.
-            if !info.hIcon.is_null() {
-                DestroyIcon(info.hIcon);
-            }
             let mut stock: SHSTOCKICONINFO = zeroed();
             stock.cbSize = size_of::<SHSTOCKICONINFO>() as u32;
             let result = SHGetStockIconInfo(
@@ -580,15 +620,14 @@ fn extract(path: Option<&Path>, is_dir: bool, size: u32, attributes_only: bool) 
                     },
                 &mut stock,
             );
-            info.hIcon = stock.hIcon;
+            icon = IconGuard(stock.hIcon);
             ok = usize::from(result >= 0);
         }
-        if ok == 0 || info.hIcon.is_null() {
+        if ok == 0 || icon.0.is_null() {
             return None;
         }
-        let dc = CreateCompatibleDC(null_mut());
-        if dc.is_null() {
-            DestroyIcon(info.hIcon);
+        let dc = DcGuard(CreateCompatibleDC(null_mut()));
+        if dc.0.is_null() {
             return None;
         }
         let mut bmi: BITMAPINFO = zeroed();
@@ -599,29 +638,29 @@ fn extract(path: Option<&Path>, is_dir: bool, size: u32, attributes_only: bool) 
         bmi.bmiHeader.biBitCount = 32;
         bmi.bmiHeader.biCompression = BI_RGB;
         let mut bits = null_mut();
-        let bitmap = CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
-        if bitmap.is_null() || bits.is_null() {
-            if !bitmap.is_null() {
-                DeleteObject(bitmap);
-            }
-            DeleteDC(dc);
-            DestroyIcon(info.hIcon);
+        let bitmap = BitmapGuard(CreateDIBSection(
+            dc.0,
+            &bmi,
+            DIB_RGB_COLORS,
+            &mut bits,
+            null_mut(),
+            0,
+        ));
+        if bitmap.0.is_null() || bits.is_null() {
             return None;
         }
-        let old = SelectObject(dc, bitmap);
+        let old = SelectObject(dc.0, bitmap.0);
         if old.is_null() || old as isize == -1 {
-            DeleteObject(bitmap);
-            DeleteDC(dc);
-            DestroyIcon(info.hIcon);
             return None;
         }
+        let _selected = SelectedObjectGuard { dc: dc.0, old };
         let count = (size * size * 4) as usize;
         std::ptr::write_bytes(bits, 0, count);
         let black_ok = DrawIconEx(
-            dc,
+            dc.0,
             0,
             0,
-            info.hIcon,
+            icon.0,
             size as i32,
             size as i32,
             0,
@@ -629,53 +668,47 @@ fn extract(path: Option<&Path>, is_dir: bool, size: u32, attributes_only: bool) 
             DI_NORMAL,
         );
         GdiFlush();
-        let black = std::slice::from_raw_parts(bits as *const u8, count).to_vec();
-        std::ptr::write_bytes(bits, 255, count);
-        let white_ok = DrawIconEx(
-            dc,
-            0,
-            0,
-            info.hIcon,
-            size as i32,
-            size as i32,
-            0,
-            null_mut(),
-            DI_NORMAL,
-        );
-        GdiFlush();
-        let white = std::slice::from_raw_parts(bits as *const u8, count).to_vec();
-        SelectObject(dc, old);
-        DeleteObject(bitmap);
-        DeleteDC(dc);
-        DestroyIcon(info.hIcon);
-        if black_ok == 0 || white_ok == 0 {
+        if black_ok == 0 {
             return None;
         }
-        Some(composite_to_bgra(&black, &white))
+        let mut black = std::slice::from_raw_parts(bits as *const u8, count).to_vec();
+        std::ptr::write_bytes(bits, 255, count);
+        let white_ok = DrawIconEx(
+            dc.0,
+            0,
+            0,
+            icon.0,
+            size as i32,
+            size as i32,
+            0,
+            null_mut(),
+            DI_NORMAL,
+        );
+        GdiFlush();
+        if white_ok == 0 {
+            return None;
+        }
+        let white = std::slice::from_raw_parts(bits as *const u8, count);
+        composite_to_bgra(&mut black, white);
+        Some(black)
     }
 }
 
-/// Recover straight BGRA from black/white composites, including legacy mask icons.
+/// Recover straight BGRA from black/white composites in place, including legacy mask icons.
 /// This is alpha decoding, not a theme tint or recoloring of the OS image.
 #[cfg(any(windows, test))]
-fn composite_to_bgra(black: &[u8], white: &[u8]) -> Vec<u8> {
-    black
-        .chunks_exact(4)
-        .zip(white.chunks_exact(4))
-        .flat_map(|(b, w)| {
-            let alpha = 255u16 - u16::from(w[0].saturating_sub(b[0]));
-            if alpha == 0 {
-                [0, 0, 0, 0]
-            } else {
-                [
-                    ((u16::from(b[0]) * 255 + alpha / 2) / alpha).min(255) as u8,
-                    ((u16::from(b[1]) * 255 + alpha / 2) / alpha).min(255) as u8,
-                    ((u16::from(b[2]) * 255 + alpha / 2) / alpha).min(255) as u8,
-                    alpha as u8,
-                ]
-            }
-        })
-        .collect()
+fn composite_to_bgra(black: &mut [u8], white: &[u8]) {
+    for (b, w) in black.chunks_exact_mut(4).zip(white.chunks_exact(4)) {
+        let alpha = 255u16 - u16::from(w[0].saturating_sub(b[0]));
+        if alpha == 0 {
+            b.copy_from_slice(&[0, 0, 0, 0]);
+        } else {
+            b[0] = ((u16::from(b[0]) * 255 + alpha / 2) / alpha).min(255) as u8;
+            b[1] = ((u16::from(b[1]) * 255 + alpha / 2) / alpha).min(255) as u8;
+            b[2] = ((u16::from(b[2]) * 255 + alpha / 2) / alpha).min(255) as u8;
+            b[3] = alpha as u8;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -896,20 +929,15 @@ mod tests {
     }
     #[test]
     fn preserves_opaque_color_and_transparent_background() {
-        assert_eq!(
-            composite_to_bgra(
-                &[12, 34, 56, 0, 0, 0, 0, 0],
-                &[12, 34, 56, 255, 255, 255, 255, 255]
-            ),
-            vec![12, 34, 56, 255, 0, 0, 0, 0]
-        );
+        let mut black = vec![12, 34, 56, 0, 0, 0, 0, 0];
+        composite_to_bgra(&mut black, &[12, 34, 56, 255, 255, 255, 255, 255]);
+        assert_eq!(black, vec![12, 34, 56, 255, 0, 0, 0, 0]);
     }
     #[test]
     fn decodes_half_alpha_without_tint() {
-        assert_eq!(
-            composite_to_bgra(&[50, 25, 0, 0], &[177, 152, 127, 255]),
-            vec![100, 50, 0, 128]
-        );
+        let mut black = vec![50, 25, 0, 0];
+        composite_to_bgra(&mut black, &[177, 152, 127, 255]);
+        assert_eq!(black, vec![100, 50, 0, 128]);
     }
 }
 
