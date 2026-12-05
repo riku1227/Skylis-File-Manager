@@ -80,14 +80,12 @@ pub fn inspect(path: &Path, cancel: &CancelToken) -> Result<ArchiveIndex, String
     };
     validate_entries(&entries)?;
     check_cancel(cancel)?;
-    let after = fs::symlink_metadata(path).map_err(error)?;
-    paths::check_not_redirect(path, &after)?;
-    if paths::is_link(&after)
-        || before.len() != after.len()
-        || before.modified().ok() != after.modified().ok()
-    {
-        return Err("読み込み中に圧縮ファイルが変更されました。更新してください".into());
-    }
+    verify_source_unchanged(
+        path,
+        before.len(),
+        before.modified().ok(),
+        "読み込み中に圧縮ファイルが変更されました。更新してください",
+    )?;
     Ok(ArchiveIndex {
         source: path.to_path_buf(),
         source_len: before.len(),
@@ -190,9 +188,12 @@ pub fn extract(
         }
     }
     check_cancel(cancel)?;
-    if !same_metadata(&fs::metadata(&current.source).map_err(error)?, &current) {
-        return Err("展開中に圧縮ファイルが変更されました。更新してください".into());
-    }
+    verify_source_unchanged(
+        &current.source,
+        current.source_len,
+        current.modified,
+        "展開中に圧縮ファイルが変更されました。更新してください",
+    )?;
     if paths::read_zone(&current.source)? != zone {
         return Err("展開中にダウンロード元の安全情報が変更されました".into());
     }
@@ -460,6 +461,24 @@ fn source_plan(
     validate_entries(&result.iter().map(|s| s.entry.clone()).collect::<Vec<_>>())?;
     result.sort_by(|a, b| a.entry.path.cmp(&b.entry.path));
     Ok(result)
+}
+
+fn verify_source_unchanged(
+    path: &Path,
+    expected_len: u64,
+    expected_modified: Option<SystemTime>,
+    changed_message: &str,
+) -> Result<(), String> {
+    let after = fs::symlink_metadata(path).map_err(error)?;
+    paths::check_not_redirect(path, &after)?;
+    if paths::is_link(&after)
+        || !after.is_file()
+        || after.len() != expected_len
+        || after.modified().ok() != expected_modified
+    {
+        return Err(changed_message.into());
+    }
+    Ok(())
 }
 
 fn same_metadata(meta: &Metadata, index: &ArchiveIndex) -> bool {

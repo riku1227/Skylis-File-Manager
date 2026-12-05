@@ -89,7 +89,11 @@ pub struct WatchHandle {
 
 impl WatchHandle {
     pub fn cancel(&self) {
-        self.shared.state.lock().unwrap().stopped = true;
+        self.shared
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .stopped = true;
         self.shared.wake.notify_one();
     }
 
@@ -201,7 +205,7 @@ struct Shared {
 
 impl Shared {
     fn event(&self, result: notify::Result<notify::Event>) {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.stopped {
             return;
         }
@@ -274,7 +278,13 @@ fn check_local_drive(path: &Path) -> Result<(), String> {
 }
 
 fn cancelled(shared: &Shared, cancel: &CancelToken, sender: &Sender<WatchEvent>) -> bool {
-    cancel.is_cancelled() || sender.is_closed() || shared.state.lock().unwrap().stopped
+    cancel.is_cancelled()
+        || sender.is_closed()
+        || shared
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .stopped
 }
 
 fn run(path: PathBuf, cancel: CancelToken, shared: Arc<Shared>, sender: Sender<WatchEvent>) {
@@ -311,7 +321,7 @@ fn run(path: PathBuf, cancel: CancelToken, shared: Arc<Shared>, sender: Sender<W
 }
 
 fn event_loop(shared: &Shared, cancel: &CancelToken, sender: &Sender<WatchEvent>) {
-    let mut state = shared.state.lock().unwrap();
+    let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
     loop {
         if state.stopped || cancel.is_cancelled() || sender.is_closed() {
             return;
@@ -334,7 +344,11 @@ fn event_loop(shared: &Shared, cancel: &CancelToken, sender: &Sender<WatchEvent>
         } else {
             CANCEL_CHECK
         };
-        state = shared.wake.wait_timeout(state, wait).unwrap().0;
+        state = shared
+            .wake
+            .wait_timeout(state, wait)
+            .unwrap_or_else(|e| e.into_inner())
+            .0;
     }
 }
 
@@ -350,11 +364,16 @@ fn send_error(error: String, shared: &Shared, cancel: &CancelToken, sender: &Sen
         }
         // Preserve an error behind a queued Changed event without an unbounded queue or
         // blocking send that would prevent cancellation after the tab closes.
-        let state = shared.state.lock().unwrap();
+        let state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.stopped {
             return;
         }
-        drop(shared.wake.wait_timeout(state, CANCEL_CHECK).unwrap());
+        drop(
+            shared
+                .wake
+                .wait_timeout(state, CANCEL_CHECK)
+                .unwrap_or_else(|e| e.into_inner()),
+        );
     }
 }
 
@@ -385,11 +404,25 @@ mod tests {
         shared.event(Ok(notify::Event::new(EventKind::Access(
             notify::event::AccessKind::Any,
         ))));
-        assert!(shared.state.lock().unwrap().pending.is_none());
+        assert!(
+            shared
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .pending
+                .is_none()
+        );
         shared.event(Ok(notify::Event::new(EventKind::Create(
             notify::event::CreateKind::File,
         ))));
-        assert!(shared.state.lock().unwrap().pending.is_some());
+        assert!(
+            shared
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .pending
+                .is_some()
+        );
         let handle = WatchHandle {
             shared: shared.clone(),
             finished: completion_pair().1,
@@ -412,13 +445,19 @@ mod tests {
         shared
             .state
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .changed(Instant::now() - DEBOUNCE);
         let worker_shared = shared.clone();
         let worker =
             std::thread::spawn(move || event_loop(&worker_shared, &CancelToken::new(), &sender));
         let deadline = Instant::now() + Duration::from_secs(2);
-        while shared.state.lock().unwrap().pending.is_some() {
+        while shared
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pending
+            .is_some()
+        {
             assert!(Instant::now() < deadline, "pending change did not coalesce");
             std::thread::sleep(Duration::from_millis(1));
         }

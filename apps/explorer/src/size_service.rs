@@ -4,6 +4,7 @@ use std::{
     collections::VecDeque,
     path::{Path, PathBuf},
     sync::{Arc, Condvar, Mutex, OnceLock},
+    time::Duration,
 };
 
 #[derive(Clone, Debug)]
@@ -83,6 +84,21 @@ pub(crate) fn request(request: SizeRequest) -> Result<(), String> {
     Ok(())
 }
 
+fn deliver(request: &SizeRequest, mut update: SizeUpdate) {
+    loop {
+        if request.cancel.is_cancelled() {
+            return;
+        }
+        match request.updates.try_send(update) {
+            Ok(()) | Err(async_channel::TrySendError::Closed(_)) => return,
+            Err(async_channel::TrySendError::Full(pending)) => {
+                update = pending;
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
+}
+
 impl Service {
     fn run(&self) {
         loop {
@@ -103,33 +119,41 @@ impl Service {
                 generation: request.generation,
                 kind,
             };
-            if request.automatic && !automatic_allowed(&request.path) {
-                let _ = request
-                    .updates
-                    .send_blocking(emit(SizeUpdateKind::ManualOnly));
-                continue;
-            }
-            let result = scan_folder_size(&request.path, &request.cancel, |progress| {
-                if request.cancel.is_cancelled() || request.updates.is_closed() {
-                    return false;
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if request.automatic && !automatic_allowed(&request.path) {
+                    deliver(&request, emit(SizeUpdateKind::ManualOnly));
+                    return;
                 }
-                // Progress can be coalesced/dropped under UI pressure; final totals cannot.
-                let _ = request
-                    .updates
-                    .try_send(emit(SizeUpdateKind::Progress(progress)));
-                true
-            });
-            if request.cancel.is_cancelled() {
-                continue;
-            }
-            let kind = match result {
-                Ok(result) if result.status == FolderSizeStatus::Complete => {
-                    SizeUpdateKind::Complete(result.progress)
+                let result = scan_folder_size(&request.path, &request.cancel, |progress| {
+                    if request.cancel.is_cancelled() || request.updates.is_closed() {
+                        return false;
+                    }
+                    // Progress can be coalesced/dropped under UI pressure; final totals cannot.
+                    let _ = request
+                        .updates
+                        .try_send(emit(SizeUpdateKind::Progress(progress)));
+                    true
+                });
+                if request.cancel.is_cancelled() {
+                    return;
                 }
-                Ok(_) => continue,
-                Err(error) => SizeUpdateKind::Failed(error.to_string()),
-            };
-            let _ = request.updates.send_blocking(emit(kind));
+                let kind = match result {
+                    Ok(result) if result.status == FolderSizeStatus::Complete => {
+                        SizeUpdateKind::Complete(result.progress)
+                    }
+                    Ok(_) => return,
+                    Err(error) => SizeUpdateKind::Failed(error.to_string()),
+                };
+                deliver(&request, emit(kind));
+            }));
+            if outcome.is_err() {
+                deliver(
+                    &request,
+                    emit(SizeUpdateKind::Failed(
+                        "サイズ計算の処理に失敗しました。再試行してください".into(),
+                    )),
+                );
+            }
         }
     }
 }
@@ -160,6 +184,9 @@ fn automatic_allowed(path: &Path) -> bool {
         if unsafe { windows_sys::Win32::Storage::FileSystem::GetDriveTypeW(root.as_ptr()) } != 3 {
             return false;
         }
+        // Reject reparse points (0x400), offline (0x1000), recall-on-open (0x40000),
+        // and recall-on-data-access (0x400000) so cloud placeholders are never hydrated.
+        const DISALLOWED_ATTRIBUTES: u32 = 0x400 | 0x1000 | 0x40000 | 0x400000;
         for ancestor in path.ancestors() {
             if ancestor.as_os_str().is_empty() {
                 break;
@@ -167,7 +194,7 @@ fn automatic_allowed(path: &Path) -> bool {
             let Ok(metadata) = std::fs::symlink_metadata(ancestor) else {
                 return false;
             };
-            if !metadata.is_dir() || metadata.file_attributes() & (0x400 | 0x1000) != 0 {
+            if !metadata.is_dir() || metadata.file_attributes() & DISALLOWED_ATTRIBUTES != 0 {
                 return false;
             }
         }
@@ -197,12 +224,15 @@ fn automatic_allowed(path: &Path) -> bool {
             }
         }
         // File-provider/cloud roots need user initiation even when backed by a local volume.
-        !path.components().any(|part| {
-            matches!(
-                part.as_os_str().to_str(),
-                Some("CloudStorage" | "Mobile Documents")
-            )
-        })
+        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+            let library = home.join("Library");
+            if path.starts_with(library.join("CloudStorage"))
+                || path.starts_with(library.join("Mobile Documents"))
+            {
+                return false;
+            }
+        }
+        true
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     {

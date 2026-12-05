@@ -265,12 +265,30 @@ pub(crate) fn transfer(
                 .map(|path| volume::resolve(kind, path, &prepared.destination))
                 .collect();
             worker.report_transfer_kind(kinds.iter().copied());
-            for (path, resolved) in prepared.paths.iter().zip(kinds) {
-                let single = Prepared {
-                    paths: vec![path.clone()],
+            let mut copy_paths = Vec::new();
+            let mut move_paths = Vec::new();
+            for (path, resolved) in prepared.paths.into_iter().zip(kinds) {
+                match resolved {
+                    TransferKind::Copy => copy_paths.push(path),
+                    TransferKind::Move => move_paths.push(path),
+                    TransferKind::Automatic => unreachable!(),
+                }
+            }
+            for (batch_kind, batch_paths) in [
+                (TransferKind::Copy, copy_paths),
+                (TransferKind::Move, move_paths),
+            ] {
+                if batch_paths.is_empty() {
+                    continue;
+                }
+                if worker.is_cancelled() {
+                    return Ok(TransferOutcome::Aborted);
+                }
+                let batch = Prepared {
+                    paths: batch_paths,
                     destination: prepared.destination.clone(),
                 };
-                if macos_transfer(&single, resolved)? == TransferOutcome::Aborted {
+                if macos_transfer(&batch, batch_kind)? == TransferOutcome::Aborted {
                     return Ok(TransferOutcome::Aborted);
                 }
             }
@@ -313,20 +331,43 @@ fn prepare(paths: &[PathBuf], destination: &Path) -> anyhow::Result<Prepared> {
     for path in paths {
         let metadata = std::fs::symlink_metadata(path)
             .with_context(|| format!("項目を開けません: {}", path.display()))?;
-        let resolved = path
-            .canonicalize()
-            .with_context(|| format!("項目を確認できません: {}", path.display()))?;
+        #[cfg(windows)]
+        let link = {
+            use std::os::windows::fs::MetadataExt;
+            metadata.file_attributes() & 0x400 != 0 // FILE_ATTRIBUTE_REPARSE_POINT
+        };
+        #[cfg(not(windows))]
         let link = metadata.file_type().is_symlink();
-        let is_dir = resolved.is_dir();
         let name = path
             .file_name()
             .context("ドライブやファイルシステム全体はコピー・移動できません")?;
+        let resolved = if link {
+            let parent = path
+                .parent()
+                .context("項目の親フォルダーを確認できません")?
+                .canonicalize()
+                .with_context(|| format!("親フォルダーを開けません: {}", path.display()))?;
+            parent.join(name)
+        } else {
+            path.canonicalize()
+                .with_context(|| format!("項目を確認できません: {}", path.display()))?
+        };
+        let is_dir = metadata.is_dir() && !link;
         anyhow::ensure!(
             target != resolved && !(is_dir && target.starts_with(&resolved)),
             "フォルダー自身やその内部へコピー・移動できません: {}",
             path.display()
         );
-        if let Ok(existing) = target.join(name).canonicalize() {
+        let existing_path = target.join(name);
+        if link {
+            if std::fs::symlink_metadata(&existing_path).is_ok() {
+                anyhow::ensure!(
+                    existing_path != resolved,
+                    "同じ場所へコピー・移動することはできません: {}",
+                    path.display()
+                );
+            }
+        } else if let Ok(existing) = existing_path.canonicalize() {
             anyhow::ensure!(
                 existing != resolved,
                 "同じ場所へコピー・移動することはできません: {}",
