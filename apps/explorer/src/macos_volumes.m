@@ -20,8 +20,12 @@ static void write_error(char *message, size_t capacity, NSString *text) {
     }
 }
 
-static const char *url_fs_path(NSURL *url) {
-    return (url != nil && url.isFileURL) ? url.fileSystemRepresentation : NULL;
+static const char *url_fs_path(id value) {
+    if (![value isKindOfClass:[NSURL class]]) {
+        return NULL;
+    }
+    NSURL *url = (NSURL *)value;
+    return url.isFileURL ? url.fileSystemRepresentation : NULL;
 }
 
 @interface SkylisVolumeObserver : NSObject
@@ -31,22 +35,40 @@ static const char *url_fs_path(NSURL *url) {
 @implementation SkylisVolumeObserver
 
 - (void)didMount:(NSNotification *)notification {
-    if (self.callback == NULL) return;
-    NSURL *url = notification.userInfo[NSWorkspaceVolumeURLKey];
-    self.callback(1, url_fs_path(url), NULL);
+    @autoreleasepool {
+        @try {
+            if (self.callback == NULL) return;
+            id url = notification.userInfo[NSWorkspaceVolumeURLKey];
+            self.callback(1, url_fs_path(url), NULL);
+        } @catch (NSException *exception) {
+            (void)exception;
+        }
+    }
 }
 
 - (void)didUnmount:(NSNotification *)notification {
-    if (self.callback == NULL) return;
-    NSURL *url = notification.userInfo[NSWorkspaceVolumeURLKey];
-    self.callback(2, url_fs_path(url), NULL);
+    @autoreleasepool {
+        @try {
+            if (self.callback == NULL) return;
+            id url = notification.userInfo[NSWorkspaceVolumeURLKey];
+            self.callback(2, url_fs_path(url), NULL);
+        } @catch (NSException *exception) {
+            (void)exception;
+        }
+    }
 }
 
 - (void)didRename:(NSNotification *)notification {
-    if (self.callback == NULL) return;
-    NSURL *oldUrl = notification.userInfo[NSWorkspaceVolumeOldURLKey];
-    NSURL *newUrl = notification.userInfo[NSWorkspaceVolumeURLKey];
-    self.callback(3, url_fs_path(oldUrl), url_fs_path(newUrl));
+    @autoreleasepool {
+        @try {
+            if (self.callback == NULL) return;
+            id oldUrl = notification.userInfo[NSWorkspaceVolumeOldURLKey];
+            id newUrl = notification.userInfo[NSWorkspaceVolumeURLKey];
+            self.callback(3, url_fs_path(oldUrl), url_fs_path(newUrl));
+        } @catch (NSException *exception) {
+            (void)exception;
+        }
+    }
 }
 
 @end

@@ -595,8 +595,19 @@ mod windows {
         }
         fn delete_empty_key(&self, path: &str) -> Result<bool, String> {
             use windows_sys::Win32::{
-                Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE},
+                Foundation::{
+                    CloseHandle, ERROR_TRANSACTION_ALREADY_ABORTED, ERROR_TRANSACTION_NOT_ACTIVE,
+                    ERROR_TRANSACTIONAL_CONFLICT, HANDLE, INVALID_HANDLE_VALUE,
+                },
                 Storage::FileSystem::{CommitTransaction, CreateTransaction},
+            };
+            let is_tx_conflict = |code: u32| {
+                matches!(
+                    code,
+                    ERROR_TRANSACTION_NOT_ACTIVE
+                        | ERROR_TRANSACTION_ALREADY_ABORTED
+                        | ERROR_TRANSACTIONAL_CONFLICT
+                )
             };
             struct Transaction(HANDLE);
             impl Drop for Transaction {
@@ -662,6 +673,9 @@ mod windows {
                 )
             };
             if result != 0 {
+                if is_tx_conflict(result) {
+                    return Ok(false);
+                }
                 return Err(error(result));
             }
             if subkeys != 0 || values != 0 {
@@ -678,11 +692,21 @@ mod windows {
                 )
             };
             if result != 0 {
+                if is_tx_conflict(result) {
+                    return Ok(false);
+                }
                 return Err(error(result));
             }
             drop(key);
             if unsafe { CommitTransaction(transaction.0) } == 0 {
-                return Err(std::io::Error::last_os_error().to_string());
+                let err = std::io::Error::last_os_error();
+                if err
+                    .raw_os_error()
+                    .is_some_and(|code| is_tx_conflict(code as u32))
+                {
+                    return Ok(false);
+                }
+                return Err(err.to_string());
             }
             Ok(true)
         }

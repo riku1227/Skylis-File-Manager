@@ -227,6 +227,12 @@ mod imp {
 
     pub(super) fn shell_open(target: &std::ffi::OsStr) -> std::io::Result<()> {
         let file = wide(target);
+        if file[..file.len() - 1].contains(&0) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "path contains NUL",
+            ));
+        }
         let verb = wide("open".as_ref());
         // SAFETY: 引数はすべてNUL終端のUTF-16
         let r = unsafe {
@@ -324,16 +330,35 @@ mod imp {
         ))
     }
 
+    #[cfg(target_os = "macos")]
     pub fn open_with_default_app(path: &Path) -> std::io::Result<()> {
-        let cmd = if cfg!(target_os = "macos") {
-            "open"
-        } else {
-            "xdg-open"
-        };
-        std::process::Command::new(cmd)
+        let status = std::process::Command::new("/usr/bin/open")
+            .arg("--")
             .arg(path)
-            .spawn()
-            .map(|_| ())
+            .status()?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(std::io::Error::other(format!("open failed ({status})")))
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub fn open_with_default_app(path: &Path) -> std::io::Result<()> {
+        let target = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            std::path::absolute(path)?
+        };
+        let mut child = std::process::Command::new("xdg-open")
+            .arg(&target)
+            .spawn()?;
+        let _ = std::thread::Builder::new()
+            .name("xdg-open-reaper".into())
+            .spawn(move || {
+                let _ = child.wait();
+            });
+        Ok(())
     }
 }
 

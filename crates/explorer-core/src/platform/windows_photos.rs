@@ -6,6 +6,9 @@ use windows_sys::Win32::UI::Shell::{
 };
 
 pub(super) fn viewer_uri_if_default(path: &Path) -> Option<String> {
+    if path.as_os_str().encode_wide().any(|unit| unit == 0) {
+        return None;
+    }
     let extension = path.extension()?;
     let association: Vec<u16> = std::iter::once(b'.' as u16)
         .chain(extension.encode_wide())
@@ -46,7 +49,7 @@ fn is_photos_association(value: &str) -> bool {
 }
 
 fn encode_viewer_uri(path: &Path) -> Option<String> {
-    if !path.is_absolute() {
+    if !path.is_absolute() || path.as_os_str().encode_wide().any(|unit| unit == 0) {
         return None;
     }
     // Encode the full path as one query parameter, including any ampersands or percent signs.

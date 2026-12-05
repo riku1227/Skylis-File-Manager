@@ -1,6 +1,7 @@
 //! Writes best-effort local diagnostics when a Rust thread panics.
 use std::{
     backtrace::Backtrace,
+    cell::Cell,
     cmp::Reverse,
     collections::BinaryHeap,
     fs::{self, OpenOptions},
@@ -141,6 +142,20 @@ fn module_base() -> Option<usize> {
 }
 
 fn save(info: &PanicHookInfo<'_>) -> io::Result<()> {
+    thread_local! {
+        static IN_PANIC_REPORT: Cell<bool> = const { Cell::new(false) };
+    }
+    struct ReentrancyGuard;
+    impl Drop for ReentrancyGuard {
+        fn drop(&mut self) {
+            IN_PANIC_REPORT.with(|active| active.set(false));
+        }
+    }
+    if IN_PANIC_REPORT.with(|active| active.replace(true)) {
+        return Ok(());
+    }
+    let _reentrancy = ReentrancyGuard;
+
     static REPORT_LOCK: Mutex<()> = Mutex::new(());
     let _guard = match REPORT_LOCK.lock() {
         Ok(guard) => guard,
