@@ -4,7 +4,7 @@ use crate::{
 };
 use gpui::{Context, Entity, Global, Task};
 use std::{
-    io::{Read, Write},
+    io::Read,
     path::{Path, PathBuf},
 };
 
@@ -30,8 +30,10 @@ pub struct Preferences {
     pub permission_message: Option<String>,
     permission_task: Option<Task<()>>,
     pub integration_error: Option<String>,
+    #[cfg(windows)]
     integration_sender:
         async_channel::Sender<Option<(crate::folder_integration::Integration, bool)>>,
+    #[cfg(windows)]
     _integration_result: Task<()>,
 }
 
@@ -171,35 +173,7 @@ pub fn load() -> (Settings, Option<String>) {
 }
 
 fn save(path: &Path, value: &Settings) -> std::io::Result<()> {
-    std::fs::create_dir_all(path.parent().unwrap())?;
-    let temporary = path.with_extension(format!("{}.tmp", std::process::id()));
-    let mut file = std::fs::File::create(&temporary)?;
-    file.write_all(value.encode().as_bytes())?;
-    file.sync_all()?;
-    drop(file);
-    #[cfg(windows)]
-    {
-        use std::os::windows::ffi::OsStrExt;
-        use windows_sys::Win32::Storage::FileSystem::{
-            MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
-        };
-        let from: Vec<u16> = temporary.as_os_str().encode_wide().chain(Some(0)).collect();
-        let to: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-        // SAFETY: owned NUL-terminated paths live through the call; the destination is our settings file.
-        if unsafe {
-            MoveFileExW(
-                from.as_ptr(),
-                to.as_ptr(),
-                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-            )
-        } == 0
-        {
-            return Err(std::io::Error::last_os_error());
-        }
-    }
-    #[cfg(not(windows))]
-    std::fs::rename(temporary, path)?;
-    Ok(())
+    crate::atomic_file::write_atomic(path, value.encode().as_bytes())
 }
 
 impl Preferences {
@@ -218,7 +192,14 @@ impl Preferences {
             .name("settings-writer".into())
             .spawn(move || {
                 while let Ok(mut value) = rx.recv_blocking() {
-                    while let Ok(latest) = rx.try_recv() {
+                    let mut waiters = Vec::new();
+                    if let Some(done) = value.done.take() {
+                        waiters.push(done);
+                    }
+                    while let Ok(mut latest) = rx.try_recv() {
+                        if let Some(done) = latest.done.take() {
+                            waiters.push(done);
+                        }
                         value = latest;
                     }
                     let error = save(&path, &value.value)
@@ -229,7 +210,7 @@ impl Preferences {
                     }
                     let _ = result_pending.try_recv();
                     let _ = result_tx.try_send(error);
-                    if let Some(done) = value.done {
+                    for done in waiters {
                         let _ = done.try_send(());
                     }
                 }
@@ -276,49 +257,60 @@ impl Preferences {
                 }
             }
         });
-        let (integration_sender, integration_requests) =
-            async_channel::bounded::<Option<(crate::folder_integration::Integration, bool)>>(1);
-        let (integration_results, integration_receiver) = async_channel::bounded(1);
-        let spawned = std::thread::Builder::new()
-            .name("folder-integration".into())
-            .spawn(move || {
-                while let Ok(request) = integration_requests.recv_blocking() {
-                    let result = match request {
-                        Some((kind, enabled)) => {
-                            crate::folder_integration::set_enabled(kind, enabled)
-                                .and_then(|()| crate::folder_integration::query())
+        #[cfg(windows)]
+        let (integration_sender, integration_busy, integration_error, integration_result) = {
+            let (integration_sender, integration_requests) =
+                async_channel::bounded::<Option<(crate::folder_integration::Integration, bool)>>(1);
+            let (integration_results, integration_receiver) = async_channel::bounded(1);
+            let spawned = std::thread::Builder::new()
+                .name("folder-integration".into())
+                .spawn(move || {
+                    while let Ok(request) = integration_requests.recv_blocking() {
+                        let result = match request {
+                            Some((kind, enabled)) => {
+                                crate::folder_integration::set_enabled(kind, enabled)
+                                    .and_then(|()| crate::folder_integration::query())
+                            }
+                            None => crate::folder_integration::query(),
+                        };
+                        let result = match result {
+                            Ok(status) => (Some(status), None),
+                            Err(error) => (crate::folder_integration::query().ok(), Some(error)),
+                        };
+                        if integration_results.send_blocking(result).is_err() {
+                            break;
                         }
-                        None => crate::folder_integration::query(),
-                    };
-                    let result = match result {
-                        Ok(status) => (Some(status), None),
-                        Err(error) => (crate::folder_integration::query().ok(), Some(error)),
-                    };
-                    if integration_results.send_blocking(result).is_err() {
+                    }
+                });
+            let integration_error = spawned.err().map(|e| e.to_string());
+            let integration_busy = integration_error.is_none();
+            if integration_busy {
+                let _ = integration_sender.try_send(None);
+            }
+            let integration_result = cx.spawn(async move |this, cx| {
+                while let Ok(result) = integration_receiver.recv().await {
+                    if this
+                        .update(cx, |this, cx| {
+                            this.integration_busy = false;
+                            this.folder_integration = result.0;
+                            this.integration_error = result.1;
+                            cx.notify();
+                        })
+                        .is_err()
+                    {
                         break;
                     }
                 }
             });
-        let integration_error = spawned.err().map(|e| e.to_string());
-        let integration_busy = cfg!(windows) && integration_error.is_none();
-        if integration_busy {
-            let _ = integration_sender.try_send(None);
-        }
-        let integration_result = cx.spawn(async move |this, cx| {
-            while let Ok(result) = integration_receiver.recv().await {
-                if this
-                    .update(cx, |this, cx| {
-                        this.integration_busy = false;
-                        this.folder_integration = result.0;
-                        this.integration_error = result.1;
-                        cx.notify();
-                    })
-                    .is_err()
-                {
-                    break;
-                }
-            }
-        });
+            (
+                integration_sender,
+                integration_busy,
+                integration_error,
+                integration_result,
+            )
+        };
+        #[cfg(not(windows))]
+        let (integration_busy, integration_error) = (false, None);
         // Keep a receiver only to replace the pending snapshot without growing the queue.
         let show_hidden = initial.0.show_hidden;
         Self {
@@ -337,7 +329,9 @@ impl Preferences {
             permission_message: None,
             permission_task: None,
             integration_error,
+            #[cfg(windows)]
             integration_sender,
+            #[cfg(windows)]
             _integration_result: integration_result,
         }
     }
@@ -381,17 +375,36 @@ impl Preferences {
         enabled: bool,
         cx: &mut Context<Self>,
     ) {
-        if self.integration_busy {
-            return;
-        }
-        match self.integration_sender.try_send(Some((kind, enabled))) {
-            Ok(()) => {
-                self.integration_busy = true;
-                self.integration_error = None;
+        #[cfg(windows)]
+        {
+            if self.integration_busy {
+                return;
             }
-            Err(error) => self.integration_error = Some(error.to_string()),
+            match self.integration_sender.try_send(Some((kind, enabled))) {
+                Ok(()) => {
+                    self.integration_busy = true;
+                    self.integration_error = None;
+                }
+                Err(error) => self.integration_error = Some(error.to_string()),
+            }
+            cx.notify();
         }
-        cx.notify();
+        #[cfg(not(windows))]
+        {
+            let result = crate::folder_integration::set_enabled(kind, enabled)
+                .and_then(|()| crate::folder_integration::query());
+            match result {
+                Ok(status) => {
+                    self.folder_integration = Some(status);
+                    self.integration_error = None;
+                }
+                Err(error) => {
+                    self.folder_integration = crate::folder_integration::query().ok();
+                    self.integration_error = Some(error);
+                }
+            }
+            cx.notify();
+        }
     }
     pub fn set_show_hidden(&mut self, enabled: bool, cx: &mut Context<Self>) {
         self.change(|s| s.show_hidden = enabled, cx);
@@ -409,13 +422,16 @@ impl Preferences {
             crate::session::restoration_disabled(cx);
         }
         if self.writable {
+            let mut done = None;
             if self.writer.is_full() {
-                let _ = self.pending.try_recv();
+                if let Ok(evicted) = self.pending.try_recv() {
+                    done = evicted.done;
+                }
             }
             if let Err(e) = self.writer.try_send(SaveSettings {
                 value: self.value.clone(),
                 revision: self.revision,
-                done: None,
+                done,
             }) {
                 self.error = Some(format!("設定を保存できません: {e}"));
             }

@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod archive_jobs;
 mod assets;
+mod atomic_file;
 mod crash_report;
 mod diagnostics;
 mod directory_watch;
