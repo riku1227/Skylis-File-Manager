@@ -185,7 +185,9 @@ impl Explorer {
             tab.pane = self.pane;
             tab.attach_window(window, cx);
         });
-        let observer = cx.observe(tab, |_, _, cx| cx.notify());
+        let meta = cx.subscribe(tab, |_, _, _: &crate::folder::TabMetaChanged, cx| {
+            cx.notify()
+        });
         let events = cx.subscribe_in(
             tab,
             window,
@@ -209,7 +211,7 @@ impl Explorer {
             },
         );
         self.tab_subscriptions
-            .insert(tab.entity_id(), vec![observer, events]);
+            .insert(tab.entity_id(), vec![meta, events]);
     }
 
     pub(super) fn open_tab_at(

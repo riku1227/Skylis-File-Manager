@@ -24,7 +24,10 @@ impl FolderView {
         }
         if self.preview_open {
             #[cfg(target_os = "macos")]
-            let _ = crate::media::quicklook::close(w);
+            {
+                let _ = crate::media::quicklook::close(w);
+                self.quicklook_sync_path = None;
+            }
             self.close_preview(cx);
             return;
         }
@@ -40,6 +43,10 @@ impl FolderView {
         self.cancel_scroll_motion();
         self.preview_scope.cancel();
         self.preview_open = true;
+        #[cfg(target_os = "macos")]
+        {
+            self.quicklook_sync_path = Some(entry.path.clone());
+        }
         #[cfg(not(target_os = "macos"))]
         {
             let source = cx.entity();

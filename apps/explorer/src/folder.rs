@@ -63,6 +63,9 @@ pub enum FolderEvent {
 }
 impl gpui::EventEmitter<FolderEvent> for FolderView {}
 
+pub struct TabMetaChanged;
+impl gpui::EventEmitter<TabMetaChanged> for FolderView {}
+
 pub struct FolderView {
     descendants: name_search::SearchState,
     pending_select_path: Option<PathBuf>,
@@ -84,6 +87,8 @@ pub struct FolderView {
     inspector_scope: MediaScope,
     inspector_image: std::cell::RefCell<Option<(Entry, std::sync::Arc<gpui::RenderImage>)>>,
     preview_open: bool,
+    #[cfg(target_os = "macos")]
+    quicklook_sync_path: Option<PathBuf>,
     #[cfg(not(target_os = "macos"))]
     preview_window: Option<gpui::WindowHandle<preview_window::PreviewWindow>>,
     gallery: bool,
@@ -383,6 +388,8 @@ impl FolderView {
             inspector_scope: MediaScope::new(),
             inspector_image: Default::default(),
             preview_open: false,
+            #[cfg(target_os = "macos")]
+            quicklook_sync_path: None,
             #[cfg(not(target_os = "macos"))]
             preview_window: None,
             gallery: false,
@@ -701,6 +708,8 @@ impl FolderView {
         self.history.replace_current(next.clone());
         if !self.session_deferred {
             self.load(next, selected, cx);
+        } else {
+            cx.emit(TabMetaChanged);
         }
         cx.notify();
     }
@@ -881,6 +890,7 @@ impl FolderView {
         self.permission_observation = Default::default();
         self.notice = None;
         self.title_dirty = true;
+        cx.emit(TabMetaChanged);
         self.scroll.scroll_to_item(0, ScrollStrategy::Top);
 
         self.update_watch(location.path(), cx);
@@ -983,6 +993,7 @@ impl FolderView {
             ListingEvent::Done(stats) => {
                 self.permission_observation.record(Ok(()), stats.cancelled);
                 self.loading = false;
+                cx.emit(TabMetaChanged);
                 self.stats = Some(stats);
                 self.choose_auto_gallery(cx);
                 if !stats.cancelled {
@@ -999,6 +1010,7 @@ impl FolderView {
                 self.permission_observation.record(Err(kind), false);
                 self.startup_handoff = None;
                 self.loading = false;
+                cx.emit(TabMetaChanged);
                 self.error = Some(match kind {
                     std::io::ErrorKind::PermissionDenied => {
                         "このフォルダーにアクセスする権限がありません".into()
@@ -1600,12 +1612,22 @@ impl FolderView {
         }
         self.cancel_address(cx);
         self.cancel_scroll_motion();
+        #[cfg(target_os = "macos")]
+        if self.preview_open || self.quicklook_sync_path.take().is_some() {
+            let owner = self.owner_window;
+            cx.defer(move |cx| {
+                let _ = owner.update(cx, |_, window, _| {
+                    let _ = crate::media::quicklook::close(window);
+                });
+            });
+        }
         self.close_preview(cx);
         self.inspector_scope.cancel();
         self.close_display_settings(cx);
         self.close_search_filters(cx);
         self.context_menu = None;
         self.scrollbar_drag = None;
+        self.cancel_marquee();
         self.marquee = Default::default();
         self.typeahead = Default::default();
         cx.notify();
@@ -2493,7 +2515,9 @@ impl FolderView {
                     }
                 };
                 let &i = self.visible.get(ix)?;
-                let e = self.entries[i].clone();
+                let e = &self.entries[i];
+                let is_dir = e.kind == EntryKind::Dir;
+                let dir_path = (is_dir && !self.is_archive()).then(|| e.path.clone());
                 let dragging = self.is_drag_source(&e.path, cx);
                 let selected = self.item_is_selected(ix) && !dragging;
                 let name_color = if selected && focused {
@@ -2506,6 +2530,34 @@ impl FolderView {
                 } else {
                     t.c("text.muted")
                 };
+                let icon = self.object_icon(&e.path, is_dir, 18., window, cx);
+                let name_cell = self.render_inline_name(&e.path, t, cx).unwrap_or_else(|| {
+                    div()
+                        .id(("entry-name", ix))
+                        .debug_selector(move || format!("entry-name-{ix}").into())
+                        .truncate()
+                        .text_color(name_color)
+                        .when(selected, |d| d.font_weight(gpui::FontWeight::SEMIBOLD))
+                        .when(e.hidden, |d| d.opacity(0.55))
+                        .child(search_presentation::name_text(
+                            &e.name,
+                            name_matcher.ranges(e),
+                            t,
+                        ))
+                        .into_any_element()
+                });
+                let modified_text = e.modified.map(format::modified).unwrap_or_default();
+                let kind_text = (!narrow).then(|| e.kind_label());
+                let file_size_text = dir_path
+                    .is_none()
+                    .then(|| e.size.map(format::size).unwrap_or_else(|| "—".into()));
+                let size_element = if let Some(path) = dir_path.as_deref() {
+                    self.size_cell(path, t, cx)
+                } else {
+                    div()
+                        .child(file_size_text.unwrap_or_default())
+                        .into_any_element()
+                };
                 let row = row_surface(t, selected, focused)
                     .when(dragging, |d| d.opacity(0.45))
                     .child(
@@ -2515,28 +2567,8 @@ impl FolderView {
                             .gap(px(10.))
                             .flex_1()
                             .min_w_0()
-                            .child(self.object_icon(
-                                &e.path,
-                                e.kind == EntryKind::Dir,
-                                18.,
-                                window,
-                                cx,
-                            ))
-                            .child(self.render_inline_name(&e.path, t, cx).unwrap_or_else(|| {
-                                div()
-                                    .id(("entry-name", ix))
-                                    .debug_selector(move || format!("entry-name-{ix}").into())
-                                    .truncate()
-                                    .text_color(name_color)
-                                    .when(selected, |d| d.font_weight(gpui::FontWeight::SEMIBOLD))
-                                    .when(e.hidden, |d| d.opacity(0.55))
-                                    .child(search_presentation::name_text(
-                                        &e.name,
-                                        name_matcher.ranges(&e),
-                                        t,
-                                    ))
-                                    .into_any_element()
-                            })),
+                            .child(icon)
+                            .child(name_cell),
                     )
                     .child(
                         div()
@@ -2546,9 +2578,9 @@ impl FolderView {
                             .text_size(px(12.))
                             .text_color(meta_color)
                             .truncate()
-                            .child(e.modified.map(format::modified).unwrap_or_default()),
+                            .child(modified_text),
                     )
-                    .when(!narrow, |d| {
+                    .when_some(kind_text, |d, label| {
                         d.child(
                             div()
                                 .w(COL_KIND)
@@ -2557,7 +2589,7 @@ impl FolderView {
                                 .text_size(px(12.))
                                 .text_color(meta_color)
                                 .truncate()
-                                .child(e.kind_label()),
+                                .child(label),
                         )
                     })
                     .child(
@@ -2569,13 +2601,7 @@ impl FolderView {
                             .justify_end()
                             .text_size(px(12.))
                             .text_color(meta_color)
-                            .child(if e.kind == EntryKind::Dir && !self.is_archive() {
-                                self.size_cell(&e.path, t, cx)
-                            } else {
-                                div()
-                                    .child(e.size.map(format::size).unwrap_or_else(|| "—".into()))
-                                    .into_any_element()
-                            }),
+                            .child(size_element),
                     );
                 Some(
                     div()
@@ -2593,8 +2619,8 @@ impl FolderView {
                                     |drag: &FileDrag, _, cx| drag.external_payload(cx),
                                 )
                             })
-                            .when(e.kind == EntryKind::Dir && !self.is_archive(), |d| {
-                                Self::file_drop_target(d, Some(e.path.clone()), t, cx)
+                            .when_some(dir_path, |d, path| {
+                                Self::file_drop_target(d, Some(path), t, cx)
                             })
                             .on_mouse_down(
                                 MouseButton::Right,
@@ -3117,21 +3143,31 @@ impl Render for FolderView {
         #[cfg(target_os = "macos")]
         {
             if self.preview_open {
-                if let Some(entry) = self.selected_entry() {
-                    match crate::media::quicklook::update(&entry.path, window) {
-                        Ok(true) => (),
-                        Ok(false) => {
-                            self.preview_open = false;
-                            self.preview_scope.cancel();
+                if let Some(path) = self.selected_entry().map(|entry| entry.path.clone()) {
+                    if self.quicklook_sync_path.as_deref() != Some(path.as_path()) {
+                        match crate::media::quicklook::update(&path, window) {
+                            Ok(true) => {
+                                self.quicklook_sync_path = Some(path);
+                            }
+                            Ok(false) => {
+                                self.preview_open = false;
+                                self.quicklook_sync_path = None;
+                                self.preview_scope.cancel();
+                            }
+                            Err(error) => {
+                                self.preview_open = false;
+                                self.quicklook_sync_path = None;
+                                self.preview_scope.cancel();
+                                self.notice = Some(error);
+                            }
                         }
-                        Err(error) => {
-                            self.preview_open = false;
-                            self.preview_scope.cancel();
-                            self.notice = Some(error);
-                        }
+                    } else if !crate::media::quicklook::is_visible(window) {
+                        self.preview_open = false;
+                        self.quicklook_sync_path = None;
+                        self.preview_scope.cancel();
                     }
                 }
-            } else {
+            } else if self.quicklook_sync_path.take().is_some() {
                 let _ = crate::media::quicklook::close(window);
             }
         }
@@ -3217,16 +3253,18 @@ impl Render for FolderView {
                 MouseButton::Left,
                 cx.listener(|this, event: &gpui::MouseUpEvent, _, cx| {
                     this.release_marquee(event.position, cx);
-                    this.scrollbar_drag = None;
-                    cx.notify();
+                    if this.scrollbar_drag.take().is_some() {
+                        cx.notify();
+                    }
                 }),
             )
             .on_mouse_up_out(
                 MouseButton::Left,
                 cx.listener(|this, event: &gpui::MouseUpEvent, _, cx| {
                     this.release_marquee(event.position, cx);
-                    this.scrollbar_drag = None;
-                    cx.notify();
+                    if this.scrollbar_drag.take().is_some() {
+                        cx.notify();
+                    }
                 }),
             )
             .on_action(cx.listener(Self::select_all))
@@ -3303,6 +3341,11 @@ impl Render for FolderView {
                     return;
                 }
                 if this.preview_open {
+                    #[cfg(target_os = "macos")]
+                    {
+                        this.quicklook_sync_path = None;
+                        let _ = crate::media::quicklook::close(w);
+                    }
                     this.close_preview(cx);
                     return;
                 }

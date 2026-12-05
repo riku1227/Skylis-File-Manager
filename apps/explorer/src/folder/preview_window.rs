@@ -12,6 +12,7 @@ pub(super) struct PreviewWindow {
     displayed: Option<(Entry, PreviewContent)>,
     mode: ThemeMode,
     focus: FocusHandle,
+    applied_frame_rate_limit: Option<Option<f64>>,
     _subscriptions: Vec<gpui::Subscription>,
 }
 
@@ -92,6 +93,7 @@ impl PreviewWindow {
             displayed: None,
             mode,
             focus,
+            applied_frame_rate_limit: None,
             _subscriptions: vec![source_changed, source_released, media_changed],
         }
     }
@@ -139,7 +141,11 @@ impl Render for PreviewWindow {
         let high_refresh = cx
             .try_global::<crate::settings::SharedPreferences>()
             .is_none_or(|p| p.0.read(cx).value.high_refresh_rate);
-        let _ = window.set_frame_rate_limit((!high_refresh).then_some(60.));
+        let limit = (!high_refresh).then_some(60.0);
+        if self.applied_frame_rate_limit != Some(limit) {
+            let _ = window.set_frame_rate_limit(limit);
+            self.applied_frame_rate_limit = Some(limit);
+        }
         let content = self.media.update(cx, |media, cx| {
             media.get_preview(&self.entry, &self.scope, cx)
         });

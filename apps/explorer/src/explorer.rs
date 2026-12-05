@@ -83,6 +83,7 @@ pub struct Explorer {
     display_interval: Option<std::time::Duration>,
     _display_subscription: gpui::Subscription,
     diagnostics: Entity<crate::diagnostics::PerformanceDisplay>,
+    last_window_title: Option<String>,
 }
 impl Explorer {
     pub(crate) fn session_snapshot(
@@ -294,6 +295,7 @@ impl Explorer {
             cx.notify();
         })
         .detach();
+        cx.observe(&icons, |_, _, cx| cx.notify()).detach();
         cx.observe_window_appearance(window, |_, _, cx| cx.notify())
             .detach();
         cx.observe_window_activation(window, |this, window, cx| {
@@ -349,6 +351,7 @@ impl Explorer {
             display_interval: window.refresh_interval(cx),
             _display_subscription: display_subscription,
             diagnostics,
+            last_window_title: None,
         };
         for tab in this.tabs.clone() {
             this.watch_tab(&tab, window, cx);
@@ -459,7 +462,11 @@ impl Render for Explorer {
             return div().into_any_element();
         }
         let t = Theme::resolve(self.mode, window.appearance());
-        window.set_window_title(&self.tabs[self.active].read(cx).label());
+        let title = self.tabs[self.active].read(cx).label();
+        if self.last_window_title.as_deref() != Some(title.as_str()) {
+            window.set_window_title(&title);
+            self.last_window_title = Some(title);
+        }
         if self.settings_presence.sync(
             self.settings_open.then_some(()),
             crate::motion::MODAL,

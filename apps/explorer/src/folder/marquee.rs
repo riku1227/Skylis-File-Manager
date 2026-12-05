@@ -2,7 +2,7 @@
 //! is evaluated only for rendered items; paths are materialized once on release.
 use super::selection_geometry::{Layout, Rect, edge_scroll};
 use super::*;
-use gpui::{Bounds, Point, canvas, fill, point, size};
+use gpui::{BorderStyle, Bounds, Point, canvas, point, quad, size};
 use std::{cell::Cell, collections::BTreeSet, rc::Rc, time::Duration};
 
 #[derive(Clone, Copy)]
@@ -34,6 +34,7 @@ pub(super) struct Marquee {
 pub(super) struct MarqueeState {
     gesture: Option<Marquee>,
     bounds: Rc<Cell<Bounds<Pixels>>>,
+    in_progress: Rc<Cell<bool>>,
 }
 impl FolderView {
     fn marquee_layout(&self) -> Layout {
@@ -97,6 +98,7 @@ impl FolderView {
     }
     pub(super) fn cancel_marquee(&mut self) -> bool {
         // Selection is not mutated while dragging, so cancellation restores it for free.
+        self.marquee.in_progress.set(false);
         self.marquee.gesture.take().is_some()
     }
     fn start_marquee(&mut self, event: &MouseDownEvent, w: &mut Window, cx: &mut Context<Self>) {
@@ -137,6 +139,10 @@ impl FolderView {
         } else {
             Mode::Replace
         };
+        let baseline = match mode {
+            Mode::Replace => BTreeSet::new(),
+            Mode::Add | Mode::Toggle => self.multi_selection.clone(),
+        };
         self.marquee.gesture = Some(Marquee {
             start,
             pointer: event.position,
@@ -144,9 +150,10 @@ impl FolderView {
             viewport,
             layout,
             mode,
-            baseline: self.multi_selection.clone(),
+            baseline,
             dragged: false,
         });
+        self.marquee.in_progress.set(true);
         self.preview_scope.cancel();
         cx.stop_propagation();
         cx.notify();
@@ -242,6 +249,7 @@ impl FolderView {
         self.finish_marquee(cx);
     }
     pub(super) fn finish_marquee(&mut self, cx: &mut Context<Self>) {
+        self.marquee.in_progress.set(false);
         let Some(m) = self.marquee.gesture.take() else {
             return;
         };
@@ -332,6 +340,7 @@ impl FolderView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let bounds = self.marquee.bounds.clone();
+        let in_progress = self.marquee.in_progress.clone();
         let viewport = self.marquee.gesture.as_ref().map(|m| m.viewport);
         let view = cx.entity().downgrade();
         let on_move = cx
@@ -378,7 +387,7 @@ impl FolderView {
                         // Register before mouse-down too: multiple input events can
                         // arrive before the first active-gesture frame is painted.
                         w.on_mouse_event(move |event: &gpui::MouseMoveEvent, phase, w, cx| {
-                            if phase == gpui::DispatchPhase::Capture {
+                            if phase == gpui::DispatchPhase::Capture && in_progress.get() {
                                 on_move(event, w, cx);
                             }
                         });
@@ -393,22 +402,14 @@ impl FolderView {
                                     b.origin + point(px(x), px(y)),
                                     size(px(right - x), px(bottom - y)),
                                 );
-                                w.paint_quad(fill(region, t.c("selection.bg").opacity(0.35)));
-                                let border = t.c("focus.ring");
-                                for edge in [
-                                    Bounds::new(region.origin, size(region.size.width, px(1.))),
-                                    Bounds::new(
-                                        point(region.origin.x, region.bottom() - px(1.)),
-                                        size(region.size.width, px(1.)),
-                                    ),
-                                    Bounds::new(region.origin, size(px(1.), region.size.height)),
-                                    Bounds::new(
-                                        point(region.right() - px(1.), region.origin.y),
-                                        size(px(1.), region.size.height),
-                                    ),
-                                ] {
-                                    w.paint_quad(fill(edge, border));
-                                }
+                                w.paint_quad(quad(
+                                    region,
+                                    px(0.),
+                                    t.c("selection.bg").opacity(0.35),
+                                    px(1.),
+                                    t.c("focus.ring"),
+                                    BorderStyle::default(),
+                                ));
                             }
                         }
                     },
