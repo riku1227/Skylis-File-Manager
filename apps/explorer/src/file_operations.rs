@@ -259,10 +259,11 @@ pub(crate) fn transfer(
                 return macos_transfer(&prepared, kind);
             }
 
+            let mut resolver = volume::Resolver::new(kind, &prepared.destination);
             let kinds: Vec<_> = prepared
                 .paths
                 .iter()
-                .map(|path| volume::resolve(kind, path, &prepared.destination))
+                .map(|path| resolver.resolve(path))
                 .collect();
             worker.report_transfer_kind(kinds.iter().copied());
             let mut copy_paths = Vec::new();
@@ -328,6 +329,7 @@ fn prepare(paths: &[PathBuf], destination: &Path) -> anyhow::Result<Prepared> {
         .with_context(|| format!("保存先を開けません: {}", destination.display()))?;
     anyhow::ensure!(target.is_dir(), "保存先はフォルダーを指定してください");
     let mut sources = Vec::with_capacity(paths.len());
+    let mut seen = std::collections::HashSet::with_capacity(paths.len());
     for path in paths {
         let metadata = std::fs::symlink_metadata(path)
             .with_context(|| format!("項目を開けません: {}", path.display()))?;
@@ -374,26 +376,25 @@ fn prepare(paths: &[PathBuf], destination: &Path) -> anyhow::Result<Prepared> {
                 path.display()
             );
         }
-        if !sources
-            .iter()
-            .any(|(original, _, _, _): &(PathBuf, PathBuf, bool, bool)| original == path)
-        {
+        if seen.insert(path.as_path()) {
             sources.push((path.clone(), resolved, is_dir, link));
         }
     }
     // A folder plus one of its children is one operation, not two. Keep symbolic links as
     // distinct entries even if they resolve to the same target as another selected item.
+    let directories: std::collections::HashSet<&Path> = sources
+        .iter()
+        .filter(|(_, _, is_dir, parent_link)| *is_dir && !*parent_link)
+        .map(|(_, parent, _, _)| parent.as_path())
+        .collect();
     let paths = sources
         .iter()
-        .filter(|(path, resolved, _, link)| {
-            !sources.iter().any(|(other, parent, is_dir, parent_link)| {
-                other != path
-                    && *is_dir
-                    && !*parent_link
-                    && !*link
-                    && resolved != parent
-                    && resolved.starts_with(parent)
-            })
+        .filter(|(_, resolved, _, link)| {
+            *link
+                || !resolved
+                    .ancestors()
+                    .skip(1)
+                    .any(|ancestor| directories.contains(ancestor))
         })
         .map(|(path, _, _, _)| path.clone())
         .collect();

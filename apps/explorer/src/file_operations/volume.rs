@@ -1,15 +1,54 @@
 //! ドロップの既定動作。ファイルシステムへの問い合わせは転送ワーカー内だけで行う。
 use super::TransferKind;
-use std::path::Path;
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+};
 
-pub(super) fn resolve(kind: TransferKind, source: &Path, destination: &Path) -> TransferKind {
-    if kind != TransferKind::Automatic {
-        return kind;
+#[cfg(windows)]
+type VolumeId = Vec<u16>;
+#[cfg(not(windows))]
+type VolumeId = u64;
+
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
+pub(super) struct Resolver {
+    kind: TransferKind,
+    destination: Option<VolumeId>,
+    parents: HashMap<PathBuf, Option<VolumeId>>,
+}
+
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
+impl Resolver {
+    pub(super) fn new(kind: TransferKind, destination: &Path) -> Self {
+        let destination = (kind == TransferKind::Automatic)
+            .then(|| identity(destination))
+            .flatten();
+        Self {
+            kind,
+            destination,
+            parents: HashMap::new(),
+        }
     }
-    // リンク自身を移動するので、リンク先ではなく元の親フォルダーを調べる。
-    let source = source.parent().and_then(identity);
-    let destination = identity(destination);
-    resolve_identities(source.as_ref(), destination.as_ref())
+
+    pub(super) fn resolve(&mut self, source: &Path) -> TransferKind {
+        if self.kind != TransferKind::Automatic {
+            return self.kind;
+        }
+        // リンク自身を移動するので、リンク先ではなく元の親フォルダーを調べる。
+        let Some(parent) = source.parent() else {
+            return TransferKind::Copy;
+        };
+        if !self.parents.contains_key(parent) {
+            self.parents.insert(parent.to_path_buf(), identity(parent));
+        }
+        let source_id = self.parents.get(parent).and_then(Option::as_ref);
+        resolve_identities(source_id, self.destination.as_ref())
+    }
+}
+
+#[cfg(test)]
+fn resolve(kind: TransferKind, source: &Path, destination: &Path) -> TransferKind {
+    Resolver::new(kind, destination).resolve(source)
 }
 
 fn resolve_identities<T: Eq>(source: Option<&T>, destination: Option<&T>) -> TransferKind {

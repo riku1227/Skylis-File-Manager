@@ -498,43 +498,63 @@ struct Origin {
 
 // Require two positive tab-count observations. Unknown legacy/changed UI retains Explorer.
 // Count all tabs, including offscreen tabs. Never infer single-tab from foreground state.
-static bool single_tab(HWND root) {
-    struct Count {
-        unsigned tabs = 0;
-    } count;
-    EnumChildWindows(
-        root,
-        [](HWND child, LPARAM data) -> BOOL {
-            wchar_t cls[128]{};
-            if (GetClassNameW(child, cls, ARRAYSIZE(cls)) &&
-                wcscmp(cls, L"ShellTabWindowClass") == 0)
-                ++reinterpret_cast<Count *>(data)->tabs;
-            return TRUE;
-        },
-        reinterpret_cast<LPARAM>(&count));
-    if (count.tabs != 1)
-        return false;
+// Reuses only the stateless IUIAutomation/condition COM instances; tab counts are never cached.
+class TabChecker {
     ComPtr<IUIAutomation> automation;
-    ComPtr<IUIAutomationElement> element;
     ComPtr<IUIAutomationCondition> condition;
-    ComPtr<IUIAutomationElementArray> matches;
-    ComPtr<IUIAutomation2> bounded;
-    if (FAILED(CoCreateInstance(CLSID_CUIAutomation8, nullptr, CLSCTX_INPROC_SERVER,
-                                IID_PPV_ARGS(&automation))) ||
-        FAILED(automation.As(&bounded)) || FAILED(bounded->put_ConnectionTimeout(1000)) ||
-        FAILED(bounded->put_TransactionTimeout(1000)) ||
-        FAILED(automation->ElementFromHandle(root, &element)))
-        return false;
-    VARIANT type;
-    VariantInit(&type);
-    type.vt = VT_I4;
-    type.lVal = UIA_TabItemControlTypeId;
-    if (FAILED(automation->CreatePropertyCondition(UIA_ControlTypePropertyId, type, &condition)) ||
-        FAILED(element->FindAll(TreeScope_Descendants, condition.Get(), &matches)))
-        return false;
-    int length = 0;
-    return SUCCEEDED(matches->get_Length(&length)) && length == 1;
-}
+    bool initialized = false;
+
+    bool ensure_automation() {
+        if (initialized)
+            return automation && condition;
+        initialized = true;
+        ComPtr<IUIAutomation> uia;
+        ComPtr<IUIAutomation2> bounded;
+        ComPtr<IUIAutomationCondition> cond;
+        if (FAILED(CoCreateInstance(CLSID_CUIAutomation8, nullptr, CLSCTX_INPROC_SERVER,
+                                    IID_PPV_ARGS(&uia))) ||
+            FAILED(uia.As(&bounded)) || FAILED(bounded->put_ConnectionTimeout(1000)) ||
+            FAILED(bounded->put_TransactionTimeout(1000)))
+            return false;
+        VARIANT type;
+        VariantInit(&type);
+        type.vt = VT_I4;
+        type.lVal = UIA_TabItemControlTypeId;
+        if (FAILED(uia->CreatePropertyCondition(UIA_ControlTypePropertyId, type, &cond)))
+            return false;
+        automation = uia;
+        condition = cond;
+        return true;
+    }
+
+  public:
+    bool single_tab(HWND root) {
+        struct Count {
+            unsigned tabs = 0;
+        } count;
+        EnumChildWindows(
+            root,
+            [](HWND child, LPARAM data) -> BOOL {
+                wchar_t cls[128]{};
+                if (GetClassNameW(child, cls, ARRAYSIZE(cls)) &&
+                    wcscmp(cls, L"ShellTabWindowClass") == 0)
+                    ++reinterpret_cast<Count *>(data)->tabs;
+                return TRUE;
+            },
+            reinterpret_cast<LPARAM>(&count));
+        if (count.tabs != 1)
+            return false;
+        if (!ensure_automation())
+            return false;
+        ComPtr<IUIAutomationElement> element;
+        ComPtr<IUIAutomationElementArray> matches;
+        if (FAILED(automation->ElementFromHandle(root, &element)) ||
+            FAILED(element->FindAll(TreeScope_Descendants, condition.Get(), &matches)))
+            return false;
+        int length = 0;
+        return SUCCEEDED(matches->get_Length(&length)) && length == 1;
+    }
+};
 
 struct Request {
     std::unique_ptr<Origin> origin;
@@ -770,6 +790,7 @@ static void finish_request() {
         done = true;
         return;
     }
+    TabChecker tab_checker;
     auto inspect = [&] {
         if (!budget.available())
             return DWORD(0);
@@ -785,12 +806,15 @@ static void finish_request() {
             flags |= 1u << 2;
         if (folder_unchanged)
             flags |= 1u << 3;
-        if (single_tab(r.origin->root))
-            flags |= 1u << 4;
         if (view_unchanged)
             flags |= 1u << 5;
         if (alive(r.child.value))
             flags |= 1u << 6;
+        // Skip the UIA tree scan if any other close proof has already failed.
+        static constexpr DWORD ProofsWithoutTab = RequiredProofs & ~(1u << 4);
+        if ((flags & ProofsWithoutTab) == ProofsWithoutTab &&
+            tab_checker.single_tab(r.origin->root))
+            flags |= 1u << 4;
         return flags;
     };
     bool closed = false;

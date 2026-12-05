@@ -522,6 +522,7 @@ struct Work<'a> {
     decoded: u64,
     last_emit: Instant,
     directories: HashSet<String>,
+    buffer: Vec<u8>,
 }
 impl<'a> Work<'a> {
     fn new(
@@ -542,6 +543,7 @@ impl<'a> Work<'a> {
             decoded: 0,
             last_emit: Instant::now(),
             directories: HashSet::new(),
+            buffer: vec![0u8; COPY_BUFFER],
         }
     }
     fn emit(&mut self, force: bool) {
@@ -576,11 +578,10 @@ impl<'a> Work<'a> {
         expected: u64,
         selected: bool,
     ) -> Result<(), String> {
-        let mut buffer = vec![0u8; COPY_BUFFER];
         let mut read = 0u64;
         loop {
             check_cancel(self.cancel)?;
-            let count = reader.read(&mut buffer).map_err(error)?;
+            let count = reader.read(&mut self.buffer).map_err(error)?;
             if count == 0 {
                 break;
             }
@@ -591,7 +592,7 @@ impl<'a> Work<'a> {
                 return Err("宣言されたサイズを超える圧縮データです".into());
             }
             self.bytes(count, selected).map_err(error)?;
-            writer.write_all(&buffer[..count]).map_err(error)?;
+            writer.write_all(&self.buffer[..count]).map_err(error)?;
         }
         if read != expected {
             return Err("圧縮データが途中で終わっています".into());

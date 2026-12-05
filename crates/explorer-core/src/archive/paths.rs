@@ -377,39 +377,54 @@ pub(super) fn apply_zone(
         return Ok(());
     };
     #[cfg(windows)]
-    for entry in entries
-        .iter()
-        .filter(|e| !e.is_dir && selected_path(&e.path, selected))
     {
-        check_cancel(cancel)?;
-        let path = root.join(normalize(&entry.path)?);
-        let file = open_regular(&path)?;
-        if !volume_supports_named_streams(&file)? {
-            return Err("展開先のファイルシステムはダウンロード元の安全情報を保持できないため、展開を中止しました".into());
-        }
-        drop(file);
-        let mut stream = path.as_os_str().to_os_string();
-        stream.push(":Zone.Identifier");
-        let stream = PathBuf::from(stream);
-        let mut output = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&stream)
-            .map_err(|e| {
-                format!("ダウンロード元の安全情報を保存できないため、展開を中止しました: {e}")
-            })?;
-        output.write_all(zone).map_err(error)?;
-        output.sync_all().map_err(error)?;
-        drop(output);
-        // Do not publish if a filesystem silently discarded ADS or truncated the mark.
-        let mut actual = Vec::new();
-        File::open(&stream)
-            .map_err(error)?
-            .take(65_537)
-            .read_to_end(&mut actual)
-            .map_err(error)?;
-        if actual != zone {
-            return Err("ダウンロード元の安全情報を保持できないため、展開を中止しました".into());
+        let mut verified = false;
+        for entry in entries
+            .iter()
+            .filter(|e| !e.is_dir && selected_path(&e.path, selected))
+        {
+            check_cancel(cancel)?;
+            let path = root.join(normalize(&entry.path)?);
+            if !verified {
+                let file = open_regular(&path)?;
+                if !volume_supports_named_streams(&file)? {
+                    return Err("展開先のファイルシステムはダウンロード元の安全情報を保持できないため、展開を中止しました".into());
+                }
+            } else {
+                let meta = fs::symlink_metadata(&path).map_err(error)?;
+                check_not_redirect(&path, &meta)?;
+                if is_link(&meta) || !meta.is_file() {
+                    return Err("展開先の安全検証に失敗したため、展開を中止しました".into());
+                }
+            }
+            let mut stream = path.as_os_str().to_os_string();
+            stream.push(":Zone.Identifier");
+            let stream = PathBuf::from(stream);
+            let mut output = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&stream)
+                .map_err(|e| {
+                    format!("ダウンロード元の安全情報を保存できないため、展開を中止しました: {e}")
+                })?;
+            output.write_all(zone).map_err(error)?;
+            if !verified {
+                // Verify once per staging root that the volume genuinely persists ADS without truncation.
+                output.sync_all().map_err(error)?;
+                drop(output);
+                let mut actual = Vec::new();
+                File::open(&stream)
+                    .map_err(error)?
+                    .take(65_537)
+                    .read_to_end(&mut actual)
+                    .map_err(error)?;
+                if actual != zone {
+                    return Err(
+                        "ダウンロード元の安全情報を保持できないため、展開を中止しました".into(),
+                    );
+                }
+                verified = true;
+            }
         }
     }
     #[cfg(not(windows))]

@@ -100,6 +100,7 @@ fn preflight(reader: &mut (impl Read + Seek)) -> Result<usize, String> {
         return Err("ZIPの一覧情報の範囲が不正です".into());
     }
     reader.seek(SeekFrom::Start(start)).map_err(error)?;
+    let mut cd = io::BufReader::with_capacity(64 * 1024, reader);
     let mut consumed = 0u64;
     let mut names = 0usize;
     for _ in 0..count {
@@ -107,7 +108,7 @@ fn preflight(reader: &mut (impl Read + Seek)) -> Result<usize, String> {
             return Err("ZIPの一覧が途中で終わっています".into());
         }
         let mut header = [0; 46];
-        reader.read_exact(&mut header).map_err(error)?;
+        cd.read_exact(&mut header).map_err(error)?;
         if header[..4] != [0x50, 0x4b, 1, 2] {
             return Err("ZIPの一覧情報が壊れています".into());
         }
@@ -121,9 +122,7 @@ fn preflight(reader: &mut (impl Read + Seek)) -> Result<usize, String> {
         if consumed > bytes {
             return Err("ZIPの一覧情報が範囲外です".into());
         }
-        reader
-            .seek(SeekFrom::Current(extra as i64))
-            .map_err(error)?;
+        cd.seek_relative(extra as i64).map_err(error)?;
     }
     if consumed != bytes {
         return Err("ZIPの一覧サイズが一致しません".into());

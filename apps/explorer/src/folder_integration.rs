@@ -65,6 +65,9 @@ trait Registry {
     fn create_key(&self, key: &str) -> Result<bool, String>;
     /// Never recursively deletes or removes a key containing any values/subkeys.
     fn delete_empty_key(&self, key: &str) -> Result<bool, String>;
+    fn flush(&self) -> Result<(), String> {
+        Ok(())
+    }
 }
 #[cfg(any(windows, test))]
 const JOURNAL: &str = "Software\\Skylis\\FolderIntegrationBackupV1";
@@ -167,6 +170,9 @@ impl<R: Registry> Registry for ScopedRegistry<'_, R> {
     }
     fn delete_empty_key(&self, key: &str) -> Result<bool, String> {
         self.registry.delete_empty_key(key)
+    }
+    fn flush(&self) -> Result<(), String> {
+        self.registry.flush()
     }
 }
 #[cfg(any(windows, test))]
@@ -317,6 +323,7 @@ fn restore(registry: &impl Registry, changes: &[Change]) -> Result<(), String> {
         registry.write(JOURNAL, &name, None)?;
     }
     conflict |= !restore_keys(registry, changes)?;
+    registry.flush()?;
     if conflict {
         Err("別のアプリが変更した関連付けは保持しました。復元情報も残しています".into())
     } else {
@@ -361,7 +368,7 @@ fn install(registry: &impl Registry, changes: &[Change]) -> Result<(), String> {
             )?;
             registry.write(&change.key, change.name, Some(&change.value))?;
         }
-        Ok(())
+        registry.flush()
     })();
     if result.is_err() {
         let _ = restore(registry, changes);
@@ -816,7 +823,10 @@ mod windows {
             if result != 0 && !(value.is_none() && result == 2) {
                 return Err(error(result));
             }
-            let result = unsafe { RegFlushKey(key.0) };
+            Ok(())
+        }
+        fn flush(&self) -> Result<(), String> {
+            let result = unsafe { RegFlushKey(HKEY_CURRENT_USER) };
             if result != 0 {
                 return Err(error(result));
             }
