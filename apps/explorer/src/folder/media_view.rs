@@ -104,20 +104,24 @@ impl FolderView {
         if self.is_archive() {
             return self.object_icon(&entry.path, entry.is_dir_like(), 68., window, cx);
         }
+        {
+            let mut displayed = self.inspector_image.borrow_mut();
+            if displayed.as_ref().is_some_and(|(old, _)| {
+                old.path != entry.path || old.modified != entry.modified || old.size != entry.size
+            }) {
+                self.inspector_scope.cancel();
+                *displayed = None;
+            }
+        }
         let thumbnail = self.media.update(cx, |media, cx| {
             media.get_thumbnail(
                 entry,
                 (232. * window.scale_factor()).ceil() as u32,
-                &self.preview_scope,
+                &self.inspector_scope,
                 cx,
             )
         });
         let mut displayed = self.inspector_image.borrow_mut();
-        if displayed.as_ref().is_some_and(|(old, _)| {
-            old.path != entry.path || old.modified != entry.modified || old.size != entry.size
-        }) {
-            *displayed = None;
-        }
         if let Some(image) = thumbnail {
             let keep_existing = displayed.as_ref().is_some_and(|(_, old)| {
                 old.as_bytes(0).map_or(0, <[u8]>::len) > image.as_bytes(0).map_or(0, <[u8]>::len)

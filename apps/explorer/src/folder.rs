@@ -81,6 +81,7 @@ pub struct FolderView {
     media: Entity<MediaCache>,
     media_scope: MediaScope,
     preview_scope: MediaScope,
+    inspector_scope: MediaScope,
     inspector_image: std::cell::RefCell<Option<(Entry, std::sync::Arc<gpui::RenderImage>)>>,
     preview_open: bool,
     #[cfg(not(target_os = "macos"))]
@@ -379,6 +380,7 @@ impl FolderView {
             media,
             media_scope: MediaScope::new(),
             preview_scope: MediaScope::new(),
+            inspector_scope: MediaScope::new(),
             inspector_image: Default::default(),
             preview_open: false,
             #[cfg(not(target_os = "macos"))]
@@ -848,6 +850,7 @@ impl FolderView {
         self.cancel_address(cx);
         self.cancel_sizes(cx);
         self.media_scope.cancel();
+        self.inspector_scope.cancel();
         self.close_preview(cx);
         self.inspector_image.borrow_mut().take();
         self.gallery = self.gallery_override.unwrap_or(false);
@@ -1424,6 +1427,7 @@ impl FolderView {
         }
         self.typeahead = Default::default();
         self.preview_scope.cancel();
+        self.inspector_scope.cancel();
         self.multi_selection.clear();
         if let Some(&i) = self.visible.get(ix) {
             self.multi_selection.insert(self.entries[i].path.clone());
@@ -1590,6 +1594,23 @@ impl FolderView {
             || self.search_filter_focus(window, cx)
             || self.address.focus_handle(cx).is_focused(window)
     }
+    pub(crate) fn deactivate_for_switch(&mut self, changing: bool, cx: &mut Context<Self>) {
+        if changing {
+            self.pause_name_search(cx);
+        }
+        self.cancel_address(cx);
+        self.cancel_scroll_motion();
+        self.close_preview(cx);
+        self.inspector_scope.cancel();
+        self.close_display_settings(cx);
+        self.close_search_filters(cx);
+        self.context_menu = None;
+        self.scrollbar_drag = None;
+        self.marquee = Default::default();
+        self.typeahead = Default::default();
+        cx.notify();
+    }
+
     pub fn cancel_address(&mut self, cx: &mut Context<Self>) {
         self.editing_address = false;
         self.address_error = None;
@@ -2224,7 +2245,7 @@ impl FolderView {
                         .when(title == "ピン留め", |d| {
                             d.child(
                                 icon_button_with_color(
-                                    "unpin",
+                                    ("unpin", i),
                                     "icons/x.svg",
                                     true,
                                     t,
@@ -2233,6 +2254,7 @@ impl FolderView {
                                     } else {
                                         "icon.default"
                                     }),
+                                    Some("ピン留めを外す"),
                                 )
                                 .size(px(24.))
                                 .rounded(px(12.))
@@ -2642,7 +2664,7 @@ impl FolderView {
                     empty_state(
                         if self.loading {
                             "読み込み中…"
-                        } else if !self.query.is_empty() {
+                        } else if self.search_active() {
                             "一致する項目はありません"
                         } else {
                             "空のフォルダー"
@@ -3025,6 +3047,7 @@ impl Drop for FolderView {
         self.descendants.open_cancel.cancel();
         self.media_scope.cancel();
         self.preview_scope.cancel();
+        self.inspector_scope.cancel();
         self.cancel.cancel();
     }
 }
@@ -3451,21 +3474,48 @@ fn row_surface(t: Theme, selected: bool, focused: bool) -> gpui::Stateful<gpui::
         .when(!selected, |d| d.hover(|s| s.bg(t.c("state.hover"))))
 }
 
+fn icon_button_tooltip(id: &str) -> Option<&'static str> {
+    match id {
+        "back" => Some("戻る（Alt+←）"),
+        "forward" => Some("進む（Alt+→）"),
+        "up" => Some("上へ（Alt+↑）"),
+        "refresh" => Some("更新（F5）"),
+        "pane" => Some("詳細ペイン"),
+        "close-pane" => Some("詳細ペインを閉じる"),
+        "unpin" => Some("ピン留めを外す"),
+        "clear-search" => Some("検索をすべて解除"),
+        "new-tab" => Some("新しいタブ（Ctrl+T）"),
+        "clear-search-conditions" => Some("条件を解除"),
+        "settings" => Some("設定（Ctrl+,）"),
+        "close-settings" => Some("設定を閉じる（Esc）"),
+        "activity-close" | "close-tab-error" => Some("閉じる"),
+        _ => None,
+    }
+}
+
 pub fn icon_button(
     id: &'static str,
     icon: &'static str,
     enabled: bool,
     t: Theme,
 ) -> gpui::Stateful<gpui::Div> {
-    icon_button_with_color(id, icon, enabled, t, t.c("icon.default"))
+    icon_button_with_color(
+        id,
+        icon,
+        enabled,
+        t,
+        t.c("icon.default"),
+        icon_button_tooltip(id),
+    )
 }
 
 fn icon_button_with_color(
-    id: &'static str,
+    id: impl Into<gpui::ElementId>,
     icon: &'static str,
     enabled: bool,
     t: Theme,
     color: gpui::Rgba,
+    tooltip: Option<&'static str>,
 ) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
@@ -3480,26 +3530,10 @@ fn icon_button_with_color(
             d.cursor_pointer().hover(|s| s.bg(t.c("state.hover")))
         })
         .when(!enabled, |d| d.opacity(0.35))
-        .when(id != "display-settings-trigger", |d| {
+        .when_some(tooltip, |d, text| {
             d.tooltip(move |_, cx| {
                 cx.new(|_| Tip {
-                    text: match id {
-                        "back" => "戻る（Alt+←）",
-                        "forward" => "進む（Alt+→）",
-                        "up" => "上へ（Alt+↑）",
-                        "refresh" => "更新（F5）",
-                        "pane" => "詳細ペイン",
-                        "close-pane" => "詳細ペインを閉じる",
-                        "unpin" => "ピン留めを外す",
-                        "clear-search" => "検索をすべて解除",
-                        "new-tab" => "新しいタブ（Ctrl+T）",
-                        "display-settings-trigger" => "表示設定",
-                        "clear-search-conditions" => "条件を解除",
-                        "settings" => "設定（Ctrl+,）",
-                        "close-settings" => "設定を閉じる（Esc）",
-                        _ => "テーマ切替",
-                    }
-                    .into(),
+                    text: text.into(),
                     theme: t,
                 })
                 .into()

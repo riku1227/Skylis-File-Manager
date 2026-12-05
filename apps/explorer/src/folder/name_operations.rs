@@ -116,11 +116,39 @@ fn rename_exclusive(source: &Path, target: &Path) -> std::io::Result<()> {
     }
     #[cfg(target_os = "macos")]
     {
-        use std::{ffi::CString, os::unix::ffi::OsStrExt};
-        let source = CString::new(source.as_os_str().as_bytes())?;
-        let target = CString::new(target.as_os_str().as_bytes())?;
-        if unsafe { libc::renamex_np(source.as_ptr(), target.as_ptr(), libc::RENAME_EXCL) } != 0 {
-            return Err(std::io::Error::last_os_error());
+        use std::{
+            ffi::CString,
+            os::unix::{ffi::OsStrExt, fs::MetadataExt},
+        };
+        let source_c = CString::new(source.as_os_str().as_bytes())?;
+        let target_c = CString::new(target.as_os_str().as_bytes())?;
+        if unsafe { libc::renamex_np(source_c.as_ptr(), target_c.as_ptr(), libc::RENAME_EXCL) } != 0
+        {
+            let err = std::io::Error::last_os_error();
+            let same_case_fold_name = matches!(
+                (
+                    source.file_name().and_then(|n| n.to_str()),
+                    target.file_name().and_then(|n| n.to_str()),
+                ),
+                (Some(a), Some(b)) if a != b && a.to_lowercase() == b.to_lowercase()
+            );
+            let same_inode = err.kind() == std::io::ErrorKind::AlreadyExists
+                && same_case_fold_name
+                && source.parent() == target.parent()
+                && matches!(
+                    (
+                        std::fs::symlink_metadata(source),
+                        std::fs::symlink_metadata(target),
+                    ),
+                    (Ok(src), Ok(dst)) if src.dev() == dst.dev() && src.ino() == dst.ino()
+                );
+            if same_inode {
+                if unsafe { libc::rename(source_c.as_ptr(), target_c.as_ptr()) } != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                return Ok(());
+            }
+            return Err(err);
         }
         Ok(())
     }

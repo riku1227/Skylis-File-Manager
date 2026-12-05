@@ -454,13 +454,14 @@ impl FolderView {
         }
         self.context_menu = None;
         let origin = self.history.current().clone();
+        let generation = self.cancel.clone();
         let worker = cx
             .background_executor()
             .spawn(async move { name_operations::create_new_item(&parent, kind) });
         cx.spawn(async move |view, cx| {
             let result = worker.await;
             let _ = Self::with_owner(&view, cx, |view, _, cx| {
-                if *view.history.current() != origin {
+                if generation.is_cancelled() || *view.history.current() != origin {
                     return;
                 }
                 match result {
@@ -494,7 +495,10 @@ impl FolderView {
         // Listing events arrive without a window; open the editor through the owner.
         cx.spawn(async move |view, cx| {
             let _ = Self::with_owner(&view, cx, |view, window, cx| {
-                if view.name_editor.is_none() {
+                if view.name_editor.is_none()
+                    && !view.input_focused(window, cx)
+                    && (view.focus.contains_focused(window, cx) || view.focus.is_focused(window))
+                {
                     view.begin_rename(path, window, cx);
                 }
             });
