@@ -267,18 +267,24 @@ impl FolderView {
                                 )
                                 .size(px(24.))
                                 .rounded(px(12.))
-                                .track_focus(&self.pin_remove_focus[i])
+                                .track_focus(self.pin_remove_focus_handle(i))
                                 .tab_index(0)
                                 .debug_selector(move || format!("unpin-{i}"))
                                 .border_1()
                                 .border_color(t.c("focus.ring").opacity(0.))
                                 // Opacity preserves hit testing for touch; tapping the row
                                 // focuses this control so the next tap has a visible target.
-                                .opacity(if self.pin_remove_focus[i].is_focused(window) {
-                                    1.
-                                } else {
-                                    0.
-                                })
+                                .opacity(
+                                    if self
+                                        .pin_remove_focus
+                                        .get(i)
+                                        .is_some_and(|handle| handle.is_focused(window))
+                                    {
+                                        1.
+                                    } else {
+                                        0.
+                                    },
+                                )
                                 .group_hover("sidebar-place", |s| s.opacity(1.))
                                 .focus(|s| {
                                     s.opacity(1.).border_color(t.c(if active {
@@ -315,9 +321,9 @@ impl FolderView {
                                                 let target = if modifiers.shift && i == 0 {
                                                     &this.display_settings.trigger_focus
                                                 } else if modifiers.shift {
-                                                    &this.pin_remove_focus[i - 1]
+                                                    this.pin_remove_focus_handle(i - 1)
                                                 } else if i + 1 < this.pinned.len() {
-                                                    &this.pin_remove_focus[i + 1]
+                                                    this.pin_remove_focus_handle(i + 1)
                                                 } else {
                                                     &this.focus
                                                 };
@@ -336,7 +342,7 @@ impl FolderView {
                         .on_click(cx.listener(move |this, _, w, cx| {
                             this.navigate_to(path.clone(), w, cx);
                             if title == "ピン留め" {
-                                w.focus(&this.pin_remove_focus[i], cx);
+                                w.focus(this.pin_remove_focus_handle(i), cx);
                             }
                         })),
                 );

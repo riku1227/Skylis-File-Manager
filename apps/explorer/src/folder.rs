@@ -861,7 +861,7 @@ impl FolderView {
         self.media_scope.cancel();
         self.inspector_scope.cancel();
         self.close_preview(cx);
-        self.inspector_image.borrow_mut().take();
+        self.clear_inspector_image(cx);
         self.gallery = self.gallery_override.unwrap_or(false);
         self.gallery_rows.clear();
         self.context_menu = None;
@@ -1612,13 +1612,16 @@ impl FolderView {
         self.cancel_address(cx);
         self.cancel_scroll_motion();
         #[cfg(target_os = "macos")]
-        if self.preview_open || self.quicklook_sync_path.take().is_some() {
-            let owner = self.owner_window;
-            cx.defer(move |cx| {
-                let _ = owner.update(cx, |_, window, _| {
-                    let _ = crate::media::quicklook::close(window);
+        {
+            let had_quicklook = self.quicklook_sync_path.take().is_some();
+            if self.preview_open || had_quicklook {
+                let owner = self.owner_window;
+                cx.defer(move |cx| {
+                    let _ = owner.update(cx, |_, window, _| {
+                        let _ = crate::media::quicklook::close(window);
+                    });
                 });
-            });
+            }
         }
         self.close_preview(cx);
         self.inspector_scope.cancel();
@@ -1627,7 +1630,6 @@ impl FolderView {
         self.context_menu = None;
         self.scrollbar_drag = None;
         self.cancel_marquee();
-        self.marquee = Default::default();
         self.typeahead = Default::default();
         cx.notify();
     }
@@ -2322,13 +2324,24 @@ impl FolderView {
 }
 
 impl FolderView {
+    pub(super) fn pin_remove_focus_handle(&self, index: usize) -> &FocusHandle {
+        if index < self.pinned.len() {
+            self.pin_remove_focus.get(index).unwrap_or(&self.focus)
+        } else {
+            &self.focus
+        }
+    }
+
     fn sync_pin_remove_focus(&mut self, cx: &mut Context<Self>) {
         let target = self.pinned.len();
         if self.pin_remove_focus.len() < target {
             self.pin_remove_focus
                 .resize_with(target, || cx.focus_handle());
-        } else if self.pin_remove_focus.len() > target {
-            self.pin_remove_focus.truncate(target);
+        } else {
+            let cap = target.max(crate::settings_data::MAX_PINS);
+            if self.pin_remove_focus.len() > cap {
+                self.pin_remove_focus.truncate(cap);
+            }
         }
     }
 }
@@ -2381,6 +2394,11 @@ impl Render for FolderView {
                         self.quicklook_sync_path = None;
                         self.preview_scope.cancel();
                     }
+                } else {
+                    self.preview_open = false;
+                    self.quicklook_sync_path = None;
+                    self.preview_scope.cancel();
+                    let _ = crate::media::quicklook::close(window);
                 }
             } else if self.quicklook_sync_path.take().is_some() {
                 let _ = crate::media::quicklook::close(window);
@@ -2451,7 +2469,7 @@ impl Render for FolderView {
                             &this.display_settings.trigger_focus
                         }
                     } else if modifiers.shift && !this.pinned.is_empty() {
-                        &this.pin_remove_focus[this.pinned.len() - 1]
+                        this.pin_remove_focus_handle(this.pinned.len() - 1)
                     } else if modifiers.shift {
                         &this.display_settings.trigger_focus
                     } else {
