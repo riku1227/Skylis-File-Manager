@@ -1,5 +1,16 @@
 use super::*;
 use crate::media::MediaCache;
+use gpui::RenderImage;
+use std::sync::Arc;
+
+fn release_media_image(image: Arc<RenderImage>, media: &Entity<MediaCache>, cx: &mut App) {
+    if Arc::strong_count(&image) == 1 {
+        cx.drop_image(image, None);
+    } else {
+        drop(image);
+        media.update(cx, |media, cx| media.flush_pending_drops(cx));
+    }
+}
 
 #[derive(Clone)]
 pub(super) struct SharedMedia(pub Entity<MediaCache>);
@@ -24,7 +35,10 @@ impl FolderView {
         }
         if self.preview_open {
             #[cfg(target_os = "macos")]
-            let _ = crate::media::quicklook::close(w);
+            {
+                let _ = crate::media::quicklook::close(w);
+                self.quicklook_sync_path = None;
+            }
             self.close_preview(cx);
             return;
         }
@@ -40,6 +54,10 @@ impl FolderView {
         self.cancel_scroll_motion();
         self.preview_scope.cancel();
         self.preview_open = true;
+        #[cfg(target_os = "macos")]
+        {
+            self.quicklook_sync_path = Some(entry.path.clone());
+        }
         #[cfg(not(target_os = "macos"))]
         {
             let source = cx.entity();
@@ -95,6 +113,17 @@ impl FolderView {
         cx.notify();
     }
 
+    pub(super) fn clear_inspector_image(&self, cx: &mut Context<Self>) {
+        let old_image = self
+            .inspector_image
+            .borrow_mut()
+            .take()
+            .map(|(_, image)| image);
+        if let Some(old_image) = old_image {
+            release_media_image(old_image, &self.media, cx);
+        }
+    }
+
     pub(super) fn inspector_picture(
         &self,
         entry: &Entry,
@@ -102,32 +131,57 @@ impl FolderView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         if self.is_archive() {
+            self.clear_inspector_image(cx);
             return self.object_icon(&entry.path, entry.is_dir_like(), 68., window, cx);
+        }
+        let stale_image = {
+            let mut displayed = self.inspector_image.borrow_mut();
+            if displayed.as_ref().is_some_and(|(old, _)| {
+                old.path != entry.path || old.modified != entry.modified || old.size != entry.size
+            }) {
+                self.inspector_scope.cancel();
+                displayed.take().map(|(_, image)| image)
+            } else {
+                None
+            }
+        };
+        if let Some(old_image) = stale_image {
+            release_media_image(old_image, &self.media, cx);
         }
         let thumbnail = self.media.update(cx, |media, cx| {
             media.get_thumbnail(
                 entry,
                 (232. * window.scale_factor()).ceil() as u32,
-                &self.preview_scope,
+                &self.inspector_scope,
                 cx,
             )
         });
-        let mut displayed = self.inspector_image.borrow_mut();
-        if displayed.as_ref().is_some_and(|(old, _)| {
-            old.path != entry.path || old.modified != entry.modified || old.size != entry.size
-        }) {
-            *displayed = None;
+        let (replaced_image, current) = {
+            let mut displayed = self.inspector_image.borrow_mut();
+            let replaced = if let Some(image) = thumbnail {
+                let keep_existing = displayed.as_ref().is_some_and(|(_, old)| {
+                    Arc::ptr_eq(old, &image)
+                        || old.as_bytes(0).map_or(0, <[u8]>::len)
+                            > image.as_bytes(0).map_or(0, <[u8]>::len)
+                });
+                if !keep_existing {
+                    displayed
+                        .replace((entry.clone(), image))
+                        .map(|(_, old)| old)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let current = displayed.as_ref().map(|(_, image)| image.clone());
+            (replaced, current)
+        };
+        if let Some(old_image) = replaced_image {
+            release_media_image(old_image, &self.media, cx);
         }
-        if let Some(image) = thumbnail {
-            let keep_existing = displayed.as_ref().is_some_and(|(_, old)| {
-                old.as_bytes(0).map_or(0, <[u8]>::len) > image.as_bytes(0).map_or(0, <[u8]>::len)
-            });
-            if !keep_existing {
-                *displayed = Some((entry.clone(), image));
-            }
-        }
-        if let Some((_, image)) = displayed.as_ref() {
-            img(image.clone())
+        if let Some(image) = current {
+            img(image)
                 .size_full()
                 .object_fit(gpui::ObjectFit::Contain)
                 .into_any_element()

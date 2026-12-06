@@ -351,10 +351,11 @@ unsafe extern "system" fn window_proc(
 ) -> LRESULT {
     // Only CreateWindowExW supplies WM_NCCREATE, with a CREATESTRUCTW pointer. All subsequent
     // messages borrow HostState until DestroyWindow returns; the procedure never owns it.
-    unsafe {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
         if message == WM_NCCREATE {
-            let create = &*(lparam.0 as *const CREATESTRUCTW);
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, create.lpCreateParams as isize);
+            if let Some(create) = (lparam.0 as *const CREATESTRUCTW).as_ref() {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, create.lpCreateParams as isize);
+            }
         }
         if message == WM_NCDESTROY {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
@@ -392,7 +393,8 @@ unsafe extern "system" fn window_proc(
             }
         }
         DefWindowProcW(hwnd, message, wparam, lparam)
-    }
+    }))
+    .unwrap_or(LRESULT(0))
 }
 
 #[cfg(test)]

@@ -69,6 +69,7 @@ pub struct Explorer {
     settings_content_generation: usize,
     settings_scroll: gpui::ScrollHandle,
     settings_focus: FocusHandle,
+    fallback_focus: FocusHandle,
     last_saved_theme: crate::settings_data::ThemePreference,
     tab_subscriptions: std::collections::HashMap<gpui::EntityId, Vec<gpui::Subscription>>,
     tab_scroll: gpui::ScrollHandle,
@@ -82,6 +83,7 @@ pub struct Explorer {
     display_interval: Option<std::time::Duration>,
     _display_subscription: gpui::Subscription,
     diagnostics: Entity<crate::diagnostics::PerformanceDisplay>,
+    last_window_title: Option<String>,
 }
 impl Explorer {
     pub(crate) fn session_snapshot(
@@ -293,6 +295,7 @@ impl Explorer {
             cx.notify();
         })
         .detach();
+        cx.observe(&icons, |_, _, cx| cx.notify()).detach();
         cx.observe_window_appearance(window, |_, _, cx| cx.notify())
             .detach();
         cx.observe_window_activation(window, |this, window, cx| {
@@ -336,6 +339,7 @@ impl Explorer {
             settings_content_generation: 0,
             settings_scroll: gpui::ScrollHandle::new(),
             settings_focus: cx.focus_handle(),
+            fallback_focus: cx.focus_handle(),
             tab_subscriptions: Default::default(),
             tab_scroll: gpui::ScrollHandle::new(),
             tab_strip: Default::default(),
@@ -347,6 +351,7 @@ impl Explorer {
             display_interval: window.refresh_interval(cx),
             _display_subscription: display_subscription,
             diagnostics,
+            last_window_title: None,
         };
         for tab in this.tabs.clone() {
             this.watch_tab(&tab, window, cx);
@@ -359,22 +364,40 @@ impl Explorer {
             return;
         }
         let changing = index != self.active;
-        self.tabs[self.active].update(cx, |tab, cx| {
-            if changing {
-                tab.pause_name_search(cx);
-            }
-            tab.cancel_address(cx);
-            tab.cancel_scroll_motion();
-            tab.close_preview(cx);
-            tab.close_display_settings(cx);
-            tab.close_search_filters(cx);
-        });
+        if let Some(previous) = self.tabs.get(self.active) {
+            previous.update(cx, |tab, cx| tab.deactivate_for_switch(changing, cx));
+        }
+        self.tab_menu = None;
+        self.tab_error = None;
         self.active = index;
         self.tabs[index].update(cx, |tab, cx| {
             tab.compact = self.compact;
             tab.activate_session(cx);
         });
         window.focus(&self.tabs[index].focus_handle(cx), cx);
+        cx.notify();
+    }
+    fn open_settings(
+        &mut self,
+        category: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.activity.modal() {
+            return;
+        }
+        if let Some(category) = category {
+            self.select_settings_category(category);
+            self.settings_scroll.set_offset(gpui::point(px(0.), px(0.)));
+        }
+        self.settings_open = true;
+        self.tab_menu = None;
+        self.close_activity(window, cx);
+        crate::motion_preferences::refresh(cx);
+        if let Some(active) = self.tabs.get(self.active) {
+            active.update(cx, |tab, cx| tab.deactivate_for_switch(true, cx));
+        }
+        window.focus(&self.settings_focus, cx);
         cx.notify();
     }
     fn new_tab(&mut self, _: &NewTab, window: &mut Window, cx: &mut Context<Self>) {
@@ -388,10 +411,7 @@ impl Explorer {
         self.tab_motion
             .close(self.tabs[index].entity_id(), cx.reduce_motion());
         let removed = self.tabs.remove(index);
-        removed.update(cx, |tab, cx| {
-            tab.pause_name_search(cx);
-            tab.cancel_scroll_motion();
-        });
+        removed.update(cx, |tab, cx| tab.deactivate_for_switch(true, cx));
         self.tab_subscriptions.remove(&removed.entity_id());
         self.active = after_close(self.active, index, self.tabs.len());
         self.switch(self.active, window, cx);
@@ -430,7 +450,10 @@ fn after_close(active: usize, closed: usize, remaining: usize) -> usize {
 }
 impl Focusable for Explorer {
     fn focus_handle(&self, cx: &App) -> FocusHandle {
-        self.tabs[self.active].focus_handle(cx)
+        self.tabs
+            .get(self.active)
+            .or_else(|| self.tabs.first())
+            .map_or_else(|| self.fallback_focus.clone(), |t| t.focus_handle(cx))
     }
 }
 impl Render for Explorer {
@@ -439,7 +462,11 @@ impl Render for Explorer {
             return div().into_any_element();
         }
         let t = Theme::resolve(self.mode, window.appearance());
-        window.set_window_title(&self.tabs[self.active].read(cx).label());
+        let title = self.tabs[self.active].read(cx).label();
+        if self.last_window_title.as_deref() != Some(title.as_str()) {
+            window.set_window_title(&title);
+            self.last_window_title = Some(title);
+        }
         if self.settings_presence.sync(
             self.settings_open.then_some(()),
             crate::motion::MODAL,
@@ -538,37 +565,23 @@ impl Render for Explorer {
                 }
             }))
             .on_action(cx.listener(|this, _: &crate::OpenPermissions, w, cx| {
-                if cfg!(target_os = "macos") && !this.activity.modal() {
-                    this.select_settings_category(
-                        settings_panel::SettingsCategory::MacPermissions.index(),
+                if cfg!(target_os = "macos") {
+                    this.open_settings(
+                        Some(settings_panel::SettingsCategory::MacPermissions.index()),
+                        w,
+                        cx,
                     );
-                    this.settings_open = true;
-                    this.tabs[this.active].update(cx, |tab, cx| tab.pause_name_search(cx));
-                    this.settings_scroll.set_offset(gpui::point(px(0.), px(0.)));
-                    w.focus(&this.settings_focus, cx);
-                    cx.notify();
                 }
             }))
             .on_action(cx.listener(|this, _: &OpenSettings, w, cx| {
                 if this.activity.modal() {
                     return;
                 }
-                this.settings_open = !this.settings_open;
                 if this.settings_open {
-                    this.close_activity(w, cx);
-                    crate::motion_preferences::refresh(cx);
-                    this.tabs[this.active].update(cx, |tab, cx| {
-                        tab.pause_name_search(cx);
-                        tab.cancel_scroll_motion();
-                        tab.close_display_settings(cx);
-                        tab.close_search_filters(cx);
-                    });
-                    w.focus(&this.settings_focus, cx);
+                    this.close_settings(w, cx);
                 } else {
-                    this.tabs[this.active].update(cx, |tab, _| tab.activate_name_search());
-                    w.focus(&this.tabs[this.active].focus_handle(cx), cx);
+                    this.open_settings(None, w, cx);
                 }
-                cx.notify();
             }))
             .on_action(cx.listener(|this, action, w, cx| {
                 if !this.settings_open && !this.activity.modal() {
@@ -638,7 +651,28 @@ impl Render for Explorer {
                     }),
             )
             .when_some(self.tab_error.clone(), |d, message| {
-                d.child(div().px(px(12.)).py(px(6.)).child(message))
+                d.child(
+                    div()
+                        .id("tab-error-banner")
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.))
+                        .px(px(12.))
+                        .py(px(6.))
+                        .bg(t.c("surface.raised"))
+                        .border_b_1()
+                        .border_color(t.c("border.subtle"))
+                        .child(div().flex_1().min_w_0().child(message))
+                        .child(
+                            icon_button("close-tab-error", "icons/x.svg", true, t)
+                                .size(px(24.))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.tab_error = None;
+                                    cx.notify();
+                                })),
+                        ),
+                )
             })
             .child(
                 div()

@@ -73,15 +73,13 @@ pub(super) fn transfer(
 ) -> anyhow::Result<TransferOutcome> {
     let _apartment = Apartment::new()?;
     let destination = shell_item(&prepared.destination)?;
+    let mut resolver = volume::Resolver::new(kind, &prepared.destination);
     let mut sources = Vec::with_capacity(prepared.paths.len());
     for path in &prepared.paths {
         if worker.is_cancelled() {
             return Ok(TransferOutcome::Aborted);
         }
-        sources.push((
-            shell_item(path)?,
-            volume::resolve(kind, path, &prepared.destination),
-        ));
+        sources.push((shell_item(path)?, resolver.resolve(path)));
     }
     if kind == TransferKind::Automatic {
         worker.report_transfer_kind(sources.iter().map(|(_, kind)| *kind));
@@ -152,13 +150,14 @@ fn delete_batch(
 }
 
 fn recycle_silently(paths: &[PathBuf], worker: &mut JobWorker) -> anyhow::Result<TransferOutcome> {
+    let mut precheck = recycle::RecyclePrecheck::new();
     let mut candidates = Vec::new();
     let mut fallback = Vec::new();
     for path in paths {
         if worker.is_cancelled() {
             return Ok(TransferOutcome::Aborted);
         }
-        if recycle::cannot_recycle(path) {
+        if precheck.cannot_recycle(path) {
             fallback.push(path.clone());
         } else {
             candidates.push(path.as_path());

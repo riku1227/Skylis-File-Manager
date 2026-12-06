@@ -357,7 +357,7 @@ impl Explorer {
         self.activity.popup_open = false;
         let previous = self.activity.popup_previous.take();
         if self.activity.popup_focus.contains_focused(window, cx) {
-            let focus = previous.unwrap_or_else(|| self.tabs[self.active].focus_handle(cx));
+            let focus = previous.unwrap_or_else(|| self.focus_handle(cx));
             window.focus(&focus, cx);
         }
         cx.notify();
@@ -405,7 +405,7 @@ impl Explorer {
                     .activity
                     .sheet_previous
                     .take()
-                    .unwrap_or_else(|| self.tabs[self.active].focus_handle(cx));
+                    .unwrap_or_else(|| self.focus_handle(cx));
                 window.focus(&focus, cx);
             }
         }

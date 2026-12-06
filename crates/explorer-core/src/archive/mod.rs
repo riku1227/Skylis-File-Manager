@@ -80,14 +80,12 @@ pub fn inspect(path: &Path, cancel: &CancelToken) -> Result<ArchiveIndex, String
     };
     validate_entries(&entries)?;
     check_cancel(cancel)?;
-    let after = fs::symlink_metadata(path).map_err(error)?;
-    paths::check_not_redirect(path, &after)?;
-    if paths::is_link(&after)
-        || before.len() != after.len()
-        || before.modified().ok() != after.modified().ok()
-    {
-        return Err("読み込み中に圧縮ファイルが変更されました。更新してください".into());
-    }
+    verify_source_unchanged(
+        path,
+        before.len(),
+        before.modified().ok(),
+        "読み込み中に圧縮ファイルが変更されました。更新してください",
+    )?;
     Ok(ArchiveIndex {
         source: path.to_path_buf(),
         source_len: before.len(),
@@ -190,9 +188,12 @@ pub fn extract(
         }
     }
     check_cancel(cancel)?;
-    if !same_metadata(&fs::metadata(&current.source).map_err(error)?, &current) {
-        return Err("展開中に圧縮ファイルが変更されました。更新してください".into());
-    }
+    verify_source_unchanged(
+        &current.source,
+        current.source_len,
+        current.modified,
+        "展開中に圧縮ファイルが変更されました。更新してください",
+    )?;
     if paths::read_zone(&current.source)? != zone {
         return Err("展開中にダウンロード元の安全情報が変更されました".into());
     }
@@ -462,6 +463,24 @@ fn source_plan(
     Ok(result)
 }
 
+fn verify_source_unchanged(
+    path: &Path,
+    expected_len: u64,
+    expected_modified: Option<SystemTime>,
+    changed_message: &str,
+) -> Result<(), String> {
+    let after = fs::symlink_metadata(path).map_err(error)?;
+    paths::check_not_redirect(path, &after)?;
+    if paths::is_link(&after)
+        || !after.is_file()
+        || after.len() != expected_len
+        || after.modified().ok() != expected_modified
+    {
+        return Err(changed_message.into());
+    }
+    Ok(())
+}
+
 fn same_metadata(meta: &Metadata, index: &ArchiveIndex) -> bool {
     meta.len() == index.source_len && meta.modified().ok() == index.modified
 }
@@ -503,6 +522,7 @@ struct Work<'a> {
     decoded: u64,
     last_emit: Instant,
     directories: HashSet<String>,
+    buffer: Vec<u8>,
 }
 impl<'a> Work<'a> {
     fn new(
@@ -523,6 +543,7 @@ impl<'a> Work<'a> {
             decoded: 0,
             last_emit: Instant::now(),
             directories: HashSet::new(),
+            buffer: vec![0u8; COPY_BUFFER],
         }
     }
     fn emit(&mut self, force: bool) {
@@ -557,11 +578,10 @@ impl<'a> Work<'a> {
         expected: u64,
         selected: bool,
     ) -> Result<(), String> {
-        let mut buffer = vec![0u8; COPY_BUFFER];
         let mut read = 0u64;
         loop {
             check_cancel(self.cancel)?;
-            let count = reader.read(&mut buffer).map_err(error)?;
+            let count = reader.read(&mut self.buffer).map_err(error)?;
             if count == 0 {
                 break;
             }
@@ -572,7 +592,7 @@ impl<'a> Work<'a> {
                 return Err("宣言されたサイズを超える圧縮データです".into());
             }
             self.bytes(count, selected).map_err(error)?;
-            writer.write_all(&buffer[..count]).map_err(error)?;
+            writer.write_all(&self.buffer[..count]).map_err(error)?;
         }
         if read != expected {
             return Err("圧縮データが途中で終わっています".into());

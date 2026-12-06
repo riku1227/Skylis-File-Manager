@@ -178,7 +178,7 @@ impl FolderView {
                     if event.keystroke.modifiers.shift {
                         w.focus(&this.activity_trigger_focus, cx);
                     } else if !this.pinned.is_empty() {
-                        w.focus(&this.pin_remove_focus[0], cx);
+                        w.focus(this.pin_remove_focus_handle(0), cx);
                     } else {
                         w.focus(&this.focus, cx);
                     }

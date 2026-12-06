@@ -27,6 +27,26 @@ pub(super) struct SearchState {
     pub(super) open_pending: bool,
 }
 
+struct DrainGuard {
+    key: Key,
+    active: bool,
+}
+impl DrainGuard {
+    fn new(key: Key) -> Self {
+        Self { key, active: true }
+    }
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+impl Drop for DrainGuard {
+    fn drop(&mut self) {
+        if self.active {
+            service::drain_charge(self.key, Duration::ZERO, false);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -306,6 +326,62 @@ mod tests {
         })
         .unwrap();
     }
+    static DRAIN_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    #[test]
+    fn drain_guard_clears_ready_key_on_drop() {
+        let _lock = DRAIN_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let stale_key = Key {
+            owner: 0xDEAD_BEEF_0001,
+            epoch: 1,
+            generation: 1,
+        };
+        let other_key = Key {
+            owner: 0xDEAD_BEEF_0002,
+            epoch: 1,
+            generation: 1,
+        };
+        let guard = DrainGuard::new(stale_key);
+        assert!(service::drain_available(stale_key));
+        assert!(!service::drain_available(other_key));
+        service::drain_charge(other_key, Duration::ZERO, false);
+        drop(guard);
+        let _other_guard = DrainGuard::new(other_key);
+        assert!(service::drain_available(other_key));
+    }
+    #[gpui::test]
+    fn apply_name_search_event_early_returns_clear_drain_ready_key(cx: &mut gpui::TestAppContext) {
+        let _lock = DRAIN_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let w = fixture(cx);
+        w.update(cx, |v, _, cx| {
+            let stale_key = Key {
+                owner: 0xDEAD_BEEF_0010,
+                epoch: 1,
+                generation: 1,
+            };
+            let other_key = Key {
+                owner: 0xDEAD_BEEF_0011,
+                epoch: 1,
+                generation: 1,
+            };
+            let _other_guard = DrainGuard::new(other_key);
+
+            // Early return 1: mismatched/inactive key.
+            assert!(service::drain_available(stale_key));
+            assert!(!v.apply_name_search_event(stale_key, None, cx));
+            assert!(service::drain_available(other_key));
+            service::drain_charge(other_key, Duration::ZERO, false);
+
+            // Early return 2: active search with missing/expired ticket.
+            let active_key = v.search_key(cx);
+            v.descendants.active = true;
+            v.descendants.ticket = None;
+            assert!(service::drain_available(active_key));
+            assert!(!v.apply_name_search_event(active_key, None, cx));
+            assert!(!v.descendants.active);
+            assert!(service::drain_available(other_key));
+        })
+        .unwrap();
+    }
 }
 impl SearchState {
     pub(super) fn new(visible: bool) -> Self {
@@ -539,29 +615,84 @@ impl FolderView {
                 self.descendants.stopped = true;
             }
             Ok(ticket) => {
+                let receiver = ticket.receiver.clone();
+                let deadline = ticket.deadline;
                 self.descendants.ticket = Some(ticket);
                 self.descendants.active = true;
                 self.descendants.needs_start = false;
                 self.descendants.status = "検索待ち · 配下の結果はスナップショットです".into();
                 self.descendants.receive = Some(cx.spawn(async move |view, cx| {
+                    let mut drain_guard = DrainGuard::new(key);
                     loop {
-                        let again = view
-                            .update(cx, |view, cx| view.drain_name_search(key, cx))
-                            .unwrap_or(false);
-                        if !again {
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        if remaining.is_zero() {
+                            let _ = view.update(cx, |view, cx| view.expire_name_search(key, cx));
                             break;
                         }
-                        cx.background_executor()
-                            .timer(Duration::from_millis(16))
-                            .await;
+                        let next = {
+                            use std::task::Poll;
+                            let mut recv = std::pin::pin!(receiver.recv());
+                            let mut timer =
+                                std::pin::pin!(cx.background_executor().timer(remaining));
+                            std::future::poll_fn(|task_cx| {
+                                if let Poll::Ready(res) = recv.as_mut().poll(task_cx) {
+                                    return Poll::Ready(Some(res));
+                                }
+                                if timer.as_mut().poll(task_cx).is_ready() {
+                                    return Poll::Ready(None);
+                                }
+                                Poll::Pending
+                            })
+                            .await
+                        };
+                        let Some(received) = next else {
+                            let _ = view.update(cx, |view, cx| view.expire_name_search(key, cx));
+                            break;
+                        };
+                        while !service::drain_available(key) {
+                            let wait = deadline
+                                .saturating_duration_since(Instant::now())
+                                .min(Duration::from_millis(16));
+                            if wait.is_zero() {
+                                let _ =
+                                    view.update(cx, |view, cx| view.expire_name_search(key, cx));
+                                return;
+                            }
+                            cx.background_executor().timer(wait).await;
+                        }
+                        let again = match view.update(cx, |view, cx| {
+                            view.apply_name_search_event(key, received.ok(), cx)
+                        }) {
+                            Ok(again) => again,
+                            Err(_) => {
+                                service::drain_charge(key, Duration::ZERO, false);
+                                false
+                            }
+                        };
+                        if !again {
+                            drain_guard.disarm();
+                            break;
+                        }
                     }
                 }));
             }
         }
         cx.notify();
     }
+    fn expire_name_search(&mut self, key: Key, cx: &mut Context<Self>) {
+        if self.search_key(cx) != key || !self.descendants.active {
+            return;
+        }
+        self.descendants.ticket = None;
+        self.descendants.active = false;
+        self.descendants.stopped = true;
+        self.descendants.status = "30秒で停止しました · 表示済みの結果のみ".into();
+        cx.notify();
+    }
+    #[cfg(test)]
     fn drain_name_search(&mut self, key: Key, cx: &mut Context<Self>) -> bool {
         if self.search_key(cx) != key || !self.descendants.active {
+            service::drain_charge(key, Duration::ZERO, false);
             return false;
         }
         if self
@@ -570,11 +701,8 @@ impl FolderView {
             .as_ref()
             .is_none_or(|t| Instant::now() >= t.deadline)
         {
-            self.descendants.ticket = None;
-            self.descendants.active = false;
-            self.descendants.stopped = true;
-            self.descendants.status = "30秒で停止しました · 表示済みの結果のみ".into();
-            cx.notify();
+            service::drain_charge(key, Duration::ZERO, false);
+            self.expire_name_search(key, cx);
             return false;
         }
         let receiver = &self.descendants.ticket.as_ref().unwrap().receiver;
@@ -584,7 +712,6 @@ impl FolderView {
         if !service::drain_available(key) {
             return true;
         }
-        let started = Instant::now();
         // One channel event contains at most 64 hits; never rebuild direct rows here.
         let event = self
             .descendants
@@ -593,7 +720,37 @@ impl FolderView {
             .unwrap()
             .receiver
             .try_recv();
-        if let Ok(message) = event {
+        match event {
+            Ok(message) => self.apply_name_search_event(key, Some(message), cx),
+            Err(async_channel::TryRecvError::Closed) => self.apply_name_search_event(key, None, cx),
+            Err(async_channel::TryRecvError::Empty) => {
+                service::drain_charge(key, Duration::ZERO, false);
+                self.descendants.active
+            }
+        }
+    }
+    fn apply_name_search_event(
+        &mut self,
+        key: Key,
+        message: Option<Message>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.search_key(cx) != key || !self.descendants.active {
+            service::drain_charge(key, Duration::ZERO, false);
+            return false;
+        }
+        if self
+            .descendants
+            .ticket
+            .as_ref()
+            .is_none_or(|t| Instant::now() >= t.deadline)
+        {
+            service::drain_charge(key, Duration::ZERO, false);
+            self.expire_name_search(key, cx);
+            return false;
+        }
+        let started = Instant::now();
+        if let Some(message) = message {
             match message {
                 Message::Classified(locality) => {
                     self.descendants.locality = Some(locality);
@@ -648,7 +805,7 @@ impl FolderView {
                 }
             }
             cx.notify();
-        } else if matches!(event, Err(async_channel::TryRecvError::Closed)) {
+        } else {
             self.descendants.ticket = None;
             self.descendants.active = false;
             self.descendants.stopped = true;

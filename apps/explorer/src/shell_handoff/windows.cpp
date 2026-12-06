@@ -7,6 +7,7 @@
 #include <exdisp.h>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <ocidl.h>
 #include <shlobj.h>
 #include <shlwapi.h>
@@ -23,7 +24,11 @@ static const CLSID CLSID_SkylisSwitch = {
     0x8459d65f, 0x75c4, 0x4aa0, {0xb8, 0x73, 0x14, 0x7a, 0x17, 0xe1, 0x2c, 0x60}};
 static constexpr DWORD RequiredProofs = (1u << 7) - 1;
 extern "C" int skylis_handoff_accept_close(unsigned flags) {
-    return (flags & RequiredProofs) == RequiredProofs;
+    try {
+        return (flags & RequiredProofs) == RequiredProofs;
+    } catch (...) {
+        return 0;
+    }
 }
 template <typename Inspect, typename Close>
 static bool recheck_and_close(Inspect inspect, Close close) {
@@ -36,13 +41,17 @@ static bool recheck_and_close(Inspect inspect, Close close) {
     return close();
 }
 extern "C" unsigned skylis_handoff_test_recheck(unsigned first, unsigned second) {
-    unsigned inspected = 0, closed = 0;
-    recheck_and_close([&] { return inspected++ == 0 ? first : second; },
-                      [&] {
-                          ++closed;
-                          return true;
-                      });
-    return inspected | (closed << 8);
+    try {
+        unsigned inspected = 0, closed = 0;
+        recheck_and_close([&] { return inspected++ == 0 ? first : second; },
+                          [&] {
+                              ++closed;
+                              return true;
+                          });
+        return inspected | (closed << 8);
+    } catch (...) {
+        return 0;
+    }
 }
 
 struct Handle {
@@ -75,7 +84,7 @@ class CallBudget {
         std::atomic<bool> expired{false};
         Handle timeout_event;
     };
-    std::shared_ptr<State> state = std::make_shared<State>();
+    std::shared_ptr<State> state;
     std::thread watchdog;
     bool cancellation_enabled = false;
     bool valid = false;
@@ -90,10 +99,11 @@ class CallBudget {
   public:
     explicit CallBudget(DWORD milliseconds, HANDLE timeout_event = nullptr,
                         bool cancel_calls = true) {
-        state->timeout_event.reset(duplicate(timeout_event));
-        cancellation_enabled = cancel_calls && SUCCEEDED(CoEnableCallCancellation(nullptr));
-        const auto target_thread = GetCurrentThreadId();
         try {
+            state = std::make_shared<State>();
+            state->timeout_event.reset(duplicate(timeout_event));
+            cancellation_enabled = cancel_calls && SUCCEEDED(CoEnableCallCancellation(nullptr));
+            const auto target_thread = GetCurrentThreadId();
             watchdog = std::thread([shared = state, milliseconds, target_thread] {
                 const auto initialized = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
                 {
@@ -118,22 +128,27 @@ class CallBudget {
             });
             valid = true;
         } catch (...) {
-            state->expired.store(true);
+            if (state)
+                state->expired.store(true);
         }
     }
     ~CallBudget() {
-        {
-            std::lock_guard<std::mutex> lock(state->mutex);
-            state->finished = true;
+        if (state) {
+            {
+                std::lock_guard<std::mutex> lock(state->mutex);
+                state->finished = true;
+            }
+            state->wake.notify_one();
         }
-        state->wake.notify_one();
         if (watchdog.joinable())
             watchdog.join();
         if (cancellation_enabled)
             CoDisableCallCancellation(nullptr);
     }
-    bool available() const { return valid && !state->expired.load(); }
+    bool available() const { return valid && state && !state->expired.load(); }
     bool close(HWND window, HANDLE uncertain_event) {
+        if (!state)
+            return false;
         std::lock_guard<std::mutex> lock(state->mutex);
         if (!valid || state->expired.load())
             return false;
@@ -184,50 +199,67 @@ static bool events(Events &e, const wchar_t *token, bool create) {
     return true;
 }
 extern "C" void *skylis_handoff_open(const wchar_t *token) {
-    if (!valid_token(token))
+    try {
+        if (!valid_token(token))
+            return nullptr;
+        auto e = std::make_unique<Events>();
+        if (!events(*e, token, false))
+            return nullptr;
+        return e.release();
+    } catch (...) {
         return nullptr;
-    auto e = std::make_unique<Events>();
-    if (!events(*e, token, false))
-        return nullptr;
-    return e.release();
+    }
 }
 extern "C" int skylis_handoff_complete_wait(void *opaque) {
-    std::unique_ptr<Events> e(static_cast<Events *>(opaque));
-    if (!e || WaitForSingleObject(e->cancel.value, 0) == WAIT_OBJECT_0 || !SetEvent(e->ready.value))
-        return 2;
-    HANDLE handles[] = {e->cancel.value, e->closed.value, e->retained.value, e->uncertain.value};
-    auto result = WaitForMultipleObjects(4, handles, FALSE, 15000);
-    if (result == WAIT_OBJECT_0 + 1)
-        return 1;
-    if (result == WAIT_OBJECT_0 || result == WAIT_OBJECT_0 + 2)
-        return 2;
-    return 3;
+    try {
+        std::unique_ptr<Events> e(static_cast<Events *>(opaque));
+        if (!e || WaitForSingleObject(e->cancel.value, 0) == WAIT_OBJECT_0 ||
+            !SetEvent(e->ready.value))
+            return 2;
+        HANDLE handles[] = {e->cancel.value, e->closed.value, e->retained.value,
+                            e->uncertain.value};
+        auto result = WaitForMultipleObjects(4, handles, FALSE, 15000);
+        if (result == WAIT_OBJECT_0 + 1)
+            return 1;
+        if (result == WAIT_OBJECT_0 || result == WAIT_OBJECT_0 + 2)
+            return 2;
+        return 3;
+    } catch (...) {
+        return 3;
+    }
 }
 extern "C" void *skylis_handoff_duplicate(void *opaque) {
-    auto original = static_cast<Events *>(opaque);
-    if (!original)
-        return nullptr;
-    auto copy = std::make_unique<Events>();
-    struct Pair {
-        Handle *from;
-        Handle *to;
-    };
-    for (auto pair :
-         {Pair{&original->ready, &copy->ready}, Pair{&original->cancel, &copy->cancel},
-          Pair{&original->closed, &copy->closed}, Pair{&original->retained, &copy->retained},
-          Pair{&original->uncertain, &copy->uncertain}}) {
-        HANDLE duplicate = nullptr;
-        if (!DuplicateHandle(GetCurrentProcess(), pair.from->value, GetCurrentProcess(), &duplicate,
-                             0, FALSE, DUPLICATE_SAME_ACCESS))
+    try {
+        auto original = static_cast<Events *>(opaque);
+        if (!original)
             return nullptr;
-        pair.to->reset(duplicate);
+        auto copy = std::make_unique<Events>();
+        struct Pair {
+            Handle *from;
+            Handle *to;
+        };
+        for (auto pair :
+             {Pair{&original->ready, &copy->ready}, Pair{&original->cancel, &copy->cancel},
+              Pair{&original->closed, &copy->closed}, Pair{&original->retained, &copy->retained},
+              Pair{&original->uncertain, &copy->uncertain}}) {
+            HANDLE duplicate = nullptr;
+            if (!DuplicateHandle(GetCurrentProcess(), pair.from->value, GetCurrentProcess(),
+                                 &duplicate, 0, FALSE, DUPLICATE_SAME_ACCESS))
+                return nullptr;
+            pair.to->reset(duplicate);
+        }
+        return copy.release();
+    } catch (...) {
+        return nullptr;
     }
-    return copy.release();
 }
 extern "C" void skylis_handoff_cancel(void *opaque) {
-    std::unique_ptr<Events> e(static_cast<Events *>(opaque));
-    if (e)
-        SetEvent(e->cancel.value);
+    try {
+        std::unique_ptr<Events> e(static_cast<Events *>(opaque));
+        if (e)
+            SetEvent(e->cancel.value);
+    } catch (...) {
+    }
 }
 
 static std::wstring quote(const std::wstring &value) {
@@ -357,14 +389,18 @@ static bool filesystem_directory(const std::wstring &path) {
 extern "C" unsigned skylis_handoff_test_fallback(PCWSTR directory, PCWSTR parameters,
                                                   PWSTR output, unsigned capacity,
                                                   int check_directory) {
-    std::wstring dir, params, path;
-    if (!bounded_text(directory, dir) || !bounded_text(parameters, params) ||
-        !fallback_candidate(dir, params, path) ||
-        (check_directory && !filesystem_directory(path)) || !output || capacity <= path.size())
+    try {
+        std::wstring dir, params, path;
+        if (!bounded_text(directory, dir) || !bounded_text(parameters, params) ||
+            !fallback_candidate(dir, params, path) ||
+            (check_directory && !filesystem_directory(path)) || !output || capacity <= path.size())
+            return 0;
+        std::copy(path.begin(), path.end(), output);
+        output[path.size()] = 0;
+        return static_cast<unsigned>(path.size());
+    } catch (...) {
         return 0;
-    std::copy(path.begin(), path.end(), output);
-    output[path.size()] = 0;
-    return static_cast<unsigned>(path.size());
+    }
 }
 static bool view_folder(IShellView *view, Pidl &pidl, std::wstring &path) {
     ComPtr<IFolderView> folder;
@@ -389,16 +425,16 @@ static bool process_identity(HWND hwnd, DWORD &pid, FILETIME &creation) {
     Handle process(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid));
     if (!process.value)
         return false;
-    wchar_t image[32768];
-    DWORD len = ARRAYSIZE(image);
-    if (!QueryFullProcessImageNameW(process.value, 0, image, &len))
+    std::vector<wchar_t> image(32768);
+    DWORD len = static_cast<DWORD>(image.size());
+    if (!QueryFullProcessImageNameW(process.value, 0, image.data(), &len))
         return false;
-    wchar_t windows[32768];
-    UINT count = GetWindowsDirectoryW(windows, ARRAYSIZE(windows));
-    if (!count || count >= ARRAYSIZE(windows))
+    std::vector<wchar_t> windows(32768);
+    UINT count = GetWindowsDirectoryW(windows.data(), static_cast<UINT>(windows.size()));
+    if (!count || count >= windows.size())
         return false;
-    auto expected = std::wstring(windows, count) + L"\\explorer.exe";
-    if (_wcsicmp(image, expected.c_str()) != 0)
+    auto expected = std::wstring(windows.data(), count) + L"\\explorer.exe";
+    if (_wcsicmp(image.data(), expected.c_str()) != 0)
         return false;
     FILETIME exit{}, kernel{}, user{};
     return GetProcessTimes(process.value, &creation, &exit, &kernel, &user) != FALSE;
@@ -462,43 +498,63 @@ struct Origin {
 
 // Require two positive tab-count observations. Unknown legacy/changed UI retains Explorer.
 // Count all tabs, including offscreen tabs. Never infer single-tab from foreground state.
-static bool single_tab(HWND root) {
-    struct Count {
-        unsigned tabs = 0;
-    } count;
-    EnumChildWindows(
-        root,
-        [](HWND child, LPARAM data) -> BOOL {
-            wchar_t cls[128]{};
-            if (GetClassNameW(child, cls, ARRAYSIZE(cls)) &&
-                wcscmp(cls, L"ShellTabWindowClass") == 0)
-                ++reinterpret_cast<Count *>(data)->tabs;
-            return TRUE;
-        },
-        reinterpret_cast<LPARAM>(&count));
-    if (count.tabs != 1)
-        return false;
+// Reuses only the stateless IUIAutomation/condition COM instances; tab counts are never cached.
+class TabChecker {
     ComPtr<IUIAutomation> automation;
-    ComPtr<IUIAutomationElement> element;
     ComPtr<IUIAutomationCondition> condition;
-    ComPtr<IUIAutomationElementArray> matches;
-    ComPtr<IUIAutomation2> bounded;
-    if (FAILED(CoCreateInstance(CLSID_CUIAutomation8, nullptr, CLSCTX_INPROC_SERVER,
-                                IID_PPV_ARGS(&automation))) ||
-        FAILED(automation.As(&bounded)) || FAILED(bounded->put_ConnectionTimeout(1000)) ||
-        FAILED(bounded->put_TransactionTimeout(1000)) ||
-        FAILED(automation->ElementFromHandle(root, &element)))
-        return false;
-    VARIANT type;
-    VariantInit(&type);
-    type.vt = VT_I4;
-    type.lVal = UIA_TabItemControlTypeId;
-    if (FAILED(automation->CreatePropertyCondition(UIA_ControlTypePropertyId, type, &condition)) ||
-        FAILED(element->FindAll(TreeScope_Descendants, condition.Get(), &matches)))
-        return false;
-    int length = 0;
-    return SUCCEEDED(matches->get_Length(&length)) && length == 1;
-}
+    bool initialized = false;
+
+    bool ensure_automation() {
+        if (initialized)
+            return automation && condition;
+        initialized = true;
+        ComPtr<IUIAutomation> uia;
+        ComPtr<IUIAutomation2> bounded;
+        ComPtr<IUIAutomationCondition> cond;
+        if (FAILED(CoCreateInstance(CLSID_CUIAutomation8, nullptr, CLSCTX_INPROC_SERVER,
+                                    IID_PPV_ARGS(&uia))) ||
+            FAILED(uia.As(&bounded)) || FAILED(bounded->put_ConnectionTimeout(1000)) ||
+            FAILED(bounded->put_TransactionTimeout(1000)))
+            return false;
+        VARIANT type;
+        VariantInit(&type);
+        type.vt = VT_I4;
+        type.lVal = UIA_TabItemControlTypeId;
+        if (FAILED(uia->CreatePropertyCondition(UIA_ControlTypePropertyId, type, &cond)))
+            return false;
+        automation = uia;
+        condition = cond;
+        return true;
+    }
+
+  public:
+    bool single_tab(HWND root) {
+        struct Count {
+            unsigned tabs = 0;
+        } count;
+        EnumChildWindows(
+            root,
+            [](HWND child, LPARAM data) -> BOOL {
+                wchar_t cls[128]{};
+                if (GetClassNameW(child, cls, ARRAYSIZE(cls)) &&
+                    wcscmp(cls, L"ShellTabWindowClass") == 0)
+                    ++reinterpret_cast<Count *>(data)->tabs;
+                return TRUE;
+            },
+            reinterpret_cast<LPARAM>(&count));
+        if (count.tabs != 1)
+            return false;
+        if (!ensure_automation())
+            return false;
+        ComPtr<IUIAutomationElement> element;
+        ComPtr<IUIAutomationElementArray> matches;
+        if (FAILED(automation->ElementFromHandle(root, &element)) ||
+            FAILED(element->FindAll(TreeScope_Descendants, condition.Get(), &matches)))
+            return false;
+        int length = 0;
+        return SUCCEEDED(matches->get_Length(&length)) && length == 1;
+    }
+};
 
 struct Request {
     std::unique_ptr<Origin> origin;
@@ -546,97 +602,133 @@ class Command final : public IExecuteCommand,
     }
     HRESULT STDMETHODCALLTYPE Initialize(PCWSTR, IPropertyBag *) override { return S_OK; }
     HRESULT STDMETHODCALLTYPE SetSite(IUnknown *value) override {
-        site = value;
-        return S_OK;
+        try {
+            site = value;
+            return S_OK;
+        } catch (...) {
+            return E_FAIL;
+        }
     }
     HRESULT STDMETHODCALLTYPE GetSite(REFIID iid, void **value) override {
-        if (!value)
-            return E_POINTER;
-        *value = nullptr;
-        return site ? site->QueryInterface(iid, value) : E_FAIL;
+        try {
+            if (!value)
+                return E_POINTER;
+            *value = nullptr;
+            return site ? site->QueryInterface(iid, value) : E_FAIL;
+        } catch (...) {
+            return E_FAIL;
+        }
     }
     HRESULT STDMETHODCALLTYPE SetSelection(IShellItemArray *value) override {
-        selection = value;
-        return S_OK;
+        try {
+            selection = value;
+            return S_OK;
+        } catch (...) {
+            return E_FAIL;
+        }
     }
     HRESULT STDMETHODCALLTYPE GetSelection(REFIID iid, void **value) override {
-        if (!value)
-            return E_POINTER;
-        *value = nullptr;
-        return selection ? selection->QueryInterface(iid, value) : E_FAIL;
+        try {
+            if (!value)
+                return E_POINTER;
+            *value = nullptr;
+            return selection ? selection->QueryInterface(iid, value) : E_FAIL;
+        } catch (...) {
+            return E_FAIL;
+        }
     }
     HRESULT STDMETHODCALLTYPE SetKeyState(DWORD) override { return S_OK; }
     HRESULT STDMETHODCALLTYPE SetParameters(PCWSTR value) override {
-        return bounded_text(value, parameters) ? S_OK : E_INVALIDARG;
+        try {
+            return bounded_text(value, parameters) ? S_OK : E_INVALIDARG;
+        } catch (const std::bad_alloc &) {
+            return E_OUTOFMEMORY;
+        } catch (...) {
+            return E_FAIL;
+        }
     }
     HRESULT STDMETHODCALLTYPE SetPosition(POINT) override { return S_OK; }
     HRESULT STDMETHODCALLTYPE SetShowWindow(int) override { return S_OK; }
     HRESULT STDMETHODCALLTYPE SetNoShowUI(BOOL) override { return S_OK; }
     HRESULT STDMETHODCALLTYPE SetDirectory(PCWSTR value) override {
-        return bounded_text(value, directory) ? S_OK : E_INVALIDARG;
+        try {
+            return bounded_text(value, directory) ? S_OK : E_INVALIDARG;
+        } catch (const std::bad_alloc &) {
+            return E_OUTOFMEMORY;
+        } catch (...) {
+            return E_FAIL;
+        }
     }
     HRESULT STDMETHODCALLTYPE Execute() override {
-        if (invoked)
-            return HRESULT_FROM_WIN32(ERROR_BUSY);
-        invoked = true;
-        CallBudget budget(6000);
-        if (!budget.available()) {
-            done = true;
-            return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
-        }
-        auto request = std::make_unique<Request>();
-        request->origin = std::make_unique<Origin>();
-        bool trusted = request->origin->capture(site.Get());
-        std::wstring path = request->origin->path;
-        if (path.empty() && selection) {
-            DWORD count = 0;
-            ComPtr<IShellItem> item;
-            SFGAOF attributes = 0;
-            PWSTR raw = nullptr;
-            if (SUCCEEDED(selection->GetCount(&count)) && count == 1 &&
-                SUCCEEDED(selection->GetItemAt(0, &item)) &&
-                SUCCEEDED(item->GetAttributes(SFGAO_FOLDER | SFGAO_FILESYSTEM, &attributes)) &&
-                (attributes & (SFGAO_FOLDER | SFGAO_FILESYSTEM)) ==
-                    (SFGAO_FOLDER | SFGAO_FILESYSTEM) &&
-                SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &raw))) {
-                path = raw;
-                CoTaskMemFree(raw);
+        try {
+            if (invoked)
+                return HRESULT_FROM_WIN32(ERROR_BUSY);
+            invoked = true;
+            CallBudget budget(6000);
+            if (!budget.available()) {
+                done = true;
+                return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
             }
-        }
-        if (path.empty()) {
-            // This opens a verified directory only. Invocation parameters never authorize close.
-            trusted = false;
-            if (!fallback_candidate(directory, parameters, path) || !filesystem_directory(path))
-                path.clear();
-        }
-        if (path.empty()) {
-            done = true;
-            return HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED);
-        }
-        GUID guid{};
-        wchar_t text[40]{};
-        std::wstring token;
-        if (trusted && SUCCEEDED(CoCreateGuid(&guid)) &&
-            StringFromGUID2(guid, text, ARRAYSIZE(text))) {
-            token.assign(text + 1, 36);
-            if (!events(request->events, token.c_str(), true))
-                token.clear();
-        }
-        if (!budget.available()) {
-            done = true;
-            return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
-        }
-        if (!launch(path, token, request->child)) {
-            done = true;
-            return HRESULT_FROM_WIN32(GetLastError());
-        }
-        if (token.empty()) {
-            done = true;
+            auto request = std::make_unique<Request>();
+            request->origin = std::make_unique<Origin>();
+            bool trusted = request->origin->capture(site.Get());
+            std::wstring path = request->origin->path;
+            if (path.empty() && selection) {
+                DWORD count = 0;
+                ComPtr<IShellItem> item;
+                SFGAOF attributes = 0;
+                PWSTR raw = nullptr;
+                if (SUCCEEDED(selection->GetCount(&count)) && count == 1 &&
+                    SUCCEEDED(selection->GetItemAt(0, &item)) &&
+                    SUCCEEDED(item->GetAttributes(SFGAO_FOLDER | SFGAO_FILESYSTEM, &attributes)) &&
+                    (attributes & (SFGAO_FOLDER | SFGAO_FILESYSTEM)) ==
+                        (SFGAO_FOLDER | SFGAO_FILESYSTEM) &&
+                    SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &raw))) {
+                    path = raw;
+                    CoTaskMemFree(raw);
+                }
+            }
+            if (path.empty()) {
+                // This opens a verified directory only. Invocation parameters never authorize close.
+                trusted = false;
+                if (!fallback_candidate(directory, parameters, path) || !filesystem_directory(path))
+                    path.clear();
+            }
+            if (path.empty()) {
+                done = true;
+                return HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED);
+            }
+            GUID guid{};
+            wchar_t text[40]{};
+            std::wstring token;
+            if (trusted && SUCCEEDED(CoCreateGuid(&guid)) &&
+                StringFromGUID2(guid, text, ARRAYSIZE(text))) {
+                token.assign(text + 1, 36);
+                if (!events(request->events, token.c_str(), true))
+                    token.clear();
+            }
+            if (!budget.available()) {
+                done = true;
+                return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+            }
+            if (!launch(path, token, request->child)) {
+                done = true;
+                return HRESULT_FROM_WIN32(GetLastError());
+            }
+            if (token.empty()) {
+                done = true;
+                return S_OK;
+            }
+            request->started = GetTickCount64();
+            pending = std::move(request);
             return S_OK;
+        } catch (const std::bad_alloc &) {
+            done = true;
+            return E_OUTOFMEMORY;
+        } catch (...) {
+            done = true;
+            return E_FAIL;
         }
-        request->started = GetTickCount64();
-        pending = std::move(request);
-        return S_OK;
     }
 };
 class Factory final : public IClassFactory {
@@ -661,14 +753,20 @@ class Factory final : public IClassFactory {
         return n;
     }
     HRESULT STDMETHODCALLTYPE CreateInstance(IUnknown *outer, REFIID iid, void **out) override {
-        if (outer)
-            return CLASS_E_NOAGGREGATION;
-        auto command = new (std::nothrow) Command;
-        if (!command)
+        try {
+            if (outer)
+                return CLASS_E_NOAGGREGATION;
+            auto command = new (std::nothrow) Command;
+            if (!command)
+                return E_OUTOFMEMORY;
+            HRESULT result = command->QueryInterface(iid, out);
+            command->Release();
+            return result;
+        } catch (const std::bad_alloc &) {
             return E_OUTOFMEMORY;
-        HRESULT result = command->QueryInterface(iid, out);
-        command->Release();
-        return result;
+        } catch (...) {
+            return E_FAIL;
+        }
     }
     HRESULT STDMETHODCALLTYPE LockServer(BOOL) override { return S_OK; }
 };
@@ -692,6 +790,7 @@ static void finish_request() {
         done = true;
         return;
     }
+    TabChecker tab_checker;
     auto inspect = [&] {
         if (!budget.available())
             return DWORD(0);
@@ -707,12 +806,15 @@ static void finish_request() {
             flags |= 1u << 2;
         if (folder_unchanged)
             flags |= 1u << 3;
-        if (single_tab(r.origin->root))
-            flags |= 1u << 4;
         if (view_unchanged)
             flags |= 1u << 5;
         if (alive(r.child.value))
             flags |= 1u << 6;
+        // Skip the UIA tree scan if any other close proof has already failed.
+        static constexpr DWORD ProofsWithoutTab = RequiredProofs & ~(1u << 4);
+        if ((flags & ProofsWithoutTab) == ProofsWithoutTab &&
+            tab_checker.single_tab(r.origin->root))
+            flags |= 1u << 4;
         return flags;
     };
     bool closed = false;
@@ -737,46 +839,67 @@ static void finish_request() {
     done = true;
 }
 extern "C" void skylis_run_shell_command_server() {
-    if (FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE)))
-        return;
-    // Also bound apartment teardown/Release calls outside an individual command budget.
+    // Also bound apartment teardown/Release calls (including catch cleanup) outside an individual
+    // command budget.
     CallBudget lifetime(120000, nullptr, false);
-    if (!lifetime.available()) {
-        CoUninitialize();
+    if (!lifetime.available())
         return;
-    }
-    auto factory = new (std::nothrow) Factory;
+    bool com_initialized = false;
     DWORD cookie = 0;
-    if (factory && SUCCEEDED(CoRegisterClassObject(CLSID_SkylisSwitch, factory, CLSCTX_LOCAL_SERVER,
-                                                   REGCLS_SINGLEUSE | REGCLS_SUSPENDED, &cookie))) {
-        CoResumeClassObjects();
-        const auto started = GetTickCount64();
-        while (!done && GetTickCount64() - started < 120000) {
-            pump();
-            if (done)
-                break;
-            if (pending) {
-                HANDLE handles[] = {pending->events.ready.value, pending->events.cancel.value,
-                                    pending->child.value};
-                auto result =
-                    MsgWaitForMultipleObjectsEx(3, handles, 100, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
-                if (result == WAIT_OBJECT_0)
-                    finish_request();
-                else if (result == WAIT_OBJECT_0 + 1 || result == WAIT_OBJECT_0 + 2 ||
-                         GetTickCount64() - pending->started > 90000)
-                    done = true;
-            } else {
-                if (GetTickCount64() - started > 30000)
+    bool registered = false;
+    Factory *factory = nullptr;
+    try {
+        if (FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE)))
+            return;
+        com_initialized = true;
+        factory = new (std::nothrow) Factory;
+        if (factory &&
+            SUCCEEDED(CoRegisterClassObject(CLSID_SkylisSwitch, factory, CLSCTX_LOCAL_SERVER,
+                                            REGCLS_SINGLEUSE | REGCLS_SUSPENDED, &cookie))) {
+            registered = true;
+            CoResumeClassObjects();
+            const auto started = GetTickCount64();
+            while (!done && GetTickCount64() - started < 120000) {
+                pump();
+                if (done)
                     break;
-                MsgWaitForMultipleObjectsEx(0, nullptr, 100, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+                if (pending) {
+                    HANDLE handles[] = {pending->events.ready.value, pending->events.cancel.value,
+                                        pending->child.value};
+                    auto result = MsgWaitForMultipleObjectsEx(3, handles, 100, QS_ALLINPUT,
+                                                              MWMO_INPUTAVAILABLE);
+                    if (result == WAIT_OBJECT_0)
+                        finish_request();
+                    else if (result == WAIT_OBJECT_0 + 1 || result == WAIT_OBJECT_0 + 2 ||
+                             GetTickCount64() - pending->started > 90000)
+                        done = true;
+                } else {
+                    if (GetTickCount64() - started > 30000)
+                        break;
+                    MsgWaitForMultipleObjectsEx(0, nullptr, 100, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+                }
             }
+            if (pending && !done)
+                SetEvent(pending->events.retained.value);
+            pending.reset();
+            CoRevokeClassObject(cookie);
+            registered = false;
         }
-        if (pending && !done)
+        if (factory) {
+            factory->Release();
+            factory = nullptr;
+        }
+        CoUninitialize();
+        com_initialized = false;
+    } catch (...) {
+        if (pending && !done && pending->events.retained.value)
             SetEvent(pending->events.retained.value);
         pending.reset();
-        CoRevokeClassObject(cookie);
+        if (registered)
+            CoRevokeClassObject(cookie);
+        if (factory)
+            factory->Release();
+        if (com_initialized)
+            CoUninitialize();
     }
-    if (factory)
-        factory->Release();
-    CoUninitialize();
 }

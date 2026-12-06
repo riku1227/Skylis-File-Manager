@@ -64,10 +64,10 @@ impl Drop for Ticket {
         self.receiver.close();
         drain_budget()
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .ready
-            .retain(|k| *k != self.key);
-        let mut q = self.service.queue.lock().unwrap();
+            .retain(|(k, _)| *k != self.key);
+        let mut q = self.service.queue.lock().unwrap_or_else(|e| e.into_inner());
         if q.live.get(&self.key.owner) == Some(&self.key) {
             q.live.remove(&self.key.owner);
         }
@@ -96,7 +96,11 @@ impl Service {
                 )
                 .spawn(move || s.run(local));
             if let Err(e) = spawned {
-                service.queue.lock().unwrap().shutdown = true;
+                service
+                    .queue
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .shutdown = true;
                 service.wake.notify_all();
                 return Err(e.to_string());
             }
@@ -106,7 +110,7 @@ impl Service {
     fn run(self: Arc<Self>, local: bool) {
         loop {
             let mut request = {
-                let mut q = self.queue.lock().unwrap();
+                let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
                 loop {
                     if q.shutdown {
                         return;
@@ -123,7 +127,7 @@ impl Service {
                         q.active.insert(r.key.owner);
                         break r;
                     }
-                    q = self.wake.wait(q).unwrap();
+                    q = self.wake.wait(q).unwrap_or_else(|e| e.into_inner());
                 }
             };
             let mut transfer = false;
@@ -182,7 +186,7 @@ impl Service {
                     Message::Failed("検索処理に失敗しました。再試行してください".into()),
                 );
             }
-            let mut q = self.queue.lock().unwrap();
+            let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
             q.active.remove(&request.key.owner);
             if transfer && !request.cancel.is_cancelled() && !request.reply.is_closed() {
                 q.pending.push_back(request);
@@ -232,7 +236,7 @@ fn submit(
     hidden: bool,
     mode: Mode,
 ) -> Result<Ticket, String> {
-    let mut q = service.queue.lock().unwrap();
+    let mut q = service.queue.lock().unwrap_or_else(|e| e.into_inner());
     if !q.live.contains_key(&key.owner) && q.live.len() >= 8 {
         return Err("検索を同時に保持できるタブ数の上限です。ほかの検索を停止してください".into());
     }
@@ -272,32 +276,52 @@ fn submit(
 #[derive(Default)]
 pub struct DrainBudget {
     start: Option<Instant>,
+    frame: u64,
     used: Duration,
-    ready: VecDeque<Key>,
+    ready: VecDeque<(Key, u64)>,
 }
 impl DrainBudget {
     fn available(&mut self, key: Key) -> bool {
-        if !self.ready.contains(&key) {
-            self.ready.push_back(key);
-        }
         if self
             .start
             .is_none_or(|s| s.elapsed() >= Duration::from_millis(16))
         {
             self.start = Some(Instant::now());
+            self.frame = self.frame.wrapping_add(1);
             self.used = Duration::ZERO;
         }
-        if self.used >= Duration::from_millis(2) || self.ready.front() != Some(&key) {
+        if let Some((_, last_seen)) = self.ready.iter_mut().find(|(k, _)| *k == key) {
+            *last_seen = self.frame;
+        } else {
+            self.ready.push_back((key, self.frame));
+        }
+        if self.used >= Duration::from_millis(2) {
             return false;
         }
-        self.ready.pop_front();
-        self.ready.push_back(key);
-        true
+        let mut rotated = 0;
+        while let Some(&(front, front_frame)) = self.ready.front() {
+            if front == key {
+                self.ready.pop_front();
+                self.ready.push_back((key, self.frame));
+                return true;
+            }
+            // Rotate past keys that have gone unpolled for a full frame so an inactive tab
+            // cannot permanently starve subsequent tabs while preserving active round-robin order.
+            if self.frame.wrapping_sub(front_frame) >= 2 && rotated < self.ready.len() {
+                if let Some(stale) = self.ready.pop_front() {
+                    self.ready.push_back(stale);
+                }
+                rotated += 1;
+            } else {
+                break;
+            }
+        }
+        false
     }
     fn charge(&mut self, key: Key, time: Duration, more: bool) {
         self.used += time;
         if !more {
-            self.ready.retain(|k| *k != key);
+            self.ready.retain(|(k, _)| *k != key);
         }
     }
 }
@@ -306,10 +330,16 @@ fn drain_budget() -> &'static Mutex<DrainBudget> {
     BUDGET.get_or_init(|| Mutex::new(DrainBudget::default()))
 }
 pub fn drain_available(key: Key) -> bool {
-    drain_budget().lock().unwrap().available(key)
+    drain_budget()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .available(key)
 }
 pub fn drain_charge(key: Key, time: Duration, more: bool) {
-    drain_budget().lock().unwrap().charge(key, time, more);
+    drain_budget()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .charge(key, time, more);
 }
 
 #[cfg(test)]
@@ -386,7 +416,11 @@ mod tests {
             work: Some(Arc::new(move |r| {
                 entered.send(r.key).unwrap();
                 if r.key.owner == 1 && r.key.generation == 0 {
-                    release_rx.lock().unwrap().recv().unwrap();
+                    release_rx
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .recv()
+                        .unwrap();
                 }
                 if r.key.owner == 3 {
                     panic!("simulated filesystem panic");
@@ -450,7 +484,11 @@ mod tests {
             key(4, 0)
         );
         drop((next, local, panic_ticket, after));
-        service.queue.lock().unwrap().shutdown = true;
+        service
+            .queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .shutdown = true;
         service.wake.notify_all();
         for t in threads {
             t.join().unwrap();
@@ -499,6 +537,25 @@ mod tests {
         assert!(budget.available(b));
     }
     #[test]
+    fn inactive_front_key_does_not_starve_subsequent_keys() {
+        let mut budget = DrainBudget::default();
+        let a = Key {
+            owner: 1,
+            epoch: 0,
+            generation: 0,
+        };
+        let b = Key { owner: 2, ..a };
+        assert!(budget.available(a));
+        assert!(!budget.available(b));
+        budget.charge(a, Duration::from_millis(2), true);
+        // Next frame: `a` stops polling, `b` polls once (grace frame for `a`).
+        budget.start = Some(Instant::now() - Duration::from_millis(17));
+        assert!(!budget.available(b));
+        // Following frame: `a` is still unpolled, so `b` rotates past `a` and proceeds.
+        budget.start = Some(Instant::now() - Duration::from_millis(17));
+        assert!(budget.available(b));
+    }
+    #[test]
     fn dropping_ticket_unblocks_full_delivery_and_releases_slot() {
         let service = Arc::new(Service {
             queue: Mutex::new(Queue::default()),
@@ -513,7 +570,12 @@ mod tests {
         };
         let cancel = CancelToken::new();
         let (tx, rx) = async_channel::bounded(2);
-        service.queue.lock().unwrap().live.insert(1, key);
+        service
+            .queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .live
+            .insert(1, key);
         tx.send_blocking(Message::Classified(Locality::Local))
             .unwrap();
         tx.send_blocking(Message::Classified(Locality::Local))
@@ -532,6 +594,13 @@ mod tests {
         drop(t);
         assert!(thread.join().unwrap());
         assert!(cancel.is_cancelled());
-        assert!(service.queue.lock().unwrap().live.is_empty());
+        assert!(
+            service
+                .queue
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .live
+                .is_empty()
+        );
     }
 }

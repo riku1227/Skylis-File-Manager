@@ -4,9 +4,12 @@ mod tests;
 use std::path::{Path, PathBuf};
 
 mod home;
+mod inspector;
 pub(crate) mod keyboard;
 mod marquee;
 mod selection_geometry;
+mod sidebar;
+mod toolbar;
 mod transfers;
 pub(crate) use transfers::FileDrag;
 mod sizes;
@@ -63,6 +66,9 @@ pub enum FolderEvent {
 }
 impl gpui::EventEmitter<FolderEvent> for FolderView {}
 
+pub struct TabMetaChanged;
+impl gpui::EventEmitter<TabMetaChanged> for FolderView {}
+
 pub struct FolderView {
     descendants: name_search::SearchState,
     pending_select_path: Option<PathBuf>,
@@ -81,8 +87,11 @@ pub struct FolderView {
     media: Entity<MediaCache>,
     media_scope: MediaScope,
     preview_scope: MediaScope,
+    inspector_scope: MediaScope,
     inspector_image: std::cell::RefCell<Option<(Entry, std::sync::Arc<gpui::RenderImage>)>>,
     preview_open: bool,
+    #[cfg(target_os = "macos")]
+    quicklook_sync_path: Option<PathBuf>,
     #[cfg(not(target_os = "macos"))]
     preview_window: Option<gpui::WindowHandle<preview_window::PreviewWindow>>,
     gallery: bool,
@@ -163,7 +172,6 @@ pub struct FolderView {
     pin_remove_focus: Vec<FocusHandle>,
     drives: Vec<platform::MountedDrive>,
     drive_space: HashMap<PathBuf, Option<DriveSpace>>,
-    title_dirty: bool,
 }
 
 impl FolderView {
@@ -316,6 +324,7 @@ impl FolderView {
                         .any(|(place, path)| place.path != *path)
                 {
                     this.pinned = home::pinned_places(paths);
+                    this.sync_pin_remove_focus(cx);
                     if this.is_home() {
                         this.selected = None;
                     }
@@ -379,8 +388,11 @@ impl FolderView {
             media,
             media_scope: MediaScope::new(),
             preview_scope: MediaScope::new(),
+            inspector_scope: MediaScope::new(),
             inspector_image: Default::default(),
             preview_open: false,
+            #[cfg(target_os = "macos")]
+            quicklook_sync_path: None,
             #[cfg(not(target_os = "macos"))]
             preview_window: None,
             gallery: false,
@@ -447,13 +459,10 @@ impl FolderView {
             volume_workers: Vec::new(),
             watch_state: Default::default(),
             favorites: platform::favorite_places(),
+            pin_remove_focus: (0..pinned.len()).map(|_| cx.focus_handle()).collect(),
             pinned,
-            pin_remove_focus: (0..crate::settings_data::MAX_PINS)
-                .map(|_| cx.focus_handle())
-                .collect(),
             drives: initial_drives,
             drive_space: initial_space,
-            title_dirty: true,
         };
         this.attach_window(window, cx);
         this.observe_file_transfers(cx);
@@ -699,6 +708,8 @@ impl FolderView {
         self.history.replace_current(next.clone());
         if !self.session_deferred {
             self.load(next, selected, cx);
+        } else {
+            cx.emit(TabMetaChanged);
         }
         cx.notify();
     }
@@ -848,8 +859,9 @@ impl FolderView {
         self.cancel_address(cx);
         self.cancel_sizes(cx);
         self.media_scope.cancel();
+        self.inspector_scope.cancel();
         self.close_preview(cx);
-        self.inspector_image.borrow_mut().take();
+        self.clear_inspector_image(cx);
         self.gallery = self.gallery_override.unwrap_or(false);
         self.gallery_rows.clear();
         self.context_menu = None;
@@ -877,7 +889,7 @@ impl FolderView {
         self.error = None;
         self.permission_observation = Default::default();
         self.notice = None;
-        self.title_dirty = true;
+        cx.emit(TabMetaChanged);
         self.scroll.scroll_to_item(0, ScrollStrategy::Top);
 
         self.update_watch(location.path(), cx);
@@ -980,6 +992,7 @@ impl FolderView {
             ListingEvent::Done(stats) => {
                 self.permission_observation.record(Ok(()), stats.cancelled);
                 self.loading = false;
+                cx.emit(TabMetaChanged);
                 self.stats = Some(stats);
                 self.choose_auto_gallery(cx);
                 if !stats.cancelled {
@@ -996,6 +1009,7 @@ impl FolderView {
                 self.permission_observation.record(Err(kind), false);
                 self.startup_handoff = None;
                 self.loading = false;
+                cx.emit(TabMetaChanged);
                 self.error = Some(match kind {
                     std::io::ErrorKind::PermissionDenied => {
                         "このフォルダーにアクセスする権限がありません".into()
@@ -1424,6 +1438,7 @@ impl FolderView {
         }
         self.typeahead = Default::default();
         self.preview_scope.cancel();
+        self.inspector_scope.cancel();
         self.multi_selection.clear();
         if let Some(&i) = self.visible.get(ix) {
             self.multi_selection.insert(self.entries[i].path.clone());
@@ -1590,6 +1605,35 @@ impl FolderView {
             || self.search_filter_focus(window, cx)
             || self.address.focus_handle(cx).is_focused(window)
     }
+    pub(crate) fn deactivate_for_switch(&mut self, changing: bool, cx: &mut Context<Self>) {
+        if changing {
+            self.pause_name_search(cx);
+        }
+        self.cancel_address(cx);
+        self.cancel_scroll_motion();
+        #[cfg(target_os = "macos")]
+        {
+            let had_quicklook = self.quicklook_sync_path.take().is_some();
+            if self.preview_open || had_quicklook {
+                let owner = self.owner_window;
+                cx.defer(move |cx| {
+                    let _ = owner.update(cx, |_, window, _| {
+                        let _ = crate::media::quicklook::close(window);
+                    });
+                });
+            }
+        }
+        self.close_preview(cx);
+        self.inspector_scope.cancel();
+        self.close_display_settings(cx);
+        self.close_search_filters(cx);
+        self.context_menu = None;
+        self.scrollbar_drag = None;
+        self.cancel_marquee();
+        self.typeahead = Default::default();
+        cx.notify();
+    }
+
     pub fn cancel_address(&mut self, cx: &mut Context<Self>) {
         self.editing_address = false;
         self.address_error = None;
@@ -1740,587 +1784,6 @@ impl FolderView {
             .into_any_element()
     }
 
-    fn render_toolbar(
-        &self,
-        t: Theme,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let all = self.path().map(breadcrumbs).unwrap_or_default();
-        let n = all.len();
-        let crumbs: Vec<_> = all
-            .into_iter()
-            .enumerate()
-            .filter(|(i, _)| n <= 5 || *i == 0 || *i >= n - 3)
-            .collect();
-        let mut address = div()
-            .id("breadcrumbs")
-            .debug_selector(|| "breadcrumbs".into())
-            .flex()
-            .items_center()
-            .h(px(36.))
-            .flex_1()
-            .min_w_0()
-            .px(px(if window.viewport_size().width < px(560.) {
-                4.
-            } else {
-                10.
-            }))
-            .bg(t.c("surface.field"))
-            .border_1()
-            .border_color(t.c("border.subtle"))
-            .rounded(px(18.))
-            .overflow_x_scroll();
-        address = address
-            .cursor_text()
-            .on_click(cx.listener(|this, _, w, cx| {
-                if !this.editing_address {
-                    this.edit_address(&EditAddress, w, cx);
-                }
-            }))
-            .when(self.editing_address, |d| {
-                d.on_mouse_down_out(cx.listener(|this, _, w, cx| {
-                    this.cancel_address(cx);
-                    if this.address.focus_handle(cx).is_focused(w) {
-                        w.focus(&this.focus, cx);
-                    }
-                }))
-            });
-        if self.editing_address {
-            address = address
-                .border_color(t.c(if self.address_error.is_some() {
-                    "danger.fg"
-                } else {
-                    "focus.ring"
-                }))
-                .child(self.address.clone());
-        } else if let Location::Archive { archive, prefix } = self.history.current() {
-            address = address.child(div().truncate().child(format!(
-                "{}  ›  {}",
-                archive.display(),
-                if prefix.is_empty() {
-                    "圧縮ファイル"
-                } else {
-                    prefix
-                }
-            )));
-        } else if let Some(path) = self.path() {
-            address =
-                address.child(self.navigation_icon(path, None, 18., t.c("accent.fg"), window, cx));
-        } else {
-            address = address
-                .child(
-                    svg()
-                        .path("icons/home.svg")
-                        .size(px(18.))
-                        .text_color(t.c("icon.default")),
-                )
-                .child(div().ml(px(10.)).child("ホーム"));
-        }
-        for (i, (label, path)) in crumbs.into_iter().filter(|_| !self.editing_address) {
-            let last = i + 1 == n;
-            let dragging = self.is_drag_source(&path, cx);
-            if n > 5 && i == n - 3 {
-                address = address.child(
-                    div()
-                        .id("breadcrumb-omission")
-                        .debug_selector(|| "breadcrumb-omission".into())
-                        .flex_shrink_0()
-                        .px(px(6.))
-                        .text_color(t.c("text.secondary"))
-                        .child("…"),
-                );
-            }
-            address = address
-                .when(i > 0, |d| {
-                    d.child(
-                        svg()
-                            .path("icons/chevron-right.svg")
-                            .size(px(12.))
-                            .mx(px(3.))
-                            .text_color(t.c("text.disabled")),
-                    )
-                })
-                .child(
-                    div()
-                        .id(("crumb", i))
-                        .debug_selector(move || format!("breadcrumb-segment-{i}"))
-                        .flex()
-                        .items_center()
-                        .h(px(26.))
-                        .px(px(if window.viewport_size().width < px(560.) {
-                            4.
-                        } else {
-                            10.
-                        }))
-                        .max_w(px(180.))
-                        .flex_shrink_0()
-                        .rounded(px(13.))
-                        .when(last, |d| {
-                            d.bg(t.c("surface.chip-selected"))
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                        })
-                        .when(dragging, |d| d.opacity(0.45))
-                        .text_color(t.c("text.secondary"))
-                        .hover(|s| s.bg(t.c("state.hover")))
-                        .cursor_pointer()
-                        .child(div().truncate().child(label))
-                        .on_drag(self.folder_drag(path.clone(), cx), |drag, _, _, cx| {
-                            drag.resolve(cx);
-                            cx.new(|_| drag.clone())
-                        })
-                        .external_drag_payload(|drag: &FileDrag, _, cx| drag.external_payload(cx))
-                        .map(|d| Self::file_drop_target(d, Some(path.clone()), t, cx))
-                        .on_click(cx.listener(move |this, _, w, cx| {
-                            cx.stop_propagation();
-                            if last {
-                                this.edit_address(&EditAddress, w, cx);
-                            } else {
-                                this.navigate_to(path.clone(), w, cx);
-                            }
-                        })),
-                );
-        }
-        div()
-            .flex()
-            .items_center()
-            .gap(px(if window.viewport_size().width < px(560.) {
-                3.
-            } else {
-                10.
-            }))
-            .h(px(44.))
-            .flex_shrink_0()
-            .px(px(if window.viewport_size().width < px(560.) {
-                4.
-            } else {
-                10.
-            }))
-            .bg(t.c("surface.chrome"))
-            .border_1()
-            .border_color(t.c("border.default"))
-            .rounded(px(10.))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(2.))
-                    .bg(t.c("surface.field"))
-                    .rounded(px(18.))
-                    .px(px(3.))
-                    .child(
-                        icon_button(
-                            "back",
-                            "icons/arrow-left.svg",
-                            self.history.can_go_back(),
-                            t,
-                        )
-                        .size(px(if window.viewport_size().width < px(560.) {
-                            24.
-                        } else {
-                            32.
-                        }))
-                        .on_click(cx.listener(|this, _, w, cx| this.go_back(&GoBack, w, cx))),
-                    )
-                    .child(
-                        icon_button(
-                            "forward",
-                            "icons/arrow-right.svg",
-                            self.history.can_go_forward(),
-                            t,
-                        )
-                        .size(px(if window.viewport_size().width < px(560.) {
-                            24.
-                        } else {
-                            32.
-                        }))
-                        .on_click(cx.listener(|this, _, w, cx| this.go_forward(&GoForward, w, cx))),
-                    )
-                    .child(
-                        icon_button("up", "icons/arrow-up.svg", !self.is_home(), t)
-                            .size(px(if window.viewport_size().width < px(560.) {
-                                24.
-                            } else {
-                                32.
-                            }))
-                            .on_click(cx.listener(|this, _, w, cx| this.go_up(&GoUp, w, cx))),
-                    )
-                    .child(
-                        icon_button("refresh", "icons/refresh.svg", true, t)
-                            .size(px(if window.viewport_size().width < px(560.) {
-                                24.
-                            } else {
-                                32.
-                            }))
-                            .on_click(cx.listener(|this, _, w, cx| this.refresh(&Refresh, w, cx))),
-                    ),
-            )
-            .child(address)
-            .child(self.render_name_search_field(t, window, cx))
-            .child(crate::explorer::activity::render_trigger(
-                &self.operations,
-                &self.activity_trigger_focus,
-                window,
-                t,
-                cx,
-            ))
-            .child(self.render_display_trigger(t, cx))
-            .child(
-                icon_button("settings", "icons/settings.svg", true, t)
-                    .debug_selector(|| "settings".into())
-                    .on_click(|_, w, cx| w.dispatch_action(Box::new(OpenSettings), cx)),
-            )
-    }
-    fn render_sidebar(
-        &self,
-        t: Theme,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let mut panel = div()
-            .id("sidebar")
-            .flex()
-            .flex_col()
-            .w(SIDEBAR_WIDTH)
-            .h_full()
-            .flex_shrink_0()
-            .p(px(6.))
-            .bg(t.c("surface.chrome"))
-            .border_1()
-            .border_color(t.c("border.default"))
-            .rounded(px(10.))
-            .overflow_y_scroll();
-        panel = panel.child(
-            div()
-                .id("home-place")
-                .debug_selector(|| "sidebar-home".into())
-                .flex()
-                .items_center()
-                .gap(px(10.))
-                .px(px(10.))
-                .py(px(6.))
-                .mb(px(12.))
-                .rounded(px(8.))
-                .bg(t.c(if self.is_home() {
-                    "nav.current.bg"
-                } else {
-                    "surface.chrome"
-                }))
-                .text_color(t.c(if self.is_home() {
-                    "nav.current.fg"
-                } else {
-                    "text.secondary"
-                }))
-                .when(!self.is_home(), |d| d.hover(|s| s.bg(t.c("state.hover"))))
-                .cursor_pointer()
-                .child(svg().path("icons/home.svg").size(px(18.)).text_color(t.c(
-                    if self.is_home() {
-                        "nav.current.fg"
-                    } else {
-                        "icon.default"
-                    },
-                )))
-                .child("ホーム")
-                .map(|d| Self::place_menu_target(d, Location::Home, cx))
-                .on_click(cx.listener(|this, _, w, cx| {
-                    w.focus(&this.focus, cx);
-                    this.navigate(Location::Home, w, cx);
-                })),
-        );
-        let drive_places: Vec<Place> = self.drives.iter().map(|d| d.place.clone()).collect();
-        for (title, places) in [
-            ("ピン留め", &self.pinned),
-            ("よく使う場所", &self.favorites),
-            ("ストレージ", &drive_places),
-        ] {
-            if places.is_empty() {
-                continue;
-            }
-            panel = panel.child(
-                div()
-                    .px(px(10.))
-                    .pt(px(if title == "ストレージ" { 20. } else { 2. }))
-                    .pb(px(8.))
-                    .text_size(px(11.))
-                    .text_color(t.c("text.muted"))
-                    .child(title),
-            );
-            for (i, place) in places.iter().enumerate() {
-                let path = place.path.clone();
-                let unpin_path = path.clone();
-                let active = self.path() == Some(path.as_path());
-                let drive = title == "ストレージ";
-                let section = if drive {
-                    "drive"
-                } else if title == "ピン留め" {
-                    "pin"
-                } else {
-                    "fav"
-                };
-                let mounted_drive = drive.then(|| &self.drives[i]);
-                let ejectable =
-                    cfg!(target_os = "macos") && mounted_drive.is_some_and(|d| d.ejectable);
-                let ejecting = ejectable && self.volumes.read(cx).is_ejecting(&path);
-                let eject_path = path.clone();
-                let eject_label = place.label.clone();
-                let eject_volume_id = mounted_drive.and_then(|d| d.volume_id);
-                let space = self.drive_space.get(&path);
-                let title_text = if place.icon == platform::PlaceIcon::Home {
-                    "ユーザーフォルダー".to_string()
-                } else {
-                    place.label.clone()
-                };
-                let mut label = div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .gap(px(5.))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(4.))
-                            .child(div().flex_1().min_w_0().truncate().child(title_text))
-                            .when(ejectable, |d| {
-                                d.child(
-                                    div()
-                                        .id(("eject-drive", i))
-                                        .debug_selector(move || format!("eject-drive-{i}"))
-                                        .size(px(20.))
-                                        .flex_shrink_0()
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .rounded(px(4.))
-                                        .when(ejecting, |d| d.opacity(0.4))
-                                        .when(!ejecting, |d| {
-                                            d.hover(|s| s.bg(t.c("state.hover"))).cursor_pointer()
-                                        })
-                                        .child(
-                                            svg().path("icons/eject.svg").size(px(13.)).text_color(
-                                                t.c(if active {
-                                                    "nav.current.fg"
-                                                } else {
-                                                    "icon.default"
-                                                }),
-                                            ),
-                                        )
-                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                            cx.stop_propagation();
-                                        })
-                                        .on_click(cx.listener(move |this, _, w, cx| {
-                                            cx.stop_propagation();
-                                            w.focus(&this.focus, cx);
-                                            this.eject_volume(
-                                                eject_path.clone(),
-                                                eject_label.clone(),
-                                                eject_volume_id,
-                                                cx,
-                                            );
-                                        })),
-                                )
-                            }),
-                    );
-                if drive {
-                    if let Some(Some(space)) = space {
-                        let used = if space.total == 0 {
-                            0.
-                        } else {
-                            1.0 - space.available as f32 / space.total as f32
-                        };
-                        label = label
-                            .child(
-                                div()
-                                    .h(px(5.))
-                                    .w_full()
-                                    .rounded(px(3.))
-                                    .overflow_hidden()
-                                    .bg(t.c(if active {
-                                        "nav.current.meter-track"
-                                    } else {
-                                        "meter.track"
-                                    }))
-                                    .child(
-                                        div()
-                                            .h_full()
-                                            .w(gpui::relative(used.clamp(0., 1.)))
-                                            .rounded(px(3.))
-                                            .bg(t.c(if active {
-                                                "nav.current.meter-fill"
-                                            } else if used > 0.9 {
-                                                "meter.warn"
-                                            } else {
-                                                "meter.fill"
-                                            })),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(11.))
-                                    .text_color(t.c(if active {
-                                        "nav.current.caption"
-                                    } else {
-                                        "text.muted"
-                                    }))
-                                    .child(format!(
-                                        "空き {} / {}",
-                                        format::size(space.available),
-                                        format::size(space.total)
-                                    )),
-                            );
-                    } else {
-                        label = label.child(
-                            div()
-                                .text_size(px(11.))
-                                .text_color(t.c("text.muted"))
-                                .child(if space.is_some() {
-                                    "容量を取得できません"
-                                } else {
-                                    "容量を取得中…"
-                                }),
-                        );
-                    }
-                }
-                panel = panel.child(
-                    div()
-                        .id((section, i))
-                        .debug_selector(move || format!("sidebar-{section}-{i}"))
-                        .group("sidebar-place")
-                        .flex()
-                        .items_start()
-                        .gap(px(10.))
-                        .px(px(10.))
-                        .py(px(if drive { 8. } else { 4. }))
-                        .mb(px(if drive { 6. } else { 3. }))
-                        .rounded(px(10.))
-                        .text_color(if active {
-                            t.c("nav.current.fg")
-                        } else {
-                            t.c("text.secondary")
-                        })
-                        .when(drive && !active, |d| {
-                            d.bg(t.c("surface.field"))
-                                .border_1()
-                                .border_color(t.c("border.subtle"))
-                        })
-                        .when(active, |d| d.bg(t.c("nav.current.bg")))
-                        .when(!active, |d| d.hover(|s| s.bg(t.c("state.hover"))))
-                        .cursor_pointer()
-                        .child(self.navigation_icon(
-                            &path,
-                            (title != "ピン留め").then_some(place.icon),
-                            18.,
-                            t.c(if active {
-                                "nav.current.fg"
-                            } else {
-                                "accent.fg"
-                            }),
-                            window,
-                            cx,
-                        ))
-                        .child(label)
-                        .when(title == "ピン留め", |d| {
-                            d.child(
-                                icon_button_with_color(
-                                    "unpin",
-                                    "icons/x.svg",
-                                    true,
-                                    t,
-                                    t.c(if active {
-                                        "nav.current.fg"
-                                    } else {
-                                        "icon.default"
-                                    }),
-                                )
-                                .size(px(24.))
-                                .rounded(px(12.))
-                                .track_focus(&self.pin_remove_focus[i])
-                                .tab_index(0)
-                                .debug_selector(move || format!("unpin-{i}"))
-                                .border_1()
-                                .border_color(t.c("focus.ring").opacity(0.))
-                                // Opacity preserves hit testing for touch; tapping the row
-                                // focuses this control so the next tap has a visible target.
-                                .opacity(if self.pin_remove_focus[i].is_focused(window) {
-                                    1.
-                                } else {
-                                    0.
-                                })
-                                .group_hover("sidebar-place", |s| s.opacity(1.))
-                                .focus(|s| {
-                                    s.opacity(1.).border_color(t.c(if active {
-                                        "nav.current.fg"
-                                    } else {
-                                        "focus.ring"
-                                    }))
-                                })
-                                .on_click(cx.listener(move |this, _, w, cx| {
-                                    cx.stop_propagation();
-                                    w.focus(&this.focus, cx);
-                                    this.toggle_pin_path(unpin_path.clone(), cx);
-                                }))
-                                // These keys have Explorer action bindings. Consume the
-                                // actions too, before they reach the file list handlers.
-                                .on_action(cx.listener(move |this, _: &OpenSelected, w, cx| {
-                                    this.remove_sidebar_pin(i, w, cx);
-                                }))
-                                .on_action(cx.listener(move |this, _: &QuickPreview, w, cx| {
-                                    this.remove_sidebar_pin(i, w, cx);
-                                }))
-                                .on_key_down(cx.listener(
-                                    move |this, event: &gpui::KeyDownEvent, w, cx| {
-                                        let modifiers = event.keystroke.modifiers;
-                                        if modifiers.control || modifiers.alt || modifiers.platform
-                                        {
-                                            return;
-                                        }
-                                        match event.keystroke.key.as_str() {
-                                            "enter" | "space" => {
-                                                this.remove_sidebar_pin(i, w, cx);
-                                            }
-                                            "tab" => {
-                                                let target = if modifiers.shift && i == 0 {
-                                                    &this.display_settings.trigger_focus
-                                                } else if modifiers.shift {
-                                                    &this.pin_remove_focus[i - 1]
-                                                } else if i + 1 < this.pinned.len() {
-                                                    &this.pin_remove_focus[i + 1]
-                                                } else {
-                                                    &this.focus
-                                                };
-                                                w.focus(target, cx);
-                                            }
-                                            "escape" => w.focus(&this.focus, cx),
-                                            _ => return,
-                                        }
-                                        cx.stop_propagation();
-                                    },
-                                )),
-                            )
-                        })
-                        .map(|d| Self::file_drop_target(d, Some(path.clone()), t, cx))
-                        .map(|d| Self::place_menu_target(d, Location::Folder(path.clone()), cx))
-                        .on_click(cx.listener(move |this, _, w, cx| {
-                            this.navigate_to(path.clone(), w, cx);
-                            if title == "ピン留め" {
-                                w.focus(&this.pin_remove_focus[i], cx);
-                            }
-                        })),
-                );
-            }
-        }
-        panel.child(self.render_wsl(t, cx))
-    }
-
-    fn remove_sidebar_pin(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        cx.stop_propagation();
-        window.focus(&self.focus, cx);
-        if let Some(place) = self.pinned.get(index) {
-            self.toggle_pin_path(place.path.clone(), cx);
-        }
-    }
     fn render_header(&self, t: Theme, narrow: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let col = |id: &'static str, label: &'static str, key: SortKey, cx: &mut Context<Self>| {
             let active = self.sort.key == key;
@@ -2471,7 +1934,9 @@ impl FolderView {
                     }
                 };
                 let &i = self.visible.get(ix)?;
-                let e = self.entries[i].clone();
+                let e = &self.entries[i];
+                let is_dir = e.kind == EntryKind::Dir;
+                let dir_path = (is_dir && !self.is_archive()).then(|| e.path.clone());
                 let dragging = self.is_drag_source(&e.path, cx);
                 let selected = self.item_is_selected(ix) && !dragging;
                 let name_color = if selected && focused {
@@ -2484,6 +1949,34 @@ impl FolderView {
                 } else {
                     t.c("text.muted")
                 };
+                let icon = self.object_icon(&e.path, is_dir, 18., window, cx);
+                let name_cell = self.render_inline_name(&e.path, t, cx).unwrap_or_else(|| {
+                    div()
+                        .id(("entry-name", ix))
+                        .debug_selector(move || format!("entry-name-{ix}").into())
+                        .truncate()
+                        .text_color(name_color)
+                        .when(selected, |d| d.font_weight(gpui::FontWeight::SEMIBOLD))
+                        .when(e.hidden, |d| d.opacity(0.55))
+                        .child(search_presentation::name_text(
+                            &e.name,
+                            name_matcher.ranges(e),
+                            t,
+                        ))
+                        .into_any_element()
+                });
+                let modified_text = e.modified.map(format::modified).unwrap_or_default();
+                let kind_text = (!narrow).then(|| e.kind_label());
+                let file_size_text = dir_path
+                    .is_none()
+                    .then(|| e.size.map(format::size).unwrap_or_else(|| "—".into()));
+                let size_element = if let Some(path) = dir_path.as_deref() {
+                    self.size_cell(path, t, cx)
+                } else {
+                    div()
+                        .child(file_size_text.unwrap_or_default())
+                        .into_any_element()
+                };
                 let row = row_surface(t, selected, focused)
                     .when(dragging, |d| d.opacity(0.45))
                     .child(
@@ -2493,28 +1986,8 @@ impl FolderView {
                             .gap(px(10.))
                             .flex_1()
                             .min_w_0()
-                            .child(self.object_icon(
-                                &e.path,
-                                e.kind == EntryKind::Dir,
-                                18.,
-                                window,
-                                cx,
-                            ))
-                            .child(self.render_inline_name(&e.path, t, cx).unwrap_or_else(|| {
-                                div()
-                                    .id(("entry-name", ix))
-                                    .debug_selector(move || format!("entry-name-{ix}").into())
-                                    .truncate()
-                                    .text_color(name_color)
-                                    .when(selected, |d| d.font_weight(gpui::FontWeight::SEMIBOLD))
-                                    .when(e.hidden, |d| d.opacity(0.55))
-                                    .child(search_presentation::name_text(
-                                        &e.name,
-                                        name_matcher.ranges(&e),
-                                        t,
-                                    ))
-                                    .into_any_element()
-                            })),
+                            .child(icon)
+                            .child(name_cell),
                     )
                     .child(
                         div()
@@ -2524,9 +1997,9 @@ impl FolderView {
                             .text_size(px(12.))
                             .text_color(meta_color)
                             .truncate()
-                            .child(e.modified.map(format::modified).unwrap_or_default()),
+                            .child(modified_text),
                     )
-                    .when(!narrow, |d| {
+                    .when_some(kind_text, |d, label| {
                         d.child(
                             div()
                                 .w(COL_KIND)
@@ -2535,7 +2008,7 @@ impl FolderView {
                                 .text_size(px(12.))
                                 .text_color(meta_color)
                                 .truncate()
-                                .child(e.kind_label()),
+                                .child(label),
                         )
                     })
                     .child(
@@ -2547,13 +2020,7 @@ impl FolderView {
                             .justify_end()
                             .text_size(px(12.))
                             .text_color(meta_color)
-                            .child(if e.kind == EntryKind::Dir && !self.is_archive() {
-                                self.size_cell(&e.path, t, cx)
-                            } else {
-                                div()
-                                    .child(e.size.map(format::size).unwrap_or_else(|| "—".into()))
-                                    .into_any_element()
-                            }),
+                            .child(size_element),
                     );
                 Some(
                     div()
@@ -2571,8 +2038,8 @@ impl FolderView {
                                     |drag: &FileDrag, _, cx| drag.external_payload(cx),
                                 )
                             })
-                            .when(e.kind == EntryKind::Dir && !self.is_archive(), |d| {
-                                Self::file_drop_target(d, Some(e.path.clone()), t, cx)
+                            .when_some(dir_path, |d, path| {
+                                Self::file_drop_target(d, Some(path), t, cx)
                             })
                             .on_mouse_down(
                                 MouseButton::Right,
@@ -2642,7 +2109,7 @@ impl FolderView {
                     empty_state(
                         if self.loading {
                             "読み込み中…"
-                        } else if !self.query.is_empty() {
+                        } else if self.search_active() {
                             "一致する項目はありません"
                         } else {
                             "空のフォルダー"
@@ -2676,221 +2143,6 @@ impl FolderView {
             .child(self.render_scrollbar(t, cx))
             .on_scroll(cx.listener(|_, _, _, cx| cx.notify()))
             .into_any_element()
-    }
-    fn render_inspector(
-        &self,
-        t: Theme,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let mut panel = div()
-            .id("inspector")
-            .w(px(268.))
-            .flex_shrink_0()
-            .h_full()
-            .flex()
-            .flex_col()
-            .bg(t.c("surface.chrome"))
-            .border_1()
-            .border_color(t.c("border.default"))
-            .rounded(px(10.))
-            .overflow_hidden()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .h(px(44.))
-                    .flex_shrink_0()
-                    .px(px(18.))
-                    .border_b_1()
-                    .border_color(t.c("border.subtle"))
-                    .text_size(px(12.))
-                    .text_color(t.c("text.muted"))
-                    .child("詳細")
-                    .child(
-                        icon_button("close-pane", "icons/x.svg", true, t)
-                            .size(px(22.))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.request_pane(false, cx);
-                            })),
-                    ),
-            );
-        let mut body = div()
-            .id("inspector-body")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .p(px(18.))
-            .flex()
-            .flex_col()
-            .gap(px(16.));
-        if let Some(e) = self.selected_entry() {
-            body = body
-                .child(
-                    div()
-                        .h(px(156.))
-                        .flex_shrink_0()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .bg(t.c("surface.card"))
-                        .border_1()
-                        .border_color(t.c("border.card"))
-                        .rounded(px(12.))
-                        .overflow_hidden()
-                        .child(self.inspector_picture(e, window, cx)),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(6.))
-                        .child(
-                            div()
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_size(px(15.))
-                                .child(e.name.clone()),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(11.))
-                                .text_color(t.c("badge.fg"))
-                                .child(e.kind_label()),
-                        ),
-                );
-            let metadata = vec![
-                (
-                    "サイズ",
-                    e.size.map(format::size).unwrap_or_else(|| "—".into()),
-                ),
-                (
-                    "更新日時",
-                    e.modified
-                        .map(format::modified)
-                        .unwrap_or_else(|| "—".into()),
-                ),
-                (
-                    if self.is_archive() {
-                        "圧縮内"
-                    } else {
-                        "場所"
-                    },
-                    e.path
-                        .parent()
-                        .filter(|p| !p.as_os_str().is_empty())
-                        .map(|p| p.display().to_string())
-                        .unwrap_or_else(|| {
-                            if self.is_archive() {
-                                "/".into()
-                            } else {
-                                String::new()
-                            }
-                        }),
-                ),
-            ];
-            body = body
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(12.))
-                        .p(px(14.))
-                        .bg(t.c("surface.card"))
-                        .border_1()
-                        .border_color(t.c("border.card"))
-                        .rounded(px(12.))
-                        .children(metadata.into_iter().map(|(k, v)| {
-                            div()
-                                .flex()
-                                .gap(px(12.))
-                                .text_size(px(12.))
-                                .child(
-                                    div()
-                                        .w(px(50.))
-                                        .flex_shrink_0()
-                                        .text_color(t.c("text.muted"))
-                                        .child(k),
-                                )
-                                .child(div().flex_1().min_w_0().truncate().child(v))
-                        })),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .gap(px(8.))
-                        .child(
-                            div()
-                                .id("open-inspector")
-                                .h(px(32.))
-                                .px(px(16.))
-                                .flex()
-                                .items_center()
-                                .rounded(px(16.))
-                                .bg(t.c("button.primary.bg"))
-                                .text_color(t.c("text.on-accent"))
-                                .cursor_pointer()
-                                .child("開く")
-                                .on_click(cx.listener(|this, _, w, cx| {
-                                    if let Some(ix) = this.selected {
-                                        this.open_entry(ix, w, cx)
-                                    }
-                                })),
-                        )
-                        .when(!self.is_archive(), |d| {
-                            d.child(
-                                div()
-                                    .id("copy-path")
-                                    .h(px(32.))
-                                    .px(px(12.))
-                                    .flex()
-                                    .items_center()
-                                    .rounded(px(16.))
-                                    .bg(t.c("button.bg"))
-                                    .border_1()
-                                    .border_color(t.c("button.border"))
-                                    .text_size(px(12.))
-                                    .cursor_pointer()
-                                    .child("パスをコピー")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        if this.is_archive() {
-                                            return;
-                                        }
-                                        if let Some(e) = this.selected_entry() {
-                                            this.copy_path_list(&[e.path.clone()], cx);
-                                            this.notice = Some("パスをコピーしました".into());
-                                            cx.notify()
-                                        }
-                                    })),
-                            )
-                        }),
-                );
-        } else {
-            body = body.child(
-                div()
-                    .mt(px(52.))
-                    .text_size(px(12.))
-                    .text_color(t.c("text.muted"))
-                    .child("項目を選択すると詳細を表示します"),
-            );
-        }
-        use gpui::{Animation, AnimationExt};
-        let elapsed = self
-            .pane_revealed_at
-            .map(|at| cx.background_executor().now().saturating_duration_since(at));
-        panel = if let Some(elapsed) = elapsed.filter(|dt| *dt < crate::motion::PANE_REVEAL)
-            && !cx.reduce_motion()
-        {
-            let start = elapsed.as_secs_f32() / crate::motion::PANE_REVEAL.as_secs_f32();
-            panel.child(body.with_animation(
-                ("pane-reveal", self.pane_generation),
-                Animation::new(crate::motion::PANE_REVEAL),
-                move |d, p| d.opacity(crate::motion::ease_out_cubic(p.max(start))),
-            ))
-        } else {
-            panel.child(body)
-        };
-        panel
     }
     fn render_permission_notice(&self, t: Theme, cx: &mut Context<Self>) -> AnyElement {
         div()
@@ -3025,6 +2277,7 @@ impl Drop for FolderView {
         self.descendants.open_cancel.cancel();
         self.media_scope.cancel();
         self.preview_scope.cancel();
+        self.inspector_scope.cancel();
         self.cancel.cancel();
     }
 }
@@ -3070,8 +2323,32 @@ impl FolderView {
     }
 }
 
+impl FolderView {
+    pub(super) fn pin_remove_focus_handle(&self, index: usize) -> &FocusHandle {
+        if index < self.pinned.len() {
+            self.pin_remove_focus.get(index).unwrap_or(&self.focus)
+        } else {
+            &self.focus
+        }
+    }
+
+    fn sync_pin_remove_focus(&mut self, cx: &mut Context<Self>) {
+        let target = self.pinned.len();
+        if self.pin_remove_focus.len() < target {
+            self.pin_remove_focus
+                .resize_with(target, || cx.focus_handle());
+        } else {
+            let cap = target.max(crate::settings_data::MAX_PINS);
+            if self.pin_remove_focus.len() > cap {
+                self.pin_remove_focus.truncate(cap);
+            }
+        }
+    }
+}
+
 impl Render for FolderView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_pin_remove_focus(cx);
         self.reset_blocked_typeahead(window, cx);
         self.flush_directory_refresh(cx);
         let t = self.theme(window);
@@ -3094,21 +2371,36 @@ impl Render for FolderView {
         #[cfg(target_os = "macos")]
         {
             if self.preview_open {
-                if let Some(entry) = self.selected_entry() {
-                    match crate::media::quicklook::update(&entry.path, window) {
-                        Ok(true) => (),
-                        Ok(false) => {
-                            self.preview_open = false;
-                            self.preview_scope.cancel();
+                if let Some(path) = self.selected_entry().map(|entry| entry.path.clone()) {
+                    if self.quicklook_sync_path.as_deref() != Some(path.as_path()) {
+                        match crate::media::quicklook::update(&path, window) {
+                            Ok(true) => {
+                                self.quicklook_sync_path = Some(path);
+                            }
+                            Ok(false) => {
+                                self.preview_open = false;
+                                self.quicklook_sync_path = None;
+                                self.preview_scope.cancel();
+                            }
+                            Err(error) => {
+                                self.preview_open = false;
+                                self.quicklook_sync_path = None;
+                                self.preview_scope.cancel();
+                                self.notice = Some(error);
+                            }
                         }
-                        Err(error) => {
-                            self.preview_open = false;
-                            self.preview_scope.cancel();
-                            self.notice = Some(error);
-                        }
+                    } else if !crate::media::quicklook::is_visible(window) {
+                        self.preview_open = false;
+                        self.quicklook_sync_path = None;
+                        self.preview_scope.cancel();
                     }
+                } else {
+                    self.preview_open = false;
+                    self.quicklook_sync_path = None;
+                    self.preview_scope.cancel();
+                    let _ = crate::media::quicklook::close(window);
                 }
-            } else {
+            } else if self.quicklook_sync_path.take().is_some() {
                 let _ = crate::media::quicklook::close(window);
             }
         }
@@ -3177,7 +2469,7 @@ impl Render for FolderView {
                             &this.display_settings.trigger_focus
                         }
                     } else if modifiers.shift && !this.pinned.is_empty() {
-                        &this.pin_remove_focus[this.pinned.len() - 1]
+                        this.pin_remove_focus_handle(this.pinned.len() - 1)
                     } else if modifiers.shift {
                         &this.display_settings.trigger_focus
                     } else {
@@ -3194,16 +2486,18 @@ impl Render for FolderView {
                 MouseButton::Left,
                 cx.listener(|this, event: &gpui::MouseUpEvent, _, cx| {
                     this.release_marquee(event.position, cx);
-                    this.scrollbar_drag = None;
-                    cx.notify();
+                    if this.scrollbar_drag.take().is_some() {
+                        cx.notify();
+                    }
                 }),
             )
             .on_mouse_up_out(
                 MouseButton::Left,
                 cx.listener(|this, event: &gpui::MouseUpEvent, _, cx| {
                     this.release_marquee(event.position, cx);
-                    this.scrollbar_drag = None;
-                    cx.notify();
+                    if this.scrollbar_drag.take().is_some() {
+                        cx.notify();
+                    }
                 }),
             )
             .on_action(cx.listener(Self::select_all))
@@ -3280,6 +2574,11 @@ impl Render for FolderView {
                     return;
                 }
                 if this.preview_open {
+                    #[cfg(target_os = "macos")]
+                    {
+                        this.quicklook_sync_path = None;
+                        let _ = crate::media::quicklook::close(w);
+                    }
                     this.close_preview(cx);
                     return;
                 }
@@ -3451,21 +2750,48 @@ fn row_surface(t: Theme, selected: bool, focused: bool) -> gpui::Stateful<gpui::
         .when(!selected, |d| d.hover(|s| s.bg(t.c("state.hover"))))
 }
 
+fn icon_button_tooltip(id: &str) -> Option<&'static str> {
+    match id {
+        "back" => Some("戻る（Alt+←）"),
+        "forward" => Some("進む（Alt+→）"),
+        "up" => Some("上へ（Alt+↑）"),
+        "refresh" => Some("更新（F5）"),
+        "pane" => Some("詳細ペイン"),
+        "close-pane" => Some("詳細ペインを閉じる"),
+        "unpin" => Some("ピン留めを外す"),
+        "clear-search" => Some("検索をすべて解除"),
+        "new-tab" => Some("新しいタブ（Ctrl+T）"),
+        "clear-search-conditions" => Some("条件を解除"),
+        "settings" => Some("設定（Ctrl+,）"),
+        "close-settings" => Some("設定を閉じる（Esc）"),
+        "activity-close" | "close-tab-error" => Some("閉じる"),
+        _ => None,
+    }
+}
+
 pub fn icon_button(
     id: &'static str,
     icon: &'static str,
     enabled: bool,
     t: Theme,
 ) -> gpui::Stateful<gpui::Div> {
-    icon_button_with_color(id, icon, enabled, t, t.c("icon.default"))
+    icon_button_with_color(
+        id,
+        icon,
+        enabled,
+        t,
+        t.c("icon.default"),
+        icon_button_tooltip(id),
+    )
 }
 
 fn icon_button_with_color(
-    id: &'static str,
+    id: impl Into<gpui::ElementId>,
     icon: &'static str,
     enabled: bool,
     t: Theme,
     color: gpui::Rgba,
+    tooltip: Option<&'static str>,
 ) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
@@ -3480,26 +2806,10 @@ fn icon_button_with_color(
             d.cursor_pointer().hover(|s| s.bg(t.c("state.hover")))
         })
         .when(!enabled, |d| d.opacity(0.35))
-        .when(id != "display-settings-trigger", |d| {
+        .when_some(tooltip, |d, text| {
             d.tooltip(move |_, cx| {
                 cx.new(|_| Tip {
-                    text: match id {
-                        "back" => "戻る（Alt+←）",
-                        "forward" => "進む（Alt+→）",
-                        "up" => "上へ（Alt+↑）",
-                        "refresh" => "更新（F5）",
-                        "pane" => "詳細ペイン",
-                        "close-pane" => "詳細ペインを閉じる",
-                        "unpin" => "ピン留めを外す",
-                        "clear-search" => "検索をすべて解除",
-                        "new-tab" => "新しいタブ（Ctrl+T）",
-                        "display-settings-trigger" => "表示設定",
-                        "clear-search-conditions" => "条件を解除",
-                        "settings" => "設定（Ctrl+,）",
-                        "close-settings" => "設定を閉じる（Esc）",
-                        _ => "テーマ切替",
-                    }
-                    .into(),
+                    text: text.into(),
                     theme: t,
                 })
                 .into()

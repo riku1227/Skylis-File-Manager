@@ -147,17 +147,22 @@ mod platform {
             dialogs: Vec<HWND>,
         }
         unsafe extern "system" fn collect(hwnd: HWND, data: LPARAM) -> windows::core::BOOL {
-            let scan = unsafe { &mut *(data.0 as *mut Scan) };
-            let mut owner = unsafe { GetWindow(hwnd, GW_OWNER) }.ok();
-            for _ in 0..16 {
-                let Some(current) = owner else { break };
-                if current == scan.host {
-                    scan.dialogs.push(hwnd);
-                    break;
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let Some(scan) = (unsafe { (data.0 as *mut Scan).as_mut() }) else {
+                    return false.into();
+                };
+                let mut owner = unsafe { GetWindow(hwnd, GW_OWNER) }.ok();
+                for _ in 0..16 {
+                    let Some(current) = owner else { break };
+                    if current == scan.host {
+                        scan.dialogs.push(hwnd);
+                        break;
+                    }
+                    owner = unsafe { GetWindow(current, GW_OWNER) }.ok();
                 }
-                owner = unsafe { GetWindow(current, GW_OWNER) }.ok();
-            }
-            true.into()
+                true.into()
+            }))
+            .unwrap_or_else(|_| false.into())
         }
         let mut scan = Scan {
             host,
@@ -188,10 +193,11 @@ mod platform {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
-        unsafe {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
             if message == WM_NCCREATE {
-                let create = &*(lparam.0 as *const CREATESTRUCTW);
-                SetWindowLongPtrW(hwnd, GWLP_USERDATA, create.lpCreateParams as isize);
+                if let Some(create) = (lparam.0 as *const CREATESTRUCTW).as_ref() {
+                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, create.lpCreateParams as isize);
+                }
             }
             if message == WM_NCDESTROY {
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
@@ -205,7 +211,8 @@ mod platform {
                 return LRESULT(0);
             }
             DefWindowProcW(hwnd, message, wparam, lparam)
-        }
+        }))
+        .unwrap_or(LRESULT(0))
     }
     fn run(paths: Vec<PathBuf>, parent: isize, sender: &Reply) -> anyhow::Result<()> {
         unsafe {

@@ -1,4 +1,8 @@
-use std::{fs, path::Path};
+use std::{
+    collections::HashMap,
+    fs,
+    path::{Path, PathBuf},
+};
 use windows_sys::Win32::{
     Foundation::ERROR_SUCCESS,
     Storage::FileSystem::{GetDriveTypeW, GetVolumeNameForVolumeMountPointW, GetVolumePathNameW},
@@ -29,7 +33,7 @@ impl Drive {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 struct BitBucket {
     nuke_on_delete: Option<u32>,
     max_capacity: Option<u32>,
@@ -87,46 +91,99 @@ fn drive_for_path(path: &Path) -> Drive {
     volume_and_drive(&canonical).map_or(Drive::Unknown, |(drive, _)| drive)
 }
 
-pub(super) fn cannot_recycle(path: &Path) -> bool {
-    fn inspect(path: &Path) -> Option<bool> {
-        let policy_no_recycle = policy_disables_recycle();
-        if policy_no_recycle {
-            return Some(blocked(
+#[derive(Clone, Copy)]
+enum ParentPolicy {
+    Fixed(BitBucket),
+    Other(Drive),
+    Unknown,
+}
+
+pub(super) struct RecyclePrecheck {
+    policy_no_recycle: bool,
+    parents: HashMap<PathBuf, ParentPolicy>,
+}
+
+impl RecyclePrecheck {
+    pub(super) fn new() -> Self {
+        Self {
+            policy_no_recycle: policy_disables_recycle(),
+            parents: HashMap::new(),
+        }
+    }
+
+    pub(super) fn cannot_recycle(&mut self, path: &Path) -> bool {
+        if self.policy_no_recycle {
+            return blocked(
                 Drive::Unknown,
                 BitBucket {
                     policy_no_recycle: true,
                     ..Default::default()
                 },
                 None,
-            ));
+            );
         }
-        // Deleting a link acts on the volume containing the link, regardless of its target.
-        // If canonicalize fails (e.g. drive-less mount point), defer safely to Layer 2 (PreDeleteItem).
-        let parent = path.parent()?.canonicalize().ok()?;
-        let (drive, volume) = volume_and_drive(&parent)?;
-        if !matches!(drive, Drive::Fixed) {
-            return Some(blocked(drive, BitBucket::default(), None));
-        }
-        let volume = volume?;
-        let guid = volume.strip_prefix(r"\\?\Volume")?.strip_suffix('\\')?;
-        let key = wide_c(&format!(
-            r"Software\Microsoft\Windows\CurrentVersion\Explorer\BitBucket\Volume\{guid}"
-        ));
-        let settings = BitBucket {
-            nuke_on_delete: read_dword(HKEY_CURRENT_USER, &key, "NukeOnDelete"),
-            max_capacity: read_dword(HKEY_CURRENT_USER, &key, "MaxCapacity"),
-            policy_no_recycle,
+        let Some(parent) = path.parent() else {
+            return false;
         };
-        let file_bytes = settings
-            .max_capacity
-            .filter(|&limit| limit > 0)
-            .and_then(|_| {
-                let metadata = fs::symlink_metadata(path).ok()?;
-                (metadata.is_file()).then(|| metadata.len())
-            });
-        Some(blocked(drive, settings, file_bytes))
+        let policy = if let Some(&cached) = self.parents.get(parent) {
+            cached
+        } else {
+            let computed = inspect_parent(parent);
+            self.parents.insert(parent.to_path_buf(), computed);
+            computed
+        };
+        match policy {
+            ParentPolicy::Unknown => false,
+            ParentPolicy::Other(drive) => blocked(drive, BitBucket::default(), None),
+            ParentPolicy::Fixed(settings) => {
+                let file_bytes = settings
+                    .max_capacity
+                    .filter(|&limit| limit > 0)
+                    .and_then(|_| {
+                        let metadata = fs::symlink_metadata(path).ok()?;
+                        metadata.is_file().then(|| metadata.len())
+                    });
+                blocked(Drive::Fixed, settings, file_bytes)
+            }
+        }
     }
-    inspect(path).unwrap_or(false)
+}
+
+fn inspect_parent(parent: &Path) -> ParentPolicy {
+    // Deleting a link acts on the volume containing the link, regardless of its target.
+    // If canonicalize fails (e.g. drive-less mount point), defer safely to Layer 2 (PreDeleteItem).
+    let Ok(canonical) = parent.canonicalize() else {
+        return ParentPolicy::Unknown;
+    };
+    let Some((drive, volume)) = volume_and_drive(&canonical) else {
+        return ParentPolicy::Unknown;
+    };
+    if !matches!(drive, Drive::Fixed) {
+        return ParentPolicy::Other(drive);
+    }
+    let Some(volume) = volume else {
+        return ParentPolicy::Unknown;
+    };
+    let Some(guid) = volume
+        .strip_prefix(r"\\?\Volume")
+        .and_then(|value| value.strip_suffix('\\'))
+    else {
+        return ParentPolicy::Unknown;
+    };
+    let key = wide_c(&format!(
+        r"Software\Microsoft\Windows\CurrentVersion\Explorer\BitBucket\Volume\{guid}"
+    ));
+    let settings = BitBucket {
+        nuke_on_delete: read_dword(HKEY_CURRENT_USER, &key, "NukeOnDelete"),
+        max_capacity: read_dword(HKEY_CURRENT_USER, &key, "MaxCapacity"),
+        policy_no_recycle: false,
+    };
+    ParentPolicy::Fixed(settings)
+}
+
+#[cfg(test)]
+fn cannot_recycle(path: &Path) -> bool {
+    RecyclePrecheck::new().cannot_recycle(path)
 }
 
 fn wide_c(text: &str) -> Vec<u16> {

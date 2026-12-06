@@ -308,58 +308,78 @@ pub fn search(
                 continue;
             }
         };
-        let path = de.path();
-        let path_bytes = policy::path_bytes(&path);
-        if path_bytes > limits.path_bytes {
-            p.depth_or_volume += 1;
-            limit.get_or_insert(Limit::Path);
-            continue;
-        }
-        let Some(entry) = crate::Entry::from_dir_entry(&de) else {
-            p.errors += 1;
-            continue;
-        };
-        if !hidden && entry.hidden {
-            continue;
-        }
-        if depth >= 2 && filters.matches(&entry) && matcher.matches(&entry) {
-            let hit = Arc::new(Hit {
-                parent: path
-                    .parent()
-                    .and_then(|p| p.strip_prefix(root).ok())
-                    .unwrap_or(Path::new(""))
-                    .to_string_lossy()
-                    .into_owned(),
-                path: path.clone(),
-                name: entry.name,
-                kind: entry.kind,
-            });
-            let bytes = hit.bytes();
-            if p.matched >= limits.hits {
-                limit = Some(Limit::Hits);
-                break;
+        let (path, path_bytes, kind) = if depth == 1 {
+            let path = de.path();
+            let path_bytes = policy::path_bytes(&path);
+            if path_bytes > limits.path_bytes {
+                p.depth_or_volume += 1;
+                limit.get_or_insert(Limit::Path);
+                continue;
             }
-            if total_bytes + bytes > limits.bytes {
-                limit = Some(Limit::Bytes);
-                break;
+            if !hidden && dir_entry_is_hidden(&de) {
+                continue;
             }
-            // Flush before adding so a batch cannot exceed its byte bound.
-            if !batch.is_empty() && batch_bytes + bytes > 256 * 1024 {
-                if !emit(Event::Batch(std::mem::take(&mut batch))) {
-                    return Ok(());
+            let kind = match de.file_type().ok() {
+                Some(ft) if ft.is_symlink() => EntryKind::Symlink,
+                Some(ft) if ft.is_dir() => EntryKind::Dir,
+                _ => EntryKind::File,
+            };
+            (path, path_bytes, kind)
+        } else {
+            let Some(entry) = crate::Entry::from_dir_entry(&de) else {
+                p.errors += 1;
+                continue;
+            };
+            let path_bytes = policy::path_bytes(&entry.path);
+            if path_bytes > limits.path_bytes {
+                p.depth_or_volume += 1;
+                limit.get_or_insert(Limit::Path);
+                continue;
+            }
+            if !hidden && entry.hidden {
+                continue;
+            }
+            if filters.matches(&entry) && matcher.matches(&entry) {
+                let hit = Arc::new(Hit {
+                    parent: entry
+                        .path
+                        .parent()
+                        .and_then(|p| p.strip_prefix(root).ok())
+                        .unwrap_or(Path::new(""))
+                        .to_string_lossy()
+                        .into_owned(),
+                    path: entry.path.clone(),
+                    name: entry.name,
+                    kind: entry.kind,
+                });
+                let bytes = hit.bytes();
+                if p.matched >= limits.hits {
+                    limit = Some(Limit::Hits);
+                    break;
                 }
-                batch_bytes = 0;
+                if total_bytes + bytes > limits.bytes {
+                    limit = Some(Limit::Bytes);
+                    break;
+                }
+                // Flush before adding so a batch cannot exceed its byte bound.
+                if !batch.is_empty() && batch_bytes + bytes > 256 * 1024 {
+                    if !emit(Event::Batch(std::mem::take(&mut batch))) {
+                        return Ok(());
+                    }
+                    batch_bytes = 0;
+                }
+                total_bytes += bytes;
+                batch_bytes += bytes;
+                p.matched += 1;
+                batch.push(hit);
+                if p.matched >= limits.hits {
+                    limit = Some(Limit::Hits);
+                    break;
+                }
             }
-            total_bytes += bytes;
-            batch_bytes += bytes;
-            p.matched += 1;
-            batch.push(hit);
-            if p.matched >= limits.hits {
-                limit = Some(Limit::Hits);
-                break;
-            }
-        }
-        if entry.kind == EntryKind::Dir {
+            (entry.path, path_bytes, entry.kind)
+        };
+        if kind == EntryKind::Dir {
             if depth >= limits.depth || frontier + path_bytes > limits.frontier_bytes {
                 p.depth_or_volume += 1;
                 limit.get_or_insert(if depth >= limits.depth {
@@ -394,7 +414,7 @@ pub fn search(
                     Err(_) => p.errors += 1,
                 }
             }
-        } else if entry.kind == EntryKind::Symlink {
+        } else if kind == EntryKind::Symlink {
             p.links_or_cloud += 1;
         }
         if batch.len() >= 64
@@ -424,6 +444,21 @@ pub fn search(
         limit.map(End::Limited).unwrap_or(End::Complete),
     ));
     Ok(())
+}
+
+#[cfg(windows)]
+fn dir_entry_is_hidden(de: &fs::DirEntry) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const HIDDEN: u32 = 0x2;
+    const SYSTEM: u32 = 0x4;
+    de.metadata()
+        .ok()
+        .is_some_and(|m| m.file_attributes() & (HIDDEN | SYSTEM) != 0)
+}
+
+#[cfg(not(windows))]
+fn dir_entry_is_hidden(de: &fs::DirEntry) -> bool {
+    de.file_name().as_encoded_bytes().starts_with(b".")
 }
 
 #[cfg(test)]

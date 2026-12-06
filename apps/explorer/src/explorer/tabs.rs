@@ -185,7 +185,9 @@ impl Explorer {
             tab.pane = self.pane;
             tab.attach_window(window, cx);
         });
-        let observer = cx.observe(tab, |_, _, cx| cx.notify());
+        let meta = cx.subscribe(tab, |_, _, _: &crate::folder::TabMetaChanged, cx| {
+            cx.notify()
+        });
         let events = cx.subscribe_in(
             tab,
             window,
@@ -209,7 +211,7 @@ impl Explorer {
             },
         );
         self.tab_subscriptions
-            .insert(tab.entity_id(), vec![observer, events]);
+            .insert(tab.entity_id(), vec![meta, events]);
     }
 
     pub(super) fn open_tab_at(
@@ -250,13 +252,9 @@ impl Explorer {
         cx: &mut Context<Self>,
     ) {
         if let Some(active) = self.tabs.get(self.active) {
-            active.update(cx, |tab, cx| {
-                tab.pause_name_search(cx);
-                tab.cancel_scroll_motion();
-                tab.close_preview(cx);
-                tab.close_display_settings(cx);
-            });
+            active.update(cx, |tab, cx| tab.deactivate_for_switch(true, cx));
         }
+        self.tab_menu = None;
         tab.update(cx, |tab, cx| {
             tab.mode = self.mode;
             tab.compact = self.compact;
@@ -391,6 +389,12 @@ impl Explorer {
             if let Ok(tabs) = handle.update(cx, |other, window, _| {
                 other.tab_subscriptions.clear();
                 let tabs = std::mem::take(&mut other.tabs);
+                other.active = 0;
+                other.tab_motion = Default::default();
+                other.dragging_tab = None;
+                other.file_tab_hover = None;
+                other.drop_slot = None;
+                other.tab_menu = None;
                 window.remove_window();
                 tabs
             }) {
@@ -434,10 +438,14 @@ impl Explorer {
         {
             // Stop the outgoing tab before its index changes, including when a
             // search/address child owns focus and the folder blur hook won't run.
-            if self.tabs[self.active].entity_id() != self.tabs[index].entity_id() {
-                self.tabs[self.active].update(cx, |tab, cx| tab.pause_name_search(cx));
+            let changing = self
+                .tabs
+                .get(self.active)
+                .is_some_and(|active| active.entity_id() != id);
+            if let Some(active) = self.tabs.get(self.active) {
+                active.update(cx, |tab, cx| tab.deactivate_for_switch(changing, cx));
             }
-            self.tabs[self.active].update(cx, |tab, _| tab.cancel_scroll_motion());
+            self.tab_menu = None;
             let to = reordered_index(index, slot, self.tabs.len());
             let tab = self.tabs.remove(index);
             self.tab_motion.remove(id);

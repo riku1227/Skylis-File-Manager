@@ -65,6 +65,9 @@ trait Registry {
     fn create_key(&self, key: &str) -> Result<bool, String>;
     /// Never recursively deletes or removes a key containing any values/subkeys.
     fn delete_empty_key(&self, key: &str) -> Result<bool, String>;
+    fn flush(&self) -> Result<(), String> {
+        Ok(())
+    }
 }
 #[cfg(any(windows, test))]
 const JOURNAL: &str = "Software\\Skylis\\FolderIntegrationBackupV1";
@@ -168,6 +171,9 @@ impl<R: Registry> Registry for ScopedRegistry<'_, R> {
     fn delete_empty_key(&self, key: &str) -> Result<bool, String> {
         self.registry.delete_empty_key(key)
     }
+    fn flush(&self) -> Result<(), String> {
+        self.registry.flush()
+    }
 }
 #[cfg(any(windows, test))]
 const KEY_PREEXISTING: u8 = 0;
@@ -209,32 +215,59 @@ fn key_state(value: &Value) -> Result<u8, String> {
 }
 #[cfg(any(windows, test))]
 fn prepare_keys(registry: &impl Registry, changes: &[Change]) -> Result<(), String> {
-    for (i, key) in key_paths(changes).iter().enumerate() {
+    enum KeyAction {
+        Skip,
+        Ensure,
+        Create,
+    }
+    let keys = key_paths(changes);
+    let mut actions = Vec::with_capacity(keys.len());
+    let mut flush_pending = false;
+    for (i, key) in keys.iter().enumerate() {
         let name = format!("key:{i}");
-        if let Some(record) = registry.read(JOURNAL, &name)? {
+        let action = if let Some(record) = registry.read(JOURNAL, &name)? {
             let state = key_state(&record)?;
             if state == KEY_PENDING && registry.key_exists(key)? {
                 return Err("中断されたキー作成を確認できません。復元情報を保持しています".into());
             }
-            registry.create_key(key)?;
             if state == KEY_PENDING {
-                registry.write(JOURNAL, &name, Some(&key_record(KEY_CREATED)))?;
+                KeyAction::Create
+            } else {
+                KeyAction::Ensure
             }
         } else if registry.key_exists(key)? {
             registry.write(JOURNAL, &name, Some(&key_record(KEY_PREEXISTING)))?;
+            KeyAction::Skip
         } else {
-            // Persist intent first. An interrupted unconfirmed create is never assumed owned.
+            // Persist intent before creating any key. An interrupted unconfirmed create
+            // is never assumed owned.
             registry.write(JOURNAL, &name, Some(&key_record(KEY_PENDING)))?;
-            let created = registry.create_key(key)?;
-            registry.write(
-                JOURNAL,
-                &name,
-                Some(&key_record(if created {
-                    KEY_CREATED
-                } else {
-                    KEY_PREEXISTING
-                })),
-            )?;
+            flush_pending = true;
+            KeyAction::Create
+        };
+        actions.push(action);
+    }
+    if flush_pending {
+        registry.flush()?;
+    }
+    for (i, (key, action)) in keys.iter().zip(actions).enumerate() {
+        match action {
+            KeyAction::Skip => {}
+            KeyAction::Ensure => {
+                registry.create_key(key)?;
+            }
+            KeyAction::Create => {
+                let created = registry.create_key(key)?;
+                registry.write(
+                    JOURNAL,
+                    &format!("key:{i}"),
+                    Some(&key_record(if created {
+                        KEY_CREATED
+                    } else {
+                        KEY_PREEXISTING
+                    })),
+                )?;
+            }
         }
     }
     Ok(())
@@ -242,6 +275,8 @@ fn prepare_keys(registry: &impl Registry, changes: &[Change]) -> Result<(), Stri
 #[cfg(any(windows, test))]
 fn restore_keys(registry: &impl Registry, changes: &[Change]) -> Result<bool, String> {
     let mut complete = true;
+    let mut clear_names = Vec::new();
+    let mut deleted_any = false;
     for (i, key) in key_paths(changes).iter().enumerate().rev() {
         let name = format!("key:{i}");
         let Some(record) = registry.read(JOURNAL, &name)? else {
@@ -249,15 +284,25 @@ fn restore_keys(registry: &impl Registry, changes: &[Change]) -> Result<bool, St
         };
         let done = match key_state(&record)? {
             KEY_PREEXISTING => true,
-            KEY_CREATED => registry.delete_empty_key(key)?,
+            KEY_CREATED => {
+                let removed = registry.delete_empty_key(key)?;
+                deleted_any |= removed;
+                removed
+            }
             KEY_PENDING => !registry.key_exists(key)?,
             _ => unreachable!(),
         };
         if done {
-            registry.write(JOURNAL, &name, None)?;
+            clear_names.push(name);
         } else {
             complete = false;
         }
+    }
+    if deleted_any {
+        registry.flush()?;
+    }
+    for name in clear_names {
+        registry.write(JOURNAL, &name, None)?;
     }
     Ok(complete)
 }
@@ -301,6 +346,8 @@ fn unpack(value: &Value) -> Result<(Option<Value>, Value), String> {
 #[cfg(any(windows, test))]
 fn restore(registry: &impl Registry, changes: &[Change]) -> Result<(), String> {
     let mut conflict = false;
+    let mut clear_names = Vec::new();
+    let mut restored_any = false;
     for (i, change) in changes.iter().enumerate().rev() {
         let name = i.to_string();
         let Some(backup) = registry.read(JOURNAL, &name)? else {
@@ -310,13 +357,22 @@ fn restore(registry: &impl Registry, changes: &[Change]) -> Result<(), String> {
         let current = registry.read(&change.key, change.name)?;
         if current.as_ref() == Some(&installed) {
             registry.write(&change.key, change.name, previous.as_ref())?;
+            restored_any = true;
         } else if current != previous {
             conflict = true;
             continue;
         }
+        clear_names.push(name);
+    }
+    if restored_any {
+        // Persist restored association values before removing their backups.
+        registry.flush()?;
+    }
+    for name in clear_names {
         registry.write(JOURNAL, &name, None)?;
     }
     conflict |= !restore_keys(registry, changes)?;
+    registry.flush()?;
     if conflict {
         Err("別のアプリが変更した関連付けは保持しました。復元情報も残しています".into())
     } else {
@@ -347,6 +403,7 @@ fn install(registry: &impl Registry, changes: &[Change]) -> Result<(), String> {
     }
     let result = (|| {
         prepare_keys(registry, changes)?;
+        // Persist and flush every backup entry before modifying any target association.
         for (i, change) in changes.iter().enumerate() {
             let name = i.to_string();
             let previous = if let Some(backup) = registry.read(JOURNAL, &name)? {
@@ -359,9 +416,12 @@ fn install(registry: &impl Registry, changes: &[Change]) -> Result<(), String> {
                 &name,
                 Some(&pack(previous.as_ref(), &change.value)),
             )?;
+        }
+        registry.flush()?;
+        for change in changes {
             registry.write(&change.key, change.name, Some(&change.value))?;
         }
-        Ok(())
+        registry.flush()
     })();
     if result.is_err() {
         let _ = restore(registry, changes);
@@ -595,8 +655,19 @@ mod windows {
         }
         fn delete_empty_key(&self, path: &str) -> Result<bool, String> {
             use windows_sys::Win32::{
-                Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE},
+                Foundation::{
+                    CloseHandle, ERROR_TRANSACTION_ALREADY_ABORTED, ERROR_TRANSACTION_NOT_ACTIVE,
+                    ERROR_TRANSACTIONAL_CONFLICT, HANDLE, INVALID_HANDLE_VALUE,
+                },
                 Storage::FileSystem::{CommitTransaction, CreateTransaction},
+            };
+            let is_tx_conflict = |code: u32| {
+                matches!(
+                    code,
+                    ERROR_TRANSACTION_NOT_ACTIVE
+                        | ERROR_TRANSACTION_ALREADY_ABORTED
+                        | ERROR_TRANSACTIONAL_CONFLICT
+                )
             };
             struct Transaction(HANDLE);
             impl Drop for Transaction {
@@ -640,6 +711,9 @@ mod windows {
                 return Ok(true);
             }
             if result != 0 {
+                if is_tx_conflict(result) {
+                    return Ok(false);
+                }
                 return Err(error(result));
             }
             let key = Key(handle);
@@ -662,6 +736,9 @@ mod windows {
                 )
             };
             if result != 0 {
+                if is_tx_conflict(result) {
+                    return Ok(false);
+                }
                 return Err(error(result));
             }
             if subkeys != 0 || values != 0 {
@@ -678,11 +755,21 @@ mod windows {
                 )
             };
             if result != 0 {
+                if is_tx_conflict(result) {
+                    return Ok(false);
+                }
                 return Err(error(result));
             }
             drop(key);
             if unsafe { CommitTransaction(transaction.0) } == 0 {
-                return Err(std::io::Error::last_os_error().to_string());
+                let err = std::io::Error::last_os_error();
+                if err
+                    .raw_os_error()
+                    .is_some_and(|code| is_tx_conflict(code as u32))
+                {
+                    return Ok(false);
+                }
+                return Err(err.to_string());
             }
             Ok(true)
         }
@@ -792,7 +879,33 @@ mod windows {
             if result != 0 && !(value.is_none() && result == 2) {
                 return Err(error(result));
             }
-            let result = unsafe { RegFlushKey(key.0) };
+            Ok(())
+        }
+        fn flush(&self) -> Result<(), String> {
+            let result = unsafe { RegFlushKey(HKEY_CURRENT_USER) };
+            if result != 0 {
+                return Err(error(result));
+            }
+            // HKCU\Software\Classes is a symbolic link to the separate UsrClass.dat hive,
+            // so flushing HKEY_CURRENT_USER alone does not persist class registration changes.
+            let mut handle = std::ptr::null_mut();
+            let result = unsafe {
+                RegOpenKeyExW(
+                    HKEY_CURRENT_USER,
+                    wide("Software\\Classes").as_ptr(),
+                    0,
+                    KEY_READ,
+                    &mut handle,
+                )
+            };
+            if result == windows_sys::Win32::Foundation::ERROR_FILE_NOT_FOUND {
+                return Ok(());
+            }
+            if result != 0 {
+                return Err(error(result));
+            }
+            let classes = Key(handle);
+            let result = unsafe { RegFlushKey(classes.0) };
             if result != 0 {
                 return Err(error(result));
             }
@@ -1168,5 +1281,135 @@ mod tests {
             })
             .is_err()
         );
+    }
+    #[test]
+    fn install_and_restore_flush_durability_barriers_before_mutating_targets() {
+        #[derive(Debug, PartialEq, Eq)]
+        enum Op {
+            WriteJournal(String, bool),
+            WriteTarget(String),
+            CreateKey(String),
+            DeleteEmptyKey(String),
+            Flush,
+        }
+        struct Recording {
+            inner: Fake,
+            ops: RefCell<Vec<Op>>,
+        }
+        impl Registry for Recording {
+            fn key_exists(&self, key: &str) -> Result<bool, String> {
+                self.inner.key_exists(key)
+            }
+            fn create_key(&self, key: &str) -> Result<bool, String> {
+                self.ops.borrow_mut().push(Op::CreateKey(key.into()));
+                self.inner.create_key(key)
+            }
+            fn delete_empty_key(&self, key: &str) -> Result<bool, String> {
+                self.ops.borrow_mut().push(Op::DeleteEmptyKey(key.into()));
+                self.inner.delete_empty_key(key)
+            }
+            fn read(&self, key: &str, name: &str) -> Result<Option<Value>, String> {
+                self.inner.read(key, name)
+            }
+            fn write(&self, key: &str, name: &str, value: Option<&Value>) -> Result<(), String> {
+                if key == JOURNAL {
+                    self.ops
+                        .borrow_mut()
+                        .push(Op::WriteJournal(name.into(), value.is_some()));
+                } else {
+                    self.ops.borrow_mut().push(Op::WriteTarget(key.into()));
+                }
+                self.inner.write(key, name, value)
+            }
+            fn flush(&self) -> Result<(), String> {
+                self.ops.borrow_mut().push(Op::Flush);
+                self.inner.flush()
+            }
+        }
+
+        let registry = Recording {
+            inner: Fake::default(),
+            ops: RefCell::new(Vec::new()),
+        };
+        let changes = changes();
+        install(&registry, &changes).unwrap();
+        let install_ops = registry.ops.replace(Vec::new());
+
+        let first_create = install_ops
+            .iter()
+            .position(|op| matches!(op, Op::CreateKey(_)))
+            .expect("install creates keys");
+        let last_pending_key = install_ops[..first_create]
+            .iter()
+            .rposition(|op| matches!(op, Op::WriteJournal(name, true) if name.starts_with("key:")))
+            .expect("pending key records written before create_key");
+        assert!(
+            install_ops[last_pending_key + 1..first_create].contains(&Op::Flush),
+            "pending key intents must be flushed before creating any key"
+        );
+
+        let first_target = install_ops
+            .iter()
+            .position(|op| matches!(op, Op::WriteTarget(_)))
+            .expect("install writes target values");
+        let last_backup = install_ops
+            .iter()
+            .rposition(|op| matches!(op, Op::WriteJournal(name, true) if !name.starts_with("key:")))
+            .expect("value backups written");
+        assert!(
+            last_backup < first_target,
+            "every value backup must be written before any target association is modified"
+        );
+        assert!(
+            install_ops[last_backup + 1..first_target].contains(&Op::Flush),
+            "all value backups must be flushed before modifying any target association"
+        );
+        let last_target = install_ops
+            .iter()
+            .rposition(|op| matches!(op, Op::WriteTarget(_)))
+            .unwrap();
+        assert!(install_ops[last_target + 1..].contains(&Op::Flush));
+
+        restore(&registry, &changes).unwrap();
+        let restore_ops = registry.ops.take();
+
+        let last_target_restore = restore_ops
+            .iter()
+            .rposition(|op| matches!(op, Op::WriteTarget(_)))
+            .expect("restore writes target values");
+        let first_value_journal_clear = restore_ops
+            .iter()
+            .position(|op| matches!(op, Op::WriteJournal(name, false) if !name.starts_with("key:")))
+            .expect("restore clears value journal entries");
+        assert!(
+            last_target_restore < first_value_journal_clear,
+            "target values must be restored before clearing value backups"
+        );
+        assert!(
+            restore_ops[last_target_restore + 1..first_value_journal_clear].contains(&Op::Flush),
+            "restored target values must be flushed before clearing value backups"
+        );
+
+        let last_key_delete = restore_ops
+            .iter()
+            .rposition(|op| matches!(op, Op::DeleteEmptyKey(_)))
+            .expect("restore deletes created keys");
+        let first_key_journal_clear = restore_ops
+            .iter()
+            .position(|op| matches!(op, Op::WriteJournal(name, false) if name.starts_with("key:")))
+            .expect("restore clears key journal entries");
+        assert!(
+            last_key_delete < first_key_journal_clear,
+            "empty keys must be deleted before clearing key journal entries"
+        );
+        assert!(
+            restore_ops[last_key_delete + 1..first_key_journal_clear].contains(&Op::Flush),
+            "key deletions must be flushed before clearing key journal entries"
+        );
+        let last_journal_clear = restore_ops
+            .iter()
+            .rposition(|op| matches!(op, Op::WriteJournal(_, false)))
+            .unwrap();
+        assert!(restore_ops[last_journal_clear + 1..].contains(&Op::Flush));
     }
 }

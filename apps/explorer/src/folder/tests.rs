@@ -2993,3 +2993,82 @@ fn external_drive_lifecycle_rename_unmount_and_home_selection_preservation(
         })
         .unwrap();
 }
+
+#[gpui::test]
+fn pin_remove_focus_handles_unsynced_render_and_stale_indices_without_panic(
+    cx: &mut gpui::TestAppContext,
+) {
+    let window = home_window(cx);
+    window
+        .update(cx, |view, w, cx| {
+            view.pinned = super::home::pinned_places(&[
+                PathBuf::from("/missing/pin-a"),
+                PathBuf::from("/missing/pin-b"),
+            ]);
+            assert!(view.pin_remove_focus.is_empty());
+            let t = view.theme(w);
+            let _ = view.render_sidebar(t, w, cx);
+            assert!(std::ptr::eq(view.pin_remove_focus_handle(0), &view.focus));
+            assert!(std::ptr::eq(view.pin_remove_focus_handle(1), &view.focus));
+
+            view.sync_pin_remove_focus(cx);
+            assert_eq!(view.pin_remove_focus.len(), 2);
+            assert!(std::ptr::eq(
+                view.pin_remove_focus_handle(1),
+                &view.pin_remove_focus[1],
+            ));
+
+            // Simulate pins shrinking (e.g., removed from another window) while a
+            // previously rendered closure still references the old index.
+            view.pinned.truncate(1);
+            assert!(std::ptr::eq(
+                view.pin_remove_focus_handle(0),
+                &view.pin_remove_focus[0],
+            ));
+            assert!(std::ptr::eq(view.pin_remove_focus_handle(1), &view.focus));
+            w.focus(view.pin_remove_focus_handle(1), cx);
+            assert!(view.focus.is_focused(w));
+
+            view.pin_remove_focus.clear();
+            assert!(std::ptr::eq(view.pin_remove_focus_handle(0), &view.focus));
+        })
+        .unwrap();
+}
+
+#[gpui::test]
+fn deactivate_for_switch_preserves_marquee_bounds(cx: &mut gpui::TestAppContext) {
+    let (window, origin) = marquee_window(cx, false);
+    let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+    window
+        .update(&mut visual, |view, _, cx| {
+            view.deactivate_for_switch(true, cx);
+        })
+        .unwrap();
+    let start = origin + gpui::point(px(120.), px(140.));
+    let end = origin + gpui::point(px(220.), px(32.));
+    visual.simulate_mouse_down(start, MouseButton::Left, gpui::Modifiers::none());
+    visual.simulate_mouse_move(end, MouseButton::Left, gpui::Modifiers::none());
+    visual.simulate_mouse_up(end, MouseButton::Left, gpui::Modifiers::none());
+    window
+        .read_with(&visual, |view, _| {
+            assert_eq!(selected_file_names(view), ["explorer.rs", "folder.rs"]);
+        })
+        .unwrap();
+}
+
+#[cfg(target_os = "macos")]
+#[gpui::test]
+fn deactivate_for_switch_clears_quicklook_sync_path_when_preview_open(
+    cx: &mut gpui::TestAppContext,
+) {
+    let window = workflow_window(cx);
+    window
+        .update(cx, |view, _, cx| {
+            view.preview_open = true;
+            view.quicklook_sync_path = Some(PathBuf::from("/tmp/skylis-preview-fixture"));
+            view.deactivate_for_switch(true, cx);
+            assert!(!view.preview_open);
+            assert!(view.quicklook_sync_path.is_none());
+        })
+        .unwrap();
+}

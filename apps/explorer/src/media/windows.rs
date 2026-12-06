@@ -85,7 +85,7 @@ pub(super) fn thumbnail(path: &Path, edge: u32) -> Option<image::RgbaImage> {
             return None;
         }
         // Some providers emit BGRX; others premultiplied BGRA. Restore straight
-        // RGBA here, then the shared upload conversion produces GPUI's BGRA.
+        // BGRA in place for GPUI's RenderImage without swapping channels twice.
         let opaque = pixels.chunks_exact(4).all(|pixel| pixel[3] == 0);
         for pixel in pixels.chunks_exact_mut(4) {
             if opaque {
@@ -97,7 +97,6 @@ pub(super) fn thumbnail(path: &Path, edge: u32) -> Option<image::RgbaImage> {
                     *value = ((u16::from(*value) * 255 + alpha / 2) / alpha).min(255) as u8;
                 }
             }
-            pixel.swap(0, 2);
         }
         image::RgbaImage::from_raw(width, height, pixels)
     }

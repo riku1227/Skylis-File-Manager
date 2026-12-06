@@ -58,6 +58,7 @@ struct CachedIcon {
 struct IconCache {
     entries: HashMap<Key, CachedIcon>,
     recency: BTreeMap<u64, Key>,
+    pending_drops: Vec<Arc<RenderImage>>,
     clock: u64,
     bytes: usize,
     max_entries: usize,
@@ -69,6 +70,7 @@ impl IconCache {
         Self {
             entries: HashMap::new(),
             recency: BTreeMap::new(),
+            pending_drops: Vec::new(),
             clock: 0,
             bytes: 0,
             max_entries,
@@ -85,17 +87,61 @@ impl IconCache {
         Some(entry.image.clone())
     }
 
-    fn insert(&mut self, key: Key, image: Option<Arc<RenderImage>>) {
+    fn enqueue_drop(&mut self, image: Arc<RenderImage>, ready: &mut Vec<Arc<RenderImage>>) {
+        if Arc::strong_count(&image) == 1 {
+            ready.push(image);
+        } else if !self
+            .pending_drops
+            .iter()
+            .any(|pending| Arc::ptr_eq(pending, &image))
+        {
+            self.pending_drops.push(image);
+        }
+    }
+
+    fn enqueue_if_replaced(
+        &mut self,
+        old: CachedIcon,
+        incoming: &Option<Arc<RenderImage>>,
+        ready: &mut Vec<Arc<RenderImage>>,
+    ) {
+        if let Some(old_image) = old.image {
+            let keep = incoming
+                .as_ref()
+                .is_some_and(|new_image| Arc::ptr_eq(&old_image, new_image));
+            if !keep {
+                self.enqueue_drop(old_image, ready);
+            }
+        }
+    }
+
+    fn drain_ready_drops(&mut self) -> Vec<Arc<RenderImage>> {
+        let mut ready = Vec::new();
+        let mut i = 0;
+        while i < self.pending_drops.len() {
+            if Arc::strong_count(&self.pending_drops[i]) == 1 {
+                ready.push(self.pending_drops.swap_remove(i));
+            } else {
+                i += 1;
+            }
+        }
+        ready
+    }
+
+    fn insert(&mut self, key: Key, image: Option<Arc<RenderImage>>) -> Vec<Arc<RenderImage>> {
+        let mut ready = Vec::new();
         if let Some(old) = self.entries.remove(&key) {
             self.recency.remove(&old.touched);
             self.bytes -= old.bytes;
+            self.enqueue_if_replaced(old, &image, &mut ready);
         }
         let bytes = image
             .as_ref()
             .and_then(|image| image.as_bytes(0))
             .map_or(0, <[u8]>::len);
         if bytes > self.max_bytes || self.max_entries == 0 {
-            return;
+            ready.extend(self.drain_ready_drops());
+            return ready;
         }
         while self.entries.len() >= self.max_entries || self.bytes + bytes > self.max_bytes {
             let Some((_, oldest)) = self.recency.pop_first() else {
@@ -103,6 +149,7 @@ impl IconCache {
             };
             if let Some(old) = self.entries.remove(&oldest) {
                 self.bytes -= old.bytes;
+                self.enqueue_if_replaced(old, &image, &mut ready);
             }
         }
         self.clock += 1;
@@ -116,6 +163,8 @@ impl IconCache {
                 bytes,
             },
         );
+        ready.extend(self.drain_ready_drops());
+        ready
     }
 }
 
@@ -206,7 +255,7 @@ impl ShellIcons {
         let worker_requests = requests.clone();
         let (results_tx, results_rx) = async_channel::bounded(16);
         // One worker bounds shell extension concurrency. A slow extension cannot block paint.
-        let _ = std::thread::Builder::new()
+        if std::thread::Builder::new()
             .name("shell-icons".into())
             .spawn(move || {
                 #[cfg(windows)]
@@ -233,7 +282,16 @@ impl ShellIcons {
                         windows_sys::Win32::System::Com::CoUninitialize();
                     }
                 }
-            });
+            })
+            .is_err()
+        {
+            let mut queue = requests
+                .queue
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            queue.closed = true;
+            queue.queued.clear();
+        }
         let receiver = cx.spawn(async move |this, cx| {
             while let Ok(first) = results_rx.recv().await {
                 // At most one short frame fraction of latency: coalesce fast completions,
@@ -263,7 +321,9 @@ impl ShellIcons {
                                 .map(|buffer| {
                                     Arc::new(RenderImage::new(vec![image::Frame::new(buffer)]))
                                 });
-                            this.cache.insert(key, rendered);
+                            for evicted in this.cache.insert(key, rendered) {
+                                cx.drop_image(evicted, None);
+                            }
                         }
                         cx.notify();
                     })
@@ -280,13 +340,20 @@ impl ShellIcons {
         }
     }
 
+    pub fn flush_pending_drops(&mut self, cx: &mut Context<Self>) {
+        for image in self.cache.drain_ready_drops() {
+            cx.drop_image(image, None);
+        }
+    }
+
     pub fn get(
         &mut self,
         path: &Path,
         is_dir: bool,
         size: u32,
-        _cx: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) -> Option<Arc<RenderImage>> {
+        self.flush_pending_drops(cx);
         let fallback = Key::file_type(path, is_dir, size);
         // Network/WSL icons deliberately avoid per-file shell extensions: one slow
         // network lookup must not hold the worker that serves local visible icons.
@@ -331,7 +398,7 @@ impl ShellIcons {
     ) -> Option<Arc<RenderImage>> {
         #[cfg(target_os = "macos")]
         {
-            let _ = cx;
+            self.flush_pending_drops(cx);
             self.get_type(path, is_dir, size)
         }
         #[cfg(not(target_os = "macos"))]
@@ -382,8 +449,9 @@ impl ShellIcons {
     pub fn get_recycle_bin(
         &mut self,
         size: u32,
-        _cx: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) -> Option<Arc<RenderImage>> {
+        self.flush_pending_drops(cx);
         self.get_key(Key {
             path: None,
             is_dir: true,
@@ -466,7 +534,49 @@ fn extract(path: Option<&Path>, is_dir: bool, size: u32, attributes_only: bool) 
         .encode_wide()
         .chain(Some(0))
         .collect();
-    // SAFETY: all handles are thread-local, owned and released below. Shell writes only
+    struct IconGuard(HICON);
+    impl Drop for IconGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    DestroyIcon(self.0);
+                }
+            }
+        }
+    }
+    struct DcGuard(HDC);
+    impl Drop for DcGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    DeleteDC(self.0);
+                }
+            }
+        }
+    }
+    struct BitmapGuard(HBITMAP);
+    impl Drop for BitmapGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    DeleteObject(self.0);
+                }
+            }
+        }
+    }
+    struct SelectedObjectGuard {
+        dc: HDC,
+        old: HGDIOBJ,
+    }
+    impl Drop for SelectedObjectGuard {
+        fn drop(&mut self) {
+            unsafe {
+                SelectObject(self.dc, self.old);
+            }
+        }
+    }
+    // SAFETY: all handles are thread-local, owned by RAII guards declared in
+    // reverse release order (selected -> bitmap -> dc -> icon). Shell writes only
     // the supplied SHFILEINFOW. DIB buffers have size*size*4 bytes and size <= 256.
     unsafe {
         let mut info: SHFILEINFOW = zeroed();
@@ -533,12 +643,10 @@ fn extract(path: Option<&Path>, is_dir: bool, size: u32, attributes_only: bool) 
                 flags | SHGFI_USEFILEATTRIBUTES,
             );
         }
-        if attributes_only && (ok == 0 || info.hIcon.is_null()) {
+        let mut icon = IconGuard(info.hIcon);
+        if attributes_only && (ok == 0 || icon.0.is_null()) {
             // Association handlers are optional and can fail transiently. Keep the
             // type placeholder a real OS icon even when that handler is unavailable.
-            if !info.hIcon.is_null() {
-                DestroyIcon(info.hIcon);
-            }
             let mut stock: SHSTOCKICONINFO = zeroed();
             stock.cbSize = size_of::<SHSTOCKICONINFO>() as u32;
             let result = SHGetStockIconInfo(
@@ -551,15 +659,14 @@ fn extract(path: Option<&Path>, is_dir: bool, size: u32, attributes_only: bool) 
                     },
                 &mut stock,
             );
-            info.hIcon = stock.hIcon;
+            icon = IconGuard(stock.hIcon);
             ok = usize::from(result >= 0);
         }
-        if ok == 0 || info.hIcon.is_null() {
+        if ok == 0 || icon.0.is_null() {
             return None;
         }
-        let dc = CreateCompatibleDC(null_mut());
-        if dc.is_null() {
-            DestroyIcon(info.hIcon);
+        let dc = DcGuard(CreateCompatibleDC(null_mut()));
+        if dc.0.is_null() {
             return None;
         }
         let mut bmi: BITMAPINFO = zeroed();
@@ -570,29 +677,29 @@ fn extract(path: Option<&Path>, is_dir: bool, size: u32, attributes_only: bool) 
         bmi.bmiHeader.biBitCount = 32;
         bmi.bmiHeader.biCompression = BI_RGB;
         let mut bits = null_mut();
-        let bitmap = CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
-        if bitmap.is_null() || bits.is_null() {
-            if !bitmap.is_null() {
-                DeleteObject(bitmap);
-            }
-            DeleteDC(dc);
-            DestroyIcon(info.hIcon);
+        let bitmap = BitmapGuard(CreateDIBSection(
+            dc.0,
+            &bmi,
+            DIB_RGB_COLORS,
+            &mut bits,
+            null_mut(),
+            0,
+        ));
+        if bitmap.0.is_null() || bits.is_null() {
             return None;
         }
-        let old = SelectObject(dc, bitmap);
+        let old = SelectObject(dc.0, bitmap.0);
         if old.is_null() || old as isize == -1 {
-            DeleteObject(bitmap);
-            DeleteDC(dc);
-            DestroyIcon(info.hIcon);
             return None;
         }
+        let _selected = SelectedObjectGuard { dc: dc.0, old };
         let count = (size * size * 4) as usize;
         std::ptr::write_bytes(bits, 0, count);
         let black_ok = DrawIconEx(
-            dc,
+            dc.0,
             0,
             0,
-            info.hIcon,
+            icon.0,
             size as i32,
             size as i32,
             0,
@@ -600,53 +707,47 @@ fn extract(path: Option<&Path>, is_dir: bool, size: u32, attributes_only: bool) 
             DI_NORMAL,
         );
         GdiFlush();
-        let black = std::slice::from_raw_parts(bits as *const u8, count).to_vec();
-        std::ptr::write_bytes(bits, 255, count);
-        let white_ok = DrawIconEx(
-            dc,
-            0,
-            0,
-            info.hIcon,
-            size as i32,
-            size as i32,
-            0,
-            null_mut(),
-            DI_NORMAL,
-        );
-        GdiFlush();
-        let white = std::slice::from_raw_parts(bits as *const u8, count).to_vec();
-        SelectObject(dc, old);
-        DeleteObject(bitmap);
-        DeleteDC(dc);
-        DestroyIcon(info.hIcon);
-        if black_ok == 0 || white_ok == 0 {
+        if black_ok == 0 {
             return None;
         }
-        Some(composite_to_bgra(&black, &white))
+        let mut black = std::slice::from_raw_parts(bits as *const u8, count).to_vec();
+        std::ptr::write_bytes(bits, 255, count);
+        let white_ok = DrawIconEx(
+            dc.0,
+            0,
+            0,
+            icon.0,
+            size as i32,
+            size as i32,
+            0,
+            null_mut(),
+            DI_NORMAL,
+        );
+        GdiFlush();
+        if white_ok == 0 {
+            return None;
+        }
+        let white = std::slice::from_raw_parts(bits as *const u8, count);
+        composite_to_bgra(&mut black, white);
+        Some(black)
     }
 }
 
-/// Recover straight BGRA from black/white composites, including legacy mask icons.
+/// Recover straight BGRA from black/white composites in place, including legacy mask icons.
 /// This is alpha decoding, not a theme tint or recoloring of the OS image.
 #[cfg(any(windows, test))]
-fn composite_to_bgra(black: &[u8], white: &[u8]) -> Vec<u8> {
-    black
-        .chunks_exact(4)
-        .zip(white.chunks_exact(4))
-        .flat_map(|(b, w)| {
-            let alpha = 255u16 - u16::from(w[0].saturating_sub(b[0]));
-            if alpha == 0 {
-                [0, 0, 0, 0]
-            } else {
-                [
-                    ((u16::from(b[0]) * 255 + alpha / 2) / alpha).min(255) as u8,
-                    ((u16::from(b[1]) * 255 + alpha / 2) / alpha).min(255) as u8,
-                    ((u16::from(b[2]) * 255 + alpha / 2) / alpha).min(255) as u8,
-                    alpha as u8,
-                ]
-            }
-        })
-        .collect()
+fn composite_to_bgra(black: &mut [u8], white: &[u8]) {
+    for (b, w) in black.chunks_exact_mut(4).zip(white.chunks_exact(4)) {
+        let alpha = 255u16 - u16::from(w[0].saturating_sub(b[0]));
+        if alpha == 0 {
+            b.copy_from_slice(&[0, 0, 0, 0]);
+        } else {
+            b[0] = ((u16::from(b[0]) * 255 + alpha / 2) / alpha).min(255) as u8;
+            b[1] = ((u16::from(b[1]) * 255 + alpha / 2) / alpha).min(255) as u8;
+            b[2] = ((u16::from(b[2]) * 255 + alpha / 2) / alpha).min(255) as u8;
+            b[3] = alpha as u8;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -867,20 +968,52 @@ mod tests {
     }
     #[test]
     fn preserves_opaque_color_and_transparent_background() {
-        assert_eq!(
-            composite_to_bgra(
-                &[12, 34, 56, 0, 0, 0, 0, 0],
-                &[12, 34, 56, 255, 255, 255, 255, 255]
-            ),
-            vec![12, 34, 56, 255, 0, 0, 0, 0]
-        );
+        let mut black = vec![12, 34, 56, 0, 0, 0, 0, 0];
+        composite_to_bgra(&mut black, &[12, 34, 56, 255, 255, 255, 255, 255]);
+        assert_eq!(black, vec![12, 34, 56, 255, 0, 0, 0, 0]);
     }
     #[test]
     fn decodes_half_alpha_without_tint() {
-        assert_eq!(
-            composite_to_bgra(&[50, 25, 0, 0], &[177, 152, 127, 255]),
-            vec![100, 50, 0, 128]
-        );
+        let mut black = vec![50, 25, 0, 0];
+        composite_to_bgra(&mut black, &[177, 152, 127, 255]);
+        assert_eq!(black, vec![100, 50, 0, 128]);
+    }
+
+    #[test]
+    fn evicted_icons_held_externally_defer_drop_without_duplicates() {
+        let mut cache = IconCache::new(2, 4096);
+        let held = image();
+        assert!(cache.insert(key("held"), Some(held.clone())).is_empty());
+        assert!(cache.insert(key("unheld"), Some(image())).is_empty());
+
+        // Evicting "held" while an external view still retains a clone defers GPU drop.
+        let ready = cache.insert(key("next"), Some(image()));
+        assert!(ready.is_empty());
+        assert_eq!(cache.pending_drops.len(), 1);
+        assert!(Arc::ptr_eq(&cache.pending_drops[0], &held));
+        assert_eq!(Arc::strong_count(&held), 2);
+
+        // Enqueuing the same RenderImage again must not duplicate it in pending_drops.
+        let mut dup_ready = Vec::new();
+        cache.enqueue_drop(held.clone(), &mut dup_ready);
+        assert!(dup_ready.is_empty());
+        assert_eq!(cache.pending_drops.len(), 1);
+
+        // Draining while externally held keeps it pending.
+        assert!(cache.drain_ready_drops().is_empty());
+        assert_eq!(cache.pending_drops.len(), 1);
+
+        // Evicting an unheld icon returns it immediately for cx.drop_image.
+        let ready = cache.insert(key("third"), Some(image()));
+        assert_eq!(ready.len(), 1);
+        assert_eq!(cache.pending_drops.len(), 1);
+
+        // Once the external view drops its clone, the pending drop is drained.
+        drop(held);
+        let ready = cache.drain_ready_drops();
+        assert_eq!(ready.len(), 1);
+        assert_eq!(Arc::strong_count(&ready[0]), 1);
+        assert!(cache.pending_drops.is_empty());
     }
 }
 

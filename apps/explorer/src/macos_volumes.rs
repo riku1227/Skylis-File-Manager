@@ -123,11 +123,28 @@ impl ScanCoordinator {
     }
 
     fn run(self: Arc<Self>) {
+        struct RunningGuard<'a> {
+            state: &'a Mutex<ScanState>,
+            armed: bool,
+        }
+        impl Drop for RunningGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    state.running = false;
+                }
+            }
+        }
+        let mut running = RunningGuard {
+            state: &self.state,
+            armed: true,
+        };
         loop {
             let renames: Vec<(PathBuf, PathBuf)> = {
                 let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 if !state.dirty {
                     state.running = false;
+                    running.armed = false;
                     return;
                 }
                 state.dirty = false;
@@ -720,20 +737,22 @@ fn install_os_observer(coordinator: &Arc<ScanCoordinator>) {
         raw_path: *const c_char,
         raw_new_path: *const c_char,
     ) {
-        let Some(coordinator) = COORDINATOR.get() else {
-            return;
-        };
-        let rename = if kind == 3 {
-            match (decode_path(raw_path), decode_path(raw_new_path)) {
-                (Some(old_path), Some(new_path)) if old_path != new_path => {
-                    Some((old_path, new_path))
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let Some(coordinator) = COORDINATOR.get() else {
+                return;
+            };
+            let rename = if kind == 3 {
+                match (decode_path(raw_path), decode_path(raw_new_path)) {
+                    (Some(old_path), Some(new_path)) if old_path != new_path => {
+                        Some((old_path, new_path))
+                    }
+                    _ => None,
                 }
-                _ => None,
-            }
-        } else {
-            None
-        };
-        coordinator.trigger(rename);
+            } else {
+                None
+            };
+            coordinator.trigger(rename);
+        }));
     }
 
     if COORDINATOR.set(Arc::clone(coordinator)).is_ok() {

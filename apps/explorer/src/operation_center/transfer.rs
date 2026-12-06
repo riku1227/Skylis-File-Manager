@@ -3,6 +3,7 @@ use super::*;
 const PENDING_TRANSFERS: usize = 12;
 
 impl JobWorker {
+    #[cfg_attr(not(any(windows, target_os = "macos", test)), allow(dead_code))]
     pub fn report_transfer_kind(&self, kinds: impl IntoIterator<Item = TransferKind>) {
         let mut kinds = kinds.into_iter();
         let Some(first) = kinds.next() else {

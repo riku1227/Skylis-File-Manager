@@ -65,8 +65,9 @@ impl PendingHandoff {
                 .name("explorer-handoff".into())
                 .spawn(move || {
                     // complete_wait consumes and deletes the native allocation.
-                    let result = unsafe { skylis_handoff_complete_wait(handle.0) };
+                    let raw = handle.0;
                     std::mem::forget(handle);
+                    let result = unsafe { skylis_handoff_complete_wait(raw) };
                     let notice = match result {
                         1 => "Skylisへ切り替え、元のExplorerを閉じました。",
                         2 => RETAINED_NOTICE,

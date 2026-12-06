@@ -69,11 +69,7 @@ pub(super) fn drives() -> Vec<Place> {
         .unwrap_or_default()
         .into_iter()
         .map(|volume| {
-            let icon = if volume.is_root {
-                PlaceIcon::Drive
-            } else {
-                PlaceIcon::ExternalDrive
-            };
+            let (icon, _) = classify_volume(volume.is_root, volume.is_local, None, None, None);
             Place {
                 label: volume.label,
                 path: volume.path,

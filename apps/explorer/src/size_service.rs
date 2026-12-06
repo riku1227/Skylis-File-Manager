@@ -4,6 +4,7 @@ use std::{
     collections::VecDeque,
     path::{Path, PathBuf},
     sync::{Arc, Condvar, Mutex, OnceLock},
+    time::Duration,
 };
 
 #[derive(Clone, Debug)]
@@ -83,6 +84,21 @@ pub(crate) fn request(request: SizeRequest) -> Result<(), String> {
     Ok(())
 }
 
+fn deliver(request: &SizeRequest, mut update: SizeUpdate) {
+    loop {
+        if request.cancel.is_cancelled() {
+            return;
+        }
+        match request.updates.try_send(update) {
+            Ok(()) | Err(async_channel::TrySendError::Closed(_)) => return,
+            Err(async_channel::TrySendError::Full(pending)) => {
+                update = pending;
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
+}
+
 impl Service {
     fn run(&self) {
         loop {
@@ -103,33 +119,41 @@ impl Service {
                 generation: request.generation,
                 kind,
             };
-            if request.automatic && !automatic_allowed(&request.path) {
-                let _ = request
-                    .updates
-                    .send_blocking(emit(SizeUpdateKind::ManualOnly));
-                continue;
-            }
-            let result = scan_folder_size(&request.path, &request.cancel, |progress| {
-                if request.cancel.is_cancelled() || request.updates.is_closed() {
-                    return false;
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if request.automatic && !automatic_allowed(&request.path) {
+                    deliver(&request, emit(SizeUpdateKind::ManualOnly));
+                    return;
                 }
-                // Progress can be coalesced/dropped under UI pressure; final totals cannot.
-                let _ = request
-                    .updates
-                    .try_send(emit(SizeUpdateKind::Progress(progress)));
-                true
-            });
-            if request.cancel.is_cancelled() {
-                continue;
-            }
-            let kind = match result {
-                Ok(result) if result.status == FolderSizeStatus::Complete => {
-                    SizeUpdateKind::Complete(result.progress)
+                let result = scan_folder_size(&request.path, &request.cancel, |progress| {
+                    if request.cancel.is_cancelled() || request.updates.is_closed() {
+                        return false;
+                    }
+                    // Progress can be coalesced/dropped under UI pressure; final totals cannot.
+                    let _ = request
+                        .updates
+                        .try_send(emit(SizeUpdateKind::Progress(progress)));
+                    true
+                });
+                if request.cancel.is_cancelled() {
+                    return;
                 }
-                Ok(_) => continue,
-                Err(error) => SizeUpdateKind::Failed(error.to_string()),
-            };
-            let _ = request.updates.send_blocking(emit(kind));
+                let kind = match result {
+                    Ok(result) if result.status == FolderSizeStatus::Complete => {
+                        SizeUpdateKind::Complete(result.progress)
+                    }
+                    Ok(_) => return,
+                    Err(error) => SizeUpdateKind::Failed(error.to_string()),
+                };
+                deliver(&request, emit(kind));
+            }));
+            if outcome.is_err() {
+                deliver(
+                    &request,
+                    emit(SizeUpdateKind::Failed(
+                        "サイズ計算の処理に失敗しました。再試行してください".into(),
+                    )),
+                );
+            }
         }
     }
 }
@@ -160,6 +184,9 @@ fn automatic_allowed(path: &Path) -> bool {
         if unsafe { windows_sys::Win32::Storage::FileSystem::GetDriveTypeW(root.as_ptr()) } != 3 {
             return false;
         }
+        // Reject reparse points (0x400), offline (0x1000), recall-on-open (0x40000),
+        // and recall-on-data-access (0x400000) so cloud placeholders are never hydrated.
+        const DISALLOWED_ATTRIBUTES: u32 = 0x400 | 0x1000 | 0x40000 | 0x400000;
         for ancestor in path.ancestors() {
             if ancestor.as_os_str().is_empty() {
                 break;
@@ -167,7 +194,7 @@ fn automatic_allowed(path: &Path) -> bool {
             let Ok(metadata) = std::fs::symlink_metadata(ancestor) else {
                 return false;
             };
-            if !metadata.is_dir() || metadata.file_attributes() & (0x400 | 0x1000) != 0 {
+            if !metadata.is_dir() || metadata.file_attributes() & DISALLOWED_ATTRIBUTES != 0 {
                 return false;
             }
         }
@@ -176,6 +203,9 @@ fn automatic_allowed(path: &Path) -> bool {
     #[cfg(target_os = "macos")]
     {
         use std::{ffi::CString, os::unix::ffi::OsStrExt};
+        if !path.is_absolute() {
+            return false;
+        }
         let Ok(path_c) = CString::new(path.as_os_str().as_bytes()) else {
             return false;
         };
@@ -197,12 +227,11 @@ fn automatic_allowed(path: &Path) -> bool {
             }
         }
         // File-provider/cloud roots need user initiation even when backed by a local volume.
-        !path.components().any(|part| {
-            matches!(
-                part.as_os_str().to_str(),
-                Some("CloudStorage" | "Mobile Documents")
-            )
-        })
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        if is_macos_cloud_path(path, home.as_deref()) {
+            return false;
+        }
+        true
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     {
@@ -211,9 +240,63 @@ fn automatic_allowed(path: &Path) -> bool {
     }
 }
 
-#[cfg(all(test, windows))]
+#[cfg(any(target_os = "macos", test))]
+fn macos_normalized_components(path: &Path) -> Option<Vec<String>> {
+    use std::path::Component;
+    let mut components = Vec::new();
+    let mut rooted = false;
+    for component in path.components() {
+        match component {
+            Component::RootDir => rooted = true,
+            Component::CurDir => {}
+            Component::ParentDir => {
+                components.pop();
+            }
+            Component::Normal(part) => {
+                components.push(part.to_string_lossy().to_lowercase());
+            }
+            Component::Prefix(_) => return None,
+        }
+    }
+    if !rooted {
+        return None;
+    }
+    // Strip APFS data-volume firmlink prefix `/System/Volumes/Data` (case-insensitively).
+    while components.len() >= 3
+        && components[0] == "system"
+        && components[1] == "volumes"
+        && components[2] == "data"
+    {
+        components.drain(..3);
+    }
+    Some(components)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn is_macos_cloud_path(path: &Path, home: Option<&Path>) -> bool {
+    let Some(parts) = macos_normalized_components(path) else {
+        return false;
+    };
+    let is_cloud_library = |rest: &[String]| {
+        rest.len() >= 2
+            && rest[0] == "library"
+            && (rest[1] == "cloudstorage" || rest[1] == "mobile documents")
+    };
+    if let Some(home_parts) = home.and_then(macos_normalized_components)
+        && !home_parts.is_empty()
+        && parts.starts_with(&home_parts)
+        && is_cloud_library(&parts[home_parts.len()..])
+    {
+        return true;
+    }
+    parts.len() >= 4 && parts[0] == "users" && is_cloud_library(&parts[2..])
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
     #[test]
     fn automatic_sizes_never_probe_unc_or_relative_paths() {
         for path in [
@@ -224,6 +307,62 @@ mod tests {
             r"C:relative",
         ] {
             assert!(!automatic_allowed(Path::new(path)));
+        }
+    }
+
+    #[test]
+    fn macos_cloud_exclusion_handles_case_firmlinks_and_missing_home() {
+        let home = Some(Path::new("/Users/Alice"));
+        for blocked in [
+            "/Users/Alice/Library/CloudStorage",
+            "/Users/Alice/Library/CloudStorage/GoogleDrive/My Drive",
+            "/Users/alice/library/cloudstorage/OneDrive",
+            "/Users/ALICE/LIBRARY/MOBILE DOCUMENTS/com~apple~CloudDocs",
+            "/System/Volumes/Data/Users/Alice/Library/CloudStorage/Dropbox",
+            "/system/volumes/data/users/alice/library/mobile documents/iCloud",
+            "/Users/Alice/Documents/../Library/CloudStorage/Box",
+        ] {
+            assert!(
+                is_macos_cloud_path(Path::new(blocked), home),
+                "expected cloud path to be excluded: {blocked}"
+            );
+        }
+
+        // Custom HOME outside /Users still matches case-insensitively and across firmlinks.
+        let custom_home = Some(Path::new("/System/Volumes/Data/opt/homes/Alice"));
+        assert!(is_macos_cloud_path(
+            Path::new("/opt/homes/alice/library/cloudstorage/drive"),
+            custom_home
+        ));
+        assert!(is_macos_cloud_path(
+            Path::new("/System/Volumes/Data/opt/homes/ALICE/Library/Mobile Documents/Docs"),
+            custom_home
+        ));
+
+        // When HOME is unset, standard `/Users/<user>/Library/...` cloud paths are still caught.
+        for blocked in [
+            "/Users/bob/Library/CloudStorage/OneDrive",
+            "/Users/bob/library/mobile documents/iCloud",
+            "/System/Volumes/Data/Users/bob/library/cloudstorage",
+        ] {
+            assert!(
+                is_macos_cloud_path(Path::new(blocked), None),
+                "expected cloud path to be excluded without HOME: {blocked}"
+            );
+        }
+
+        // Non-cloud paths and similarly named siblings are not excluded.
+        for allowed in [
+            "/Users/Alice/Documents",
+            "/Users/Alice/Library/Caches",
+            "/Users/Alice/Library/CloudStorageBackup/file",
+            "/Users/Alice/Projects/Library/CloudStorage",
+            "/System/Volumes/Data/Users/Alice/Desktop",
+        ] {
+            assert!(
+                !is_macos_cloud_path(Path::new(allowed), home),
+                "expected local path not to be excluded: {allowed}"
+            );
         }
     }
 }

@@ -2,7 +2,7 @@
 use crate::session_data::{MAX_BYTES, MAX_WINDOWS, SavedWindow, Session};
 use gpui::{App, Bounds, Global, WindowBounds, WindowId, point, px, size};
 use std::{
-    io::{Read, Write},
+    io::Read,
     path::{Path, PathBuf},
 };
 
@@ -36,42 +36,7 @@ pub fn load() -> (Session, Option<String>) {
 
 fn save(path: &Path, value: &Session) -> Result<(), String> {
     let text = value.encode()?;
-    std::fs::create_dir_all(path.parent().ok_or("保存先がありません")?)
-        .map_err(|e| e.to_string())?;
-    let temporary = path.with_extension(format!("{}.tmp", std::process::id()));
-    let write = (|| -> std::io::Result<()> {
-        let mut file = std::fs::File::create(&temporary)?;
-        file.write_all(text.as_bytes())?;
-        file.sync_all()?;
-        drop(file);
-        #[cfg(windows)]
-        {
-            use std::os::windows::ffi::OsStrExt;
-            use windows_sys::Win32::Storage::FileSystem::{
-                MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
-            };
-            let from: Vec<_> = temporary.as_os_str().encode_wide().chain(Some(0)).collect();
-            let to: Vec<_> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-            // SAFETY: owned NUL-terminated paths live through this replacement of our own session file.
-            if unsafe {
-                MoveFileExW(
-                    from.as_ptr(),
-                    to.as_ptr(),
-                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-                )
-            } == 0
-            {
-                return Err(std::io::Error::last_os_error());
-            }
-        }
-        #[cfg(not(windows))]
-        std::fs::rename(&temporary, path)?;
-        Ok(())
-    })();
-    if write.is_err() {
-        let _ = std::fs::remove_file(temporary);
-    }
-    write.map_err(|e| e.to_string())
+    crate::atomic_file::write_atomic(path, text.as_bytes()).map_err(|e| e.to_string())
 }
 
 struct SaveRequest {

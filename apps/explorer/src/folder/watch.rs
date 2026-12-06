@@ -191,7 +191,7 @@ impl FolderView {
                     self.cancel_sizes(cx);
                     self.media_scope.cancel();
                     self.close_preview(cx);
-                    self.inspector_image.borrow_mut().take();
+                    self.clear_inspector_image(cx);
                     self.replace_snapshot_entries(Vec::new());
                     self.on_listing_event(
                         ListingEvent::Failed(error.kind(), error.to_string()),
@@ -200,7 +200,11 @@ impl FolderView {
                 }
                 Err(error) => {
                     // Retain the last valid rows on permission/disconnection errors.
+                    let previous_observation = self.permission_observation.observation;
                     self.permission_observation.record(Err(error.kind()), false);
+                    if self.permission_observation.observation != previous_observation {
+                        cx.emit(TabMetaChanged);
+                    }
                     self.notice = Some(format!("一覧を更新できませんでした: {error}"));
                     self.watch_state.last_error_notice = self.notice.clone();
                     cx.notify();
@@ -281,8 +285,12 @@ impl FolderView {
 
     fn apply_snapshot(&mut self, snapshot: Snapshot, cx: &mut Context<Self>) {
         self.stats = Some(snapshot.stats);
+        let previous_observation = self.permission_observation.observation;
         self.permission_observation
             .record(Ok(()), snapshot.stats.cancelled);
+        if self.permission_observation.observation != previous_observation {
+            cx.emit(TabMetaChanged);
+        }
         self.clear_watch_error_notice();
         self.error = None;
         cx.notify();
@@ -650,5 +658,72 @@ mod tests {
                 assert_eq!(view.watch_state.path, Some(directory));
             })
             .unwrap();
+    }
+
+    #[gpui::test]
+    fn permission_observation_change_in_watch_refresh_emits_tab_meta_changed(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.background_executor.allow_parking();
+        cx.skip_drawing();
+        let window = cx.add_window(|w, cx| {
+            let icons = cx.new(ShellIcons::new);
+            FolderView::new(Location::Home, ThemeMode::Light, icons, w, cx)
+        });
+        let meta_changes = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let counter = meta_changes.clone();
+        let _subscription = window
+            .update(cx, |view, _, cx| {
+                let path = PathBuf::from("/skylis-watch-meta-model");
+                view.history.push(Location::Folder(path.clone()), None);
+                view.watch_state.path = Some(path);
+                view.loading = false;
+                cx.subscribe(&cx.entity(), move |_, _, _: &TabMetaChanged, _| {
+                    counter.set(counter.get() + 1);
+                })
+            })
+            .unwrap();
+
+        // Unknown -> Denied emits TabMetaChanged.
+        window
+            .update(cx, |view, _, cx| {
+                view.watch_state.completed = Some(Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "denied fixture",
+                )));
+                view.flush_directory_refresh(cx);
+            })
+            .unwrap();
+        assert_eq!(meta_changes.get(), 1);
+
+        // Denied -> Denied does not emit redundantly.
+        window
+            .update(cx, |view, _, cx| {
+                view.watch_state.completed = Some(Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "denied fixture again",
+                )));
+                view.flush_directory_refresh(cx);
+            })
+            .unwrap();
+        assert_eq!(meta_changes.get(), 1);
+
+        // Denied -> Accessible emits TabMetaChanged.
+        window
+            .update(cx, |view, _, cx| {
+                let update = snapshot(view, vec![]);
+                view.apply_snapshot(update, cx);
+            })
+            .unwrap();
+        assert_eq!(meta_changes.get(), 2);
+
+        // Accessible -> Accessible does not emit redundantly.
+        window
+            .update(cx, |view, _, cx| {
+                let update = snapshot(view, vec![]);
+                view.apply_snapshot(update, cx);
+            })
+            .unwrap();
+        assert_eq!(meta_changes.get(), 2);
     }
 }

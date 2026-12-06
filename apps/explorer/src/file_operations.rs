@@ -140,11 +140,76 @@ pub(crate) fn validate_delete_arguments(paths: &[PathBuf]) -> anyhow::Result<()>
     Ok(())
 }
 
+#[cfg(any(windows, test))]
+fn is_name_surrogate_reparse_tag(tag: u32) -> bool {
+    tag & 0x2000_0000 != 0
+}
+
+#[cfg(windows)]
+fn windows_reparse_tag(path: &Path) -> std::io::Result<u32> {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, FileAttributeTagInfo, GetFileInformationByHandleEx,
+    };
+
+    // Query the reparse point itself without hydrating cloud files or following links.
+    let file = std::fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)?;
+    let mut info: FILE_ATTRIBUTE_TAG_INFO = unsafe { std::mem::zeroed() };
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileAttributeTagInfo,
+            (&mut info as *mut FILE_ATTRIBUTE_TAG_INFO).cast(),
+            std::mem::size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
+        )
+    };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(if info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        info.ReparseTag
+    } else {
+        0
+    })
+}
+
+/// Treat only symlinks and Windows name-surrogate reparse points (symlinks/junctions) as links.
+/// Non-surrogate reparse points such as OneDrive/iCloud/Dropbox Files On-Demand cloud folders
+/// remain regular directories for self-copy checks and parent-child deduplication.
+fn is_link(path: &Path, metadata: &std::fs::Metadata) -> anyhow::Result<bool> {
+    if metadata.file_type().is_symlink() {
+        return Ok(true);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
+            return Ok(false);
+        }
+        let tag = windows_reparse_tag(path)
+            .with_context(|| format!("項目の種類を確認できません: {}", path.display()))?;
+        Ok(is_name_surrogate_reparse_tag(tag))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        Ok(false)
+    }
+}
+
 /// Resolve only the parent: deleting a link must delete the link, including a dangling
-/// link, rather than following it to its target. Reparse directories are not ancestors
-/// for selection deduplication. The resolved identity is only for validation/deduplication;
-/// Shell receives the original path, since Rust canonicalization produces a Windows
-/// verbatim namespace path that SHCreateItemFromParsingName need not accept.
+/// link, rather than following it to its target. Name-surrogate reparse directories
+/// (symlinks/junctions) are not ancestors for selection deduplication. The resolved identity
+/// is only for validation/deduplication; Shell receives the original path, since Rust
+/// canonicalization produces a Windows verbatim namespace path that SHCreateItemFromParsingName
+/// need not accept.
 fn prepare_deletion(paths: &[PathBuf]) -> anyhow::Result<Vec<PathBuf>> {
     validate_delete_arguments(paths)?;
     let mut sources = Vec::with_capacity(paths.len());
@@ -158,15 +223,9 @@ fn prepare_deletion(paths: &[PathBuf]) -> anyhow::Result<Vec<PathBuf>> {
         let source = parent.join(path.file_name().context("項目名を確認できません")?);
         let metadata = std::fs::symlink_metadata(&source)
             .with_context(|| format!("削除する項目を開けません: {}", path.display()))?;
-        #[cfg(windows)]
-        let is_link = {
-            use std::os::windows::fs::MetadataExt;
-            metadata.file_attributes() & 0x400 != 0 // FILE_ATTRIBUTE_REPARSE_POINT
-        };
-        #[cfg(not(windows))]
-        let is_link = metadata.file_type().is_symlink();
+        let link = is_link(&source, &metadata)?;
         if seen.insert(source.clone()) {
-            sources.push((path.clone(), source, metadata.is_dir() && !is_link));
+            sources.push((path.clone(), source, metadata.is_dir() && !link));
         }
     }
     let directories: std::collections::HashSet<&Path> = sources
@@ -259,18 +318,37 @@ pub(crate) fn transfer(
                 return macos_transfer(&prepared, kind);
             }
 
+            let mut resolver = volume::Resolver::new(kind, &prepared.destination);
             let kinds: Vec<_> = prepared
                 .paths
                 .iter()
-                .map(|path| volume::resolve(kind, path, &prepared.destination))
+                .map(|path| resolver.resolve(path))
                 .collect();
             worker.report_transfer_kind(kinds.iter().copied());
-            for (path, resolved) in prepared.paths.iter().zip(kinds) {
-                let single = Prepared {
-                    paths: vec![path.clone()],
+            let mut copy_paths = Vec::new();
+            let mut move_paths = Vec::new();
+            for (path, resolved) in prepared.paths.into_iter().zip(kinds) {
+                match resolved {
+                    TransferKind::Copy => copy_paths.push(path),
+                    TransferKind::Move => move_paths.push(path),
+                    TransferKind::Automatic => unreachable!(),
+                }
+            }
+            for (batch_kind, batch_paths) in [
+                (TransferKind::Copy, copy_paths),
+                (TransferKind::Move, move_paths),
+            ] {
+                if batch_paths.is_empty() {
+                    continue;
+                }
+                if worker.is_cancelled() {
+                    return Ok(TransferOutcome::Aborted);
+                }
+                let batch = Prepared {
+                    paths: batch_paths,
                     destination: prepared.destination.clone(),
                 };
-                if macos_transfer(&single, resolved)? == TransferOutcome::Aborted {
+                if macos_transfer(&batch, batch_kind)? == TransferOutcome::Aborted {
                     return Ok(TransferOutcome::Aborted);
                 }
             }
@@ -285,6 +363,7 @@ pub(crate) fn transfer(
     .map_err(|error: anyhow::Error| format!("{error:#}"))
 }
 
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 struct Prepared {
     paths: Vec<PathBuf>,
     destination: PathBuf,
@@ -310,49 +389,66 @@ fn prepare(paths: &[PathBuf], destination: &Path) -> anyhow::Result<Prepared> {
         .with_context(|| format!("保存先を開けません: {}", destination.display()))?;
     anyhow::ensure!(target.is_dir(), "保存先はフォルダーを指定してください");
     let mut sources = Vec::with_capacity(paths.len());
+    let mut seen = std::collections::HashSet::with_capacity(paths.len());
     for path in paths {
         let metadata = std::fs::symlink_metadata(path)
             .with_context(|| format!("項目を開けません: {}", path.display()))?;
-        let resolved = path
-            .canonicalize()
-            .with_context(|| format!("項目を確認できません: {}", path.display()))?;
-        let link = metadata.file_type().is_symlink();
-        let is_dir = resolved.is_dir();
+        let link = is_link(path, &metadata)?;
         let name = path
             .file_name()
             .context("ドライブやファイルシステム全体はコピー・移動できません")?;
+        let resolved = if link {
+            let parent = path
+                .parent()
+                .context("項目の親フォルダーを確認できません")?
+                .canonicalize()
+                .with_context(|| format!("親フォルダーを開けません: {}", path.display()))?;
+            parent.join(name)
+        } else {
+            path.canonicalize()
+                .with_context(|| format!("項目を確認できません: {}", path.display()))?
+        };
+        let is_dir = metadata.is_dir() && !link;
         anyhow::ensure!(
             target != resolved && !(is_dir && target.starts_with(&resolved)),
             "フォルダー自身やその内部へコピー・移動できません: {}",
             path.display()
         );
-        if let Ok(existing) = target.join(name).canonicalize() {
+        let existing_path = target.join(name);
+        if link {
+            if std::fs::symlink_metadata(&existing_path).is_ok() {
+                anyhow::ensure!(
+                    existing_path != resolved,
+                    "同じ場所へコピー・移動することはできません: {}",
+                    path.display()
+                );
+            }
+        } else if let Ok(existing) = existing_path.canonicalize() {
             anyhow::ensure!(
                 existing != resolved,
                 "同じ場所へコピー・移動することはできません: {}",
                 path.display()
             );
         }
-        if !sources
-            .iter()
-            .any(|(original, _, _, _): &(PathBuf, PathBuf, bool, bool)| original == path)
-        {
+        if seen.insert(path.as_path()) {
             sources.push((path.clone(), resolved, is_dir, link));
         }
     }
     // A folder plus one of its children is one operation, not two. Keep symbolic links as
     // distinct entries even if they resolve to the same target as another selected item.
+    let directories: std::collections::HashSet<&Path> = sources
+        .iter()
+        .filter(|(_, _, is_dir, parent_link)| *is_dir && !*parent_link)
+        .map(|(_, parent, _, _)| parent.as_path())
+        .collect();
     let paths = sources
         .iter()
-        .filter(|(path, resolved, _, link)| {
-            !sources.iter().any(|(other, parent, is_dir, parent_link)| {
-                other != path
-                    && *is_dir
-                    && !*parent_link
-                    && !*link
-                    && resolved != parent
-                    && resolved.starts_with(parent)
-            })
+        .filter(|(_, resolved, _, link)| {
+            *link
+                || !resolved
+                    .ancestors()
+                    .skip(1)
+                    .any(|ancestor| directories.contains(ancestor))
         })
         .map(|(path, _, _, _)| path.clone())
         .collect();
@@ -488,6 +584,39 @@ mod tests {
         assert!(!destination.join("file.txt").exists());
         let prepared = prepare(std::slice::from_ref(&file), &destination).unwrap();
         assert_eq!(prepared.paths, [file]);
+    }
+
+    #[test]
+    fn name_surrogate_reparse_tags_distinguish_links_from_cloud_folders() {
+        // Symlinks and mount points/junctions set the name-surrogate bit (0x2000_0000).
+        const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
+        const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
+        assert!(is_name_surrogate_reparse_tag(IO_REPARSE_TAG_MOUNT_POINT));
+        assert!(is_name_surrogate_reparse_tag(IO_REPARSE_TAG_SYMLINK));
+
+        // Cloud Files On-Demand, OneDrive, ProjFS, AppExecLink, and non-reparse tags do not.
+        const IO_REPARSE_TAG_DEDUP: u32 = 0x8000_0013;
+        const IO_REPARSE_TAG_APPEXECLINK: u32 = 0x8000_001B;
+        const IO_REPARSE_TAG_STORAGE_SYNC: u32 = 0x8000_001E;
+        const IO_REPARSE_TAG_ONEDRIVE: u32 = 0x8000_0021;
+        const IO_REPARSE_TAG_CLOUD: u32 = 0x9000_001A;
+        const IO_REPARSE_TAG_CLOUD_6: u32 = 0x9000_601A;
+        const IO_REPARSE_TAG_PROJFS: u32 = 0x9000_001C;
+        for tag in [
+            0,
+            IO_REPARSE_TAG_DEDUP,
+            IO_REPARSE_TAG_APPEXECLINK,
+            IO_REPARSE_TAG_STORAGE_SYNC,
+            IO_REPARSE_TAG_ONEDRIVE,
+            IO_REPARSE_TAG_CLOUD,
+            IO_REPARSE_TAG_CLOUD_6,
+            IO_REPARSE_TAG_PROJFS,
+        ] {
+            assert!(
+                !is_name_surrogate_reparse_tag(tag),
+                "unexpected name-surrogate classification for reparse tag {tag:#010x}"
+            );
+        }
     }
 
     #[test]

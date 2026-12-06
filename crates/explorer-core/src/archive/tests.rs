@@ -610,6 +610,78 @@ fn downloaded_archive_zone_is_preserved_and_oversized_marks_fail_closed() {
     assert_no_stage(tmp.path());
 }
 
+#[cfg(unix)]
+#[test]
+fn check_regular_rejects_redirected_parent_directories_and_non_files() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = tempdir();
+    let stage = tmp.path().join("stage");
+    let outside = tmp.path().join("outside");
+    fs::create_dir_all(stage.join("real")).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+    let real_file = stage.join("real/one.txt");
+    let outside_file = outside.join("two.txt");
+    fs::write(&real_file, b"one").unwrap();
+    fs::write(&outside_file, b"two").unwrap();
+    symlink(&outside, stage.join("linked")).unwrap();
+    symlink(&outside_file, stage.join("file_link")).unwrap();
+
+    assert!(paths::check_regular(&real_file).is_ok());
+    assert!(paths::check_regular(&stage.join("linked/two.txt")).is_err());
+    assert!(paths::check_regular(&stage.join("file_link")).is_err());
+    assert!(paths::check_regular(&stage.join("real")).is_err());
+}
+
+#[cfg(windows)]
+#[test]
+fn apply_zone_rejects_redirected_parent_after_first_verified_file() {
+    use std::process::Command;
+
+    let tmp = tempdir();
+    let stage = tmp.path().join("stage");
+    let outside = tmp.path().join("outside");
+    fs::create_dir_all(&stage).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(stage.join("first.txt"), b"first").unwrap();
+    let outside_file = outside.join("second.txt");
+    fs::write(&outside_file, b"outside").unwrap();
+
+    let junction = stage.join("linked");
+    let strip_verbatim = |path: &Path| {
+        let raw = path.to_string_lossy();
+        raw.strip_prefix(r"\\?\").unwrap_or(&raw).to_owned()
+    };
+    let status = Command::new("cmd")
+        .args([
+            "/C",
+            "mklink",
+            "/J",
+            &strip_verbatim(&junction),
+            &strip_verbatim(&outside),
+        ])
+        .status()
+        .unwrap();
+    assert!(status.success());
+
+    let entries = vec![
+        entry("first.txt", false, 5),
+        entry("linked/second.txt", false, 7),
+    ];
+    let zone = b"[ZoneTransfer]\r\nZoneId=3\r\n";
+    let cancel = CancelToken::new();
+    let apply_result = paths::apply_zone(&stage, &entries, &[], Some(zone), &cancel);
+    let _ = fs::remove_dir(&junction);
+    assert!(apply_result.is_err());
+    assert_eq!(
+        paths::read_zone(&stage.join("first.txt"))
+            .unwrap()
+            .as_deref(),
+        Some(zone.as_slice())
+    );
+    assert_eq!(paths::read_zone(&outside_file).unwrap(), None);
+}
+
 // Small independent stored-ZIP fixture builder, permitting deliberately invalid flags and names.
 // (name, data, flags, external attributes, compression method)
 type RawMember<'a> = (&'a [u8], &'a [u8], u16, u32, u16);

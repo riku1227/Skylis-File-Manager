@@ -458,6 +458,7 @@ fn native_transfer_waits_in_a_bounded_fifo(cx: &mut gpui::TestAppContext) {
         .add_empty_window()
         .update(|window, _| window.window_handle());
     let center = cx.update(init);
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
     let (release, hold) = bounded::<()>(1);
     let (started, order) = bounded(13);
     let (running, queued) = center.update(cx, |center, cx| {
@@ -468,6 +469,7 @@ fn native_transfer_waits_in_a_bounded_fifo(cx: &mut gpui::TestAppContext) {
                 None,
                 window,
                 move |worker| {
+                    let _ = entered_tx.send(());
                     hold.recv_blocking().unwrap();
                     assert!(worker.is_cancelled());
                     Ok(TransferOutcome::Aborted)
@@ -507,8 +509,15 @@ fn native_transfer_waits_in_a_bounded_fifo(cx: &mut gpui::TestAppContext) {
                 .is_err()
         );
         assert!(center.cancel(queued[2].0, cx));
-        assert!(center.cancel(running, cx));
         (running, queued)
+    });
+    // Wait until the worker thread enters `execute` so `cancel(running)` cannot
+    // short-circuit before `hold` is awaited and close the channel early.
+    entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("running transfer worker should start");
+    center.update(cx, |center, cx| {
+        assert!(center.cancel(running, cx));
     });
     release.try_send(()).unwrap();
     drain_workers(&center, cx);
