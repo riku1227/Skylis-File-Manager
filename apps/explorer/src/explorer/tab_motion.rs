@@ -11,6 +11,8 @@ const MAX_CLOSING_TABS: usize = 8;
 pub(super) struct TabStripMotion {
     slots: Vec<Slot>,
     reveal: Option<EntityId>,
+    released_images: Vec<Arc<RenderImage>>,
+    needs_icon_flush: bool,
 }
 
 struct Slot {
@@ -70,6 +72,19 @@ impl TabStripMotion {
         Self {
             slots: ids.into_iter().map(Slot::new).collect(),
             reveal: None,
+            released_images: Vec::new(),
+            needs_icon_flush: false,
+        }
+    }
+
+    fn record_released_slot(&mut self, slot: Slot) {
+        if let Some(image) = slot.face.and_then(|face| face.image) {
+            if Arc::strong_count(&image) == 1 {
+                self.released_images.push(image);
+            } else {
+                drop(image);
+                self.needs_icon_flush = true;
+            }
         }
     }
 
@@ -104,7 +119,15 @@ impl TabStripMotion {
     }
 
     pub(super) fn remove(&mut self, id: EntityId) {
-        self.slots.retain(|slot| slot.id != id);
+        let mut i = 0;
+        while i < self.slots.len() {
+            if self.slots[i].id == id {
+                let removed = self.slots.remove(i);
+                self.record_released_slot(removed);
+            } else {
+                i += 1;
+            }
+        }
         if self.reveal == Some(id) {
             self.reveal = None;
         }
@@ -137,36 +160,52 @@ impl TabStripMotion {
                 .iter()
                 .position(|slot| slot.closing && slot.id != id)
         {
-            self.slots.remove(old);
+            let removed = self.slots.remove(old);
+            self.record_released_slot(removed);
         }
     }
 
     fn advance(&mut self, now: Instant, reduce_motion: bool) -> bool {
         let mut moving = false;
-        self.slots.retain_mut(|slot| {
-            let Some(width) = &mut slot.width else {
-                return true;
-            };
-            if !reduce_motion {
-                let config = if slot.closing {
-                    spring::SNAPPY
+        let mut i = 0;
+        while i < self.slots.len() {
+            let keep = {
+                let slot = &mut self.slots[i];
+                if let Some(width) = &mut slot.width {
+                    if !reduce_motion {
+                        let config = if slot.closing {
+                            spring::SNAPPY
+                        } else {
+                            spring::BRISK
+                        };
+                        let target = if slot.closing { 0. } else { 1. };
+                        let elapsed = width
+                            .painted_at
+                            .replace(now)
+                            .map_or(0., |last| now.saturating_duration_since(last).as_secs_f32());
+                        width.spring = config.step(width.spring, target, elapsed);
+                        if !config.is_settled(width.spring, target, 0.02) {
+                            moving = true;
+                            true
+                        } else {
+                            slot.width = None;
+                            !slot.closing
+                        }
+                    } else {
+                        slot.width = None;
+                        !slot.closing
+                    }
                 } else {
-                    spring::BRISK
-                };
-                let target = if slot.closing { 0. } else { 1. };
-                let elapsed = width
-                    .painted_at
-                    .replace(now)
-                    .map_or(0., |last| now.saturating_duration_since(last).as_secs_f32());
-                width.spring = config.step(width.spring, target, elapsed);
-                if !config.is_settled(width.spring, target, 0.02) {
-                    moving = true;
-                    return true;
+                    true
                 }
+            };
+            if keep {
+                i += 1;
+            } else {
+                let removed = self.slots.remove(i);
+                self.record_released_slot(removed);
             }
-            slot.width = None;
-            !slot.closing
-        });
+        }
         moving
     }
 
@@ -266,6 +305,7 @@ impl Explorer {
         let mut live_tabs = self.tabs.iter().enumerate();
         let mut offset = px(0.);
         let mut drop_left = None;
+        let mut flush_icons = false;
         for slot in &mut motion.slots {
             let id = slot.id;
             let face = if slot.closing {
@@ -307,7 +347,19 @@ impl Explorer {
                     icon_path,
                     active: index == self.active,
                 };
-                slot.face = Some(face.clone());
+                if let Some(old_image) = slot.face.replace(face.clone()).and_then(|old| old.image)
+                    && face
+                        .image
+                        .as_ref()
+                        .is_none_or(|new| !Arc::ptr_eq(&old_image, new))
+                {
+                    if Arc::strong_count(&old_image) == 1 {
+                        cx.drop_image(old_image, None);
+                    } else {
+                        drop(old_image);
+                        flush_icons = true;
+                    }
+                }
                 live_tab_face(live_id, face, self.mode, t, cx)
             };
             let pitch = slot.pitch(&snap);
@@ -328,6 +380,18 @@ impl Explorer {
             });
         }
         debug_assert!(live_tabs.next().is_none());
+        for image in motion.released_images.drain(..) {
+            if Arc::strong_count(&image) == 1 {
+                cx.drop_image(image, None);
+            } else {
+                drop(image);
+                flush_icons = true;
+            }
+        }
+        if std::mem::take(&mut motion.needs_icon_flush) || flush_icons {
+            self.icons
+                .update(cx, |icons, cx| icons.flush_pending_drops(cx));
+        }
         if self.drop_slot.is_some() {
             strip = strip.child(
                 div()
@@ -417,6 +481,36 @@ mod tests {
             [first, 4.into(), third]
         );
         assert!(strip.slots.iter().all(|slot| slot.fraction() == 1.));
+    }
+
+    #[test]
+    fn removed_slots_track_shared_and_sole_owned_tab_images() {
+        let first = 1.into();
+        let second = 2.into();
+        let shared = Arc::new(RenderImage::new(vec![image::Frame::new(
+            image::RgbaImage::new(16, 16),
+        )]));
+        let sole = Arc::new(RenderImage::new(vec![image::Frame::new(
+            image::RgbaImage::new(16, 16),
+        )]));
+        let mut strip = TabStripMotion::new([first, second]);
+        strip.slots[0].face = Some(TabFace {
+            image: Some(shared.clone()),
+            ..face()
+        });
+        strip.slots[1].face = Some(TabFace {
+            image: Some(sole),
+            ..face()
+        });
+
+        strip.remove(first);
+        assert_eq!(Arc::strong_count(&shared), 1);
+        assert!(strip.needs_icon_flush);
+        assert!(strip.released_images.is_empty());
+
+        strip.remove(second);
+        assert_eq!(strip.released_images.len(), 1);
+        assert_eq!(Arc::strong_count(&strip.released_images[0]), 1);
     }
 }
 

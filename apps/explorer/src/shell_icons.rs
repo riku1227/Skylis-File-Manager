@@ -58,6 +58,7 @@ struct CachedIcon {
 struct IconCache {
     entries: HashMap<Key, CachedIcon>,
     recency: BTreeMap<u64, Key>,
+    pending_drops: Vec<Arc<RenderImage>>,
     clock: u64,
     bytes: usize,
     max_entries: usize,
@@ -69,6 +70,7 @@ impl IconCache {
         Self {
             entries: HashMap::new(),
             recency: BTreeMap::new(),
+            pending_drops: Vec::new(),
             clock: 0,
             bytes: 0,
             max_entries,
@@ -85,33 +87,61 @@ impl IconCache {
         Some(entry.image.clone())
     }
 
-    fn insert(&mut self, key: Key, image: Option<Arc<RenderImage>>) -> Vec<Arc<RenderImage>> {
-        fn collect_evicted(
-            old: CachedIcon,
-            incoming: &Option<Arc<RenderImage>>,
-            evicted: &mut Vec<Arc<RenderImage>>,
-        ) {
-            if let Some(old_image) = old.image {
-                let keep = incoming
-                    .as_ref()
-                    .is_some_and(|new_image| Arc::ptr_eq(&old_image, new_image));
-                if !keep {
-                    evicted.push(old_image);
-                }
+    fn enqueue_drop(&mut self, image: Arc<RenderImage>, ready: &mut Vec<Arc<RenderImage>>) {
+        if Arc::strong_count(&image) == 1 {
+            ready.push(image);
+        } else if !self
+            .pending_drops
+            .iter()
+            .any(|pending| Arc::ptr_eq(pending, &image))
+        {
+            self.pending_drops.push(image);
+        }
+    }
+
+    fn enqueue_if_replaced(
+        &mut self,
+        old: CachedIcon,
+        incoming: &Option<Arc<RenderImage>>,
+        ready: &mut Vec<Arc<RenderImage>>,
+    ) {
+        if let Some(old_image) = old.image {
+            let keep = incoming
+                .as_ref()
+                .is_some_and(|new_image| Arc::ptr_eq(&old_image, new_image));
+            if !keep {
+                self.enqueue_drop(old_image, ready);
             }
         }
-        let mut evicted = Vec::new();
+    }
+
+    fn drain_ready_drops(&mut self) -> Vec<Arc<RenderImage>> {
+        let mut ready = Vec::new();
+        let mut i = 0;
+        while i < self.pending_drops.len() {
+            if Arc::strong_count(&self.pending_drops[i]) == 1 {
+                ready.push(self.pending_drops.swap_remove(i));
+            } else {
+                i += 1;
+            }
+        }
+        ready
+    }
+
+    fn insert(&mut self, key: Key, image: Option<Arc<RenderImage>>) -> Vec<Arc<RenderImage>> {
+        let mut ready = Vec::new();
         if let Some(old) = self.entries.remove(&key) {
             self.recency.remove(&old.touched);
             self.bytes -= old.bytes;
-            collect_evicted(old, &image, &mut evicted);
+            self.enqueue_if_replaced(old, &image, &mut ready);
         }
         let bytes = image
             .as_ref()
             .and_then(|image| image.as_bytes(0))
             .map_or(0, <[u8]>::len);
         if bytes > self.max_bytes || self.max_entries == 0 {
-            return evicted;
+            ready.extend(self.drain_ready_drops());
+            return ready;
         }
         while self.entries.len() >= self.max_entries || self.bytes + bytes > self.max_bytes {
             let Some((_, oldest)) = self.recency.pop_first() else {
@@ -119,7 +149,7 @@ impl IconCache {
             };
             if let Some(old) = self.entries.remove(&oldest) {
                 self.bytes -= old.bytes;
-                collect_evicted(old, &image, &mut evicted);
+                self.enqueue_if_replaced(old, &image, &mut ready);
             }
         }
         self.clock += 1;
@@ -133,7 +163,8 @@ impl IconCache {
                 bytes,
             },
         );
-        evicted
+        ready.extend(self.drain_ready_drops());
+        ready
     }
 }
 
@@ -309,13 +340,20 @@ impl ShellIcons {
         }
     }
 
+    pub fn flush_pending_drops(&mut self, cx: &mut Context<Self>) {
+        for image in self.cache.drain_ready_drops() {
+            cx.drop_image(image, None);
+        }
+    }
+
     pub fn get(
         &mut self,
         path: &Path,
         is_dir: bool,
         size: u32,
-        _cx: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) -> Option<Arc<RenderImage>> {
+        self.flush_pending_drops(cx);
         let fallback = Key::file_type(path, is_dir, size);
         // Network/WSL icons deliberately avoid per-file shell extensions: one slow
         // network lookup must not hold the worker that serves local visible icons.
@@ -360,7 +398,7 @@ impl ShellIcons {
     ) -> Option<Arc<RenderImage>> {
         #[cfg(target_os = "macos")]
         {
-            let _ = cx;
+            self.flush_pending_drops(cx);
             self.get_type(path, is_dir, size)
         }
         #[cfg(not(target_os = "macos"))]
@@ -411,8 +449,9 @@ impl ShellIcons {
     pub fn get_recycle_bin(
         &mut self,
         size: u32,
-        _cx: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) -> Option<Arc<RenderImage>> {
+        self.flush_pending_drops(cx);
         self.get_key(Key {
             path: None,
             is_dir: true,
@@ -938,6 +977,43 @@ mod tests {
         let mut black = vec![50, 25, 0, 0];
         composite_to_bgra(&mut black, &[177, 152, 127, 255]);
         assert_eq!(black, vec![100, 50, 0, 128]);
+    }
+
+    #[test]
+    fn evicted_icons_held_externally_defer_drop_without_duplicates() {
+        let mut cache = IconCache::new(2, 4096);
+        let held = image();
+        assert!(cache.insert(key("held"), Some(held.clone())).is_empty());
+        assert!(cache.insert(key("unheld"), Some(image())).is_empty());
+
+        // Evicting "held" while an external view still retains a clone defers GPU drop.
+        let ready = cache.insert(key("next"), Some(image()));
+        assert!(ready.is_empty());
+        assert_eq!(cache.pending_drops.len(), 1);
+        assert!(Arc::ptr_eq(&cache.pending_drops[0], &held));
+        assert_eq!(Arc::strong_count(&held), 2);
+
+        // Enqueuing the same RenderImage again must not duplicate it in pending_drops.
+        let mut dup_ready = Vec::new();
+        cache.enqueue_drop(held.clone(), &mut dup_ready);
+        assert!(dup_ready.is_empty());
+        assert_eq!(cache.pending_drops.len(), 1);
+
+        // Draining while externally held keeps it pending.
+        assert!(cache.drain_ready_drops().is_empty());
+        assert_eq!(cache.pending_drops.len(), 1);
+
+        // Evicting an unheld icon returns it immediately for cx.drop_image.
+        let ready = cache.insert(key("third"), Some(image()));
+        assert_eq!(ready.len(), 1);
+        assert_eq!(cache.pending_drops.len(), 1);
+
+        // Once the external view drops its clone, the pending drop is drained.
+        drop(held);
+        let ready = cache.drain_ready_drops();
+        assert_eq!(ready.len(), 1);
+        assert_eq!(Arc::strong_count(&ready[0]), 1);
+        assert!(cache.pending_drops.is_empty());
     }
 }
 

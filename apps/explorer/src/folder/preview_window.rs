@@ -2,6 +2,7 @@
 use super::*;
 use crate::media::PreviewContent;
 use gpui::{Animation, AnimationExt, AnyWindowHandle, KeyDownEvent, WeakEntity};
+use std::sync::Arc;
 
 pub(super) struct PreviewWindow {
     source: WeakEntity<FolderView>,
@@ -22,7 +23,7 @@ impl PreviewWindow {
         &self.entry.name
     }
 
-    fn present(&mut self, content: PreviewContent) {
+    fn present(&mut self, content: PreviewContent, cx: &mut Context<Self>) {
         if matches!(content, PreviewContent::Loading) {
             return;
         }
@@ -31,12 +32,24 @@ impl PreviewWindow {
                 && previous.modified == self.entry.modified
                 && previous.size == self.entry.size
                 && let PreviewContent::Image(new) = &content
-                && new.as_bytes(0).map_or(0, <[u8]>::len) < old.as_bytes(0).map_or(0, <[u8]>::len)
+                && (Arc::ptr_eq(old, new)
+                    || new.as_bytes(0).map_or(0, <[u8]>::len)
+                        < old.as_bytes(0).map_or(0, <[u8]>::len))
             {
                 return;
             }
         }
-        self.displayed = Some((self.entry.clone(), content));
+        if let Some((_, PreviewContent::Image(old_image))) =
+            self.displayed.replace((self.entry.clone(), content))
+        {
+            if Arc::strong_count(&old_image) == 1 {
+                cx.drop_image(old_image, None);
+            } else {
+                drop(old_image);
+                self.media
+                    .update(cx, |media, cx| media.flush_pending_drops(cx));
+            }
+        }
     }
 
     pub(super) fn new(
@@ -67,9 +80,22 @@ impl PreviewWindow {
         let media_changed = cx.observe(&media, |_, _, cx| cx.notify());
         let weak = source.downgrade();
         let preview_id = window.window_handle().window_id();
-        cx.on_release(move |_, cx| {
+        let media_for_release = media.clone();
+        cx.on_release(move |this, cx| {
+            let released_image = match this.displayed.take() {
+                Some((_, PreviewContent::Image(image))) => Some(image),
+                _ => None,
+            };
             // Closing an older window must not clear a newly opened preview.
             cx.defer(move |cx| {
+                if let Some(image) = released_image {
+                    if Arc::strong_count(&image) == 1 {
+                        cx.drop_image(image, None);
+                    } else {
+                        drop(image);
+                        media_for_release.update(cx, |media, cx| media.flush_pending_drops(cx));
+                    }
+                }
                 let _ = weak.update(cx, |source, cx| {
                     if source
                         .preview_window
@@ -150,7 +176,7 @@ impl Render for PreviewWindow {
             media.get_preview(&self.entry, &self.scope, cx)
         });
         let loading = matches!(content, PreviewContent::Loading);
-        self.present(content);
+        self.present(content, cx);
         let title = self
             .displayed
             .as_ref()
