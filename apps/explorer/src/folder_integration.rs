@@ -711,6 +711,9 @@ mod windows {
                 return Ok(true);
             }
             if result != 0 {
+                if is_tx_conflict(result) {
+                    return Ok(false);
+                }
                 return Err(error(result));
             }
             let key = Key(handle);
@@ -880,6 +883,29 @@ mod windows {
         }
         fn flush(&self) -> Result<(), String> {
             let result = unsafe { RegFlushKey(HKEY_CURRENT_USER) };
+            if result != 0 {
+                return Err(error(result));
+            }
+            // HKCU\Software\Classes is a symbolic link to the separate UsrClass.dat hive,
+            // so flushing HKEY_CURRENT_USER alone does not persist class registration changes.
+            let mut handle = std::ptr::null_mut();
+            let result = unsafe {
+                RegOpenKeyExW(
+                    HKEY_CURRENT_USER,
+                    wide("Software\\Classes").as_ptr(),
+                    0,
+                    KEY_READ,
+                    &mut handle,
+                )
+            };
+            if result == windows_sys::Win32::Foundation::ERROR_FILE_NOT_FOUND {
+                return Ok(());
+            }
+            if result != 0 {
+                return Err(error(result));
+            }
+            let classes = Key(handle);
+            let result = unsafe { RegFlushKey(classes.0) };
             if result != 0 {
                 return Err(error(result));
             }

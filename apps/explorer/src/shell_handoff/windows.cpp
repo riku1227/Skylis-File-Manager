@@ -839,6 +839,11 @@ static void finish_request() {
     done = true;
 }
 extern "C" void skylis_run_shell_command_server() {
+    // Also bound apartment teardown/Release calls (including catch cleanup) outside an individual
+    // command budget.
+    CallBudget lifetime(120000, nullptr, false);
+    if (!lifetime.available())
+        return;
     bool com_initialized = false;
     DWORD cookie = 0;
     bool registered = false;
@@ -847,13 +852,6 @@ extern "C" void skylis_run_shell_command_server() {
         if (FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE)))
             return;
         com_initialized = true;
-        // Also bound apartment teardown/Release calls outside an individual command budget.
-        CallBudget lifetime(120000, nullptr, false);
-        if (!lifetime.available()) {
-            CoUninitialize();
-            com_initialized = false;
-            return;
-        }
         factory = new (std::nothrow) Factory;
         if (factory &&
             SUCCEEDED(CoRegisterClassObject(CLSID_SkylisSwitch, factory, CLSCTX_LOCAL_SERVER,
