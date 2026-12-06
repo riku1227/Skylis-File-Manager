@@ -332,9 +332,14 @@ mod imp {
 
     #[cfg(target_os = "macos")]
     pub fn open_with_default_app(path: &Path) -> std::io::Result<()> {
+        let target = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            std::path::absolute(path)?
+        };
         let status = std::process::Command::new("/usr/bin/open")
             .arg("--")
-            .arg(path)
+            .arg(&target)
             .status()?;
         if status.success() {
             Ok(())

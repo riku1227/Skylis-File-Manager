@@ -203,6 +203,9 @@ fn automatic_allowed(path: &Path) -> bool {
     #[cfg(target_os = "macos")]
     {
         use std::{ffi::CString, os::unix::ffi::OsStrExt};
+        if !path.is_absolute() {
+            return false;
+        }
         let Ok(path_c) = CString::new(path.as_os_str().as_bytes()) else {
             return false;
         };
@@ -224,13 +227,9 @@ fn automatic_allowed(path: &Path) -> bool {
             }
         }
         // File-provider/cloud roots need user initiation even when backed by a local volume.
-        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
-            let library = home.join("Library");
-            if path.starts_with(library.join("CloudStorage"))
-                || path.starts_with(library.join("Mobile Documents"))
-            {
-                return false;
-            }
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        if is_macos_cloud_path(path, home.as_deref()) {
+            return false;
         }
         true
     }
@@ -241,9 +240,63 @@ fn automatic_allowed(path: &Path) -> bool {
     }
 }
 
-#[cfg(all(test, windows))]
+#[cfg(any(target_os = "macos", test))]
+fn macos_normalized_components(path: &Path) -> Option<Vec<String>> {
+    use std::path::Component;
+    let mut components = Vec::new();
+    let mut rooted = false;
+    for component in path.components() {
+        match component {
+            Component::RootDir => rooted = true,
+            Component::CurDir => {}
+            Component::ParentDir => {
+                components.pop();
+            }
+            Component::Normal(part) => {
+                components.push(part.to_string_lossy().to_lowercase());
+            }
+            Component::Prefix(_) => return None,
+        }
+    }
+    if !rooted {
+        return None;
+    }
+    // Strip APFS data-volume firmlink prefix `/System/Volumes/Data` (case-insensitively).
+    while components.len() >= 3
+        && components[0] == "system"
+        && components[1] == "volumes"
+        && components[2] == "data"
+    {
+        components.drain(..3);
+    }
+    Some(components)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn is_macos_cloud_path(path: &Path, home: Option<&Path>) -> bool {
+    let Some(parts) = macos_normalized_components(path) else {
+        return false;
+    };
+    let is_cloud_library = |rest: &[String]| {
+        rest.len() >= 2
+            && rest[0] == "library"
+            && (rest[1] == "cloudstorage" || rest[1] == "mobile documents")
+    };
+    if let Some(home_parts) = home.and_then(macos_normalized_components)
+        && !home_parts.is_empty()
+        && parts.starts_with(&home_parts)
+        && is_cloud_library(&parts[home_parts.len()..])
+    {
+        return true;
+    }
+    parts.len() >= 4 && parts[0] == "users" && is_cloud_library(&parts[2..])
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
     #[test]
     fn automatic_sizes_never_probe_unc_or_relative_paths() {
         for path in [
@@ -254,6 +307,62 @@ mod tests {
             r"C:relative",
         ] {
             assert!(!automatic_allowed(Path::new(path)));
+        }
+    }
+
+    #[test]
+    fn macos_cloud_exclusion_handles_case_firmlinks_and_missing_home() {
+        let home = Some(Path::new("/Users/Alice"));
+        for blocked in [
+            "/Users/Alice/Library/CloudStorage",
+            "/Users/Alice/Library/CloudStorage/GoogleDrive/My Drive",
+            "/Users/alice/library/cloudstorage/OneDrive",
+            "/Users/ALICE/LIBRARY/MOBILE DOCUMENTS/com~apple~CloudDocs",
+            "/System/Volumes/Data/Users/Alice/Library/CloudStorage/Dropbox",
+            "/system/volumes/data/users/alice/library/mobile documents/iCloud",
+            "/Users/Alice/Documents/../Library/CloudStorage/Box",
+        ] {
+            assert!(
+                is_macos_cloud_path(Path::new(blocked), home),
+                "expected cloud path to be excluded: {blocked}"
+            );
+        }
+
+        // Custom HOME outside /Users still matches case-insensitively and across firmlinks.
+        let custom_home = Some(Path::new("/System/Volumes/Data/opt/homes/Alice"));
+        assert!(is_macos_cloud_path(
+            Path::new("/opt/homes/alice/library/cloudstorage/drive"),
+            custom_home
+        ));
+        assert!(is_macos_cloud_path(
+            Path::new("/System/Volumes/Data/opt/homes/ALICE/Library/Mobile Documents/Docs"),
+            custom_home
+        ));
+
+        // When HOME is unset, standard `/Users/<user>/Library/...` cloud paths are still caught.
+        for blocked in [
+            "/Users/bob/Library/CloudStorage/OneDrive",
+            "/Users/bob/library/mobile documents/iCloud",
+            "/System/Volumes/Data/Users/bob/library/cloudstorage",
+        ] {
+            assert!(
+                is_macos_cloud_path(Path::new(blocked), None),
+                "expected cloud path to be excluded without HOME: {blocked}"
+            );
+        }
+
+        // Non-cloud paths and similarly named siblings are not excluded.
+        for allowed in [
+            "/Users/Alice/Documents",
+            "/Users/Alice/Library/Caches",
+            "/Users/Alice/Library/CloudStorageBackup/file",
+            "/Users/Alice/Projects/Library/CloudStorage",
+            "/System/Volumes/Data/Users/Alice/Desktop",
+        ] {
+            assert!(
+                !is_macos_cloud_path(Path::new(allowed), home),
+                "expected local path not to be excluded: {allowed}"
+            );
         }
     }
 }

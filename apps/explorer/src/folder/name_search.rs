@@ -27,6 +27,26 @@ pub(super) struct SearchState {
     pub(super) open_pending: bool,
 }
 
+struct DrainGuard {
+    key: Key,
+    active: bool,
+}
+impl DrainGuard {
+    fn new(key: Key) -> Self {
+        Self { key, active: true }
+    }
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+impl Drop for DrainGuard {
+    fn drop(&mut self) {
+        if self.active {
+            service::drain_charge(self.key, Duration::ZERO, false);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -306,6 +326,62 @@ mod tests {
         })
         .unwrap();
     }
+    static DRAIN_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    #[test]
+    fn drain_guard_clears_ready_key_on_drop() {
+        let _lock = DRAIN_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let stale_key = Key {
+            owner: 0xDEAD_BEEF_0001,
+            epoch: 1,
+            generation: 1,
+        };
+        let other_key = Key {
+            owner: 0xDEAD_BEEF_0002,
+            epoch: 1,
+            generation: 1,
+        };
+        let guard = DrainGuard::new(stale_key);
+        assert!(service::drain_available(stale_key));
+        assert!(!service::drain_available(other_key));
+        service::drain_charge(other_key, Duration::ZERO, false);
+        drop(guard);
+        let _other_guard = DrainGuard::new(other_key);
+        assert!(service::drain_available(other_key));
+    }
+    #[gpui::test]
+    fn apply_name_search_event_early_returns_clear_drain_ready_key(cx: &mut gpui::TestAppContext) {
+        let _lock = DRAIN_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let w = fixture(cx);
+        w.update(cx, |v, _, cx| {
+            let stale_key = Key {
+                owner: 0xDEAD_BEEF_0010,
+                epoch: 1,
+                generation: 1,
+            };
+            let other_key = Key {
+                owner: 0xDEAD_BEEF_0011,
+                epoch: 1,
+                generation: 1,
+            };
+            let _other_guard = DrainGuard::new(other_key);
+
+            // Early return 1: mismatched/inactive key.
+            assert!(service::drain_available(stale_key));
+            assert!(!v.apply_name_search_event(stale_key, None, cx));
+            assert!(service::drain_available(other_key));
+            service::drain_charge(other_key, Duration::ZERO, false);
+
+            // Early return 2: active search with missing/expired ticket.
+            let active_key = v.search_key(cx);
+            v.descendants.active = true;
+            v.descendants.ticket = None;
+            assert!(service::drain_available(active_key));
+            assert!(!v.apply_name_search_event(active_key, None, cx));
+            assert!(!v.descendants.active);
+            assert!(service::drain_available(other_key));
+        })
+        .unwrap();
+    }
 }
 impl SearchState {
     pub(super) fn new(visible: bool) -> Self {
@@ -546,6 +622,7 @@ impl FolderView {
                 self.descendants.needs_start = false;
                 self.descendants.status = "検索待ち · 配下の結果はスナップショットです".into();
                 self.descendants.receive = Some(cx.spawn(async move |view, cx| {
+                    let mut drain_guard = DrainGuard::new(key);
                     loop {
                         let remaining = deadline.saturating_duration_since(Instant::now());
                         if remaining.is_zero() {
@@ -593,6 +670,7 @@ impl FolderView {
                             }
                         };
                         if !again {
+                            drain_guard.disarm();
                             break;
                         }
                     }
@@ -658,6 +736,7 @@ impl FolderView {
         cx: &mut Context<Self>,
     ) -> bool {
         if self.search_key(cx) != key || !self.descendants.active {
+            service::drain_charge(key, Duration::ZERO, false);
             return false;
         }
         if self
@@ -666,6 +745,7 @@ impl FolderView {
             .as_ref()
             .is_none_or(|t| Instant::now() >= t.deadline)
         {
+            service::drain_charge(key, Duration::ZERO, false);
             self.expire_name_search(key, cx);
             return false;
         }
