@@ -144,6 +144,17 @@ pub(super) fn check_directory(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(any(windows, test))]
+pub(super) fn check_regular(path: &Path) -> Result<(), String> {
+    check_ancestors(path)?;
+    let meta = fs::symlink_metadata(path).map_err(error)?;
+    check_not_redirect(path, &meta)?;
+    if is_link(&meta) || !meta.is_file() {
+        return Err("展開先の安全検証に失敗したため、展開を中止しました".into());
+    }
+    Ok(())
+}
+
 pub(super) fn open_regular(path: &Path) -> Result<File, String> {
     check_ancestors(path)?;
     let mut options = OpenOptions::new();
@@ -391,11 +402,7 @@ pub(super) fn apply_zone(
                     return Err("展開先のファイルシステムはダウンロード元の安全情報を保持できないため、展開を中止しました".into());
                 }
             } else {
-                let meta = fs::symlink_metadata(&path).map_err(error)?;
-                check_not_redirect(&path, &meta)?;
-                if is_link(&meta) || !meta.is_file() {
-                    return Err("展開先の安全検証に失敗したため、展開を中止しました".into());
-                }
+                check_regular(&path)?;
             }
             let mut stream = path.as_os_str().to_os_string();
             stream.push(":Zone.Identifier");

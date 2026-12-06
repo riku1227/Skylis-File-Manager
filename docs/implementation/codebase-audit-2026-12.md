@@ -60,10 +60,10 @@
 - `shell_icons.rs` の Windows アイコン抽出を in-place `composite_to_bgra`（`Vec` 確保 3 回 → 1 回）と RAII GDI ガード化。
 
 ### 3. コア・アーカイブ・ファイル操作・OS API 最適化 (`perf(core)`)
-- **アーカイブ**: `Work` に 256 KiB 再利用バッファを保持、`zip::preflight` に 64 KiB `BufReader` 適用、Windows `apply_zone` のボリューム機能確認・`sync_all()`・リードバック検証をステージルート初回 1 回に集約（2 ファイル目以降も `symlink_metadata` + `check_not_redirect` は維持）。
+- **アーカイブ**: `Work` に 256 KiB 再利用バッファを保持、`zip::preflight` に 64 KiB `BufReader` 適用、Windows `apply_zone` のボリューム機能確認・`sync_all()`・リードバック検証をステージルート初回 1 回に集約（2 ファイル目以降も `check_regular` による全祖先＋末端の転送・通常ファイル検査を維持）。
 - **名前検索**: `depth == 1` の軽量パス化と `de.path()` 二重確保の解消。
 - **ファイル操作**: `prepare` の重複・親子除外を $O(N^2)$ から `HashSet` + `ancestors()` の $O(N \cdot \text{depth})$ へ改善。バッチ内キャッシュ付き `volume::Resolver` と `recycle::RecyclePrecheck` を導入。
-- **Windows 統合**: `folder_integration.rs` の `RegFlushKey` を個別 write ごとから `install`/`restore` 完了時の 1 回へ集約。`shell_handoff/windows.cpp` で TOCTOU 二重検証契約を維持しつつ `TabChecker` の UIA COM オブジェクト再利用と短絡評価を導入。
+- **Windows 統合**: `folder_integration.rs` の `RegFlushKey` を個別 write ごとから永続化バリア単位（キー作成前の `KEY_PENDING` 保存後、関連付け書換前の全バックアップ保存後、および `install`/`restore` の復元・削除境界）へ集約。`shell_handoff/windows.cpp` で TOCTOU 二重検証契約を維持しつつ `TabChecker` の UIA COM オブジェクト再利用と短絡評価を導入。
 
 ---
 
