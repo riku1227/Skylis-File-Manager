@@ -408,8 +408,11 @@ impl Explorer {
             return;
         }
         self.remember_closed(index, cx);
-        self.tab_motion
-            .close(self.tabs[index].entity_id(), cx.reduce_motion());
+        self.tab_motion.close(
+            self.tabs[index].entity_id(),
+            index == self.active,
+            cx.reduce_motion(),
+        );
         let removed = self.tabs.remove(index);
         removed.update(cx, |tab, cx| tab.deactivate_for_switch(true, cx));
         self.tab_subscriptions.remove(&removed.entity_id());
@@ -1687,9 +1690,7 @@ mod tests {
         // Switch from tab 2 -> tab 0 and observe mid-flight stretch before settling.
         window
             .update(&mut visual, |probe, w, cx| {
-                probe
-                    .explorer
-                    .update(cx, |view, cx| view.switch(0, w, cx));
+                probe.explorer.update(cx, |view, cx| view.switch(0, w, cx));
             })
             .unwrap();
         let mut max_width = px(0.);
@@ -1722,6 +1723,57 @@ mod tests {
     }
 
     #[gpui::test]
+    fn switching_and_closing_the_selected_tab_before_draw_snaps_the_pill(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| cx.set_reduce_motion(false));
+        let window = settings_key_window(cx);
+        window
+            .update(cx, |probe, w, cx| {
+                probe.explorer.update(cx, |view, cx| {
+                    view.close_settings(w, cx);
+                    view.new_tab(&NewTab, w, cx);
+                    view.new_tab(&NewTab, w, cx);
+                    view.switch(0, w, cx);
+                });
+            })
+            .unwrap();
+        let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.simulate_resize(gpui::size(px(1200.), px(700.)));
+        settle_frames(&mut visual);
+        let first = visual.debug_bounds("active-tab-pill").unwrap();
+
+        // Select the second tab and close it again before any draw, so the
+        // painted pill still points at the first tab.
+        window
+            .update(&mut visual, |probe, w, cx| {
+                probe.explorer.update(cx, |view, cx| {
+                    assert_eq!(view.tabs.len(), 3);
+                    assert_eq!(view.active, 0);
+                    view.switch(1, w, cx);
+                    view.close(1, w, cx);
+                    assert_eq!(view.tabs.len(), 2);
+                    assert_eq!(view.active, 1);
+                });
+            })
+            .unwrap();
+
+        visual.update(|w, cx| w.draw(cx).clear(cx));
+        let snapped = visual.debug_bounds("active-tab-pill").unwrap();
+        assert_eq!(
+            snapped.left(),
+            first.left() + px(368.),
+            "pill must snap to the successor instead of animating from the first tab"
+        );
+        assert_eq!(snapped.size.width, px(180.));
+
+        settle_frames(&mut visual);
+        let settled = visual.debug_bounds("active-tab-pill").unwrap();
+        assert_eq!(settled.left(), first.left() + px(184.));
+        assert_eq!(settled.size.width, px(180.));
+    }
+
+    #[gpui::test]
     fn reduced_motion_tab_switch_moves_pill_without_frames(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| cx.set_reduce_motion(true));
         let window = settings_key_window(cx);
@@ -1741,9 +1793,7 @@ mod tests {
 
         window
             .update(&mut visual, |probe, w, cx| {
-                probe
-                    .explorer
-                    .update(cx, |view, cx| view.switch(0, w, cx));
+                probe.explorer.update(cx, |view, cx| view.switch(0, w, cx));
             })
             .unwrap();
         visual.update(|w, cx| w.draw(cx).clear(cx));

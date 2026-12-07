@@ -14,6 +14,7 @@ pub(super) struct TabStripMotion {
     slots: Vec<Slot>,
     pill: Option<ActivePill>,
     reveal: Option<EntityId>,
+    hovered: Option<EntityId>,
     released_images: Vec<Arc<RenderImage>>,
     needs_icon_flush: bool,
 }
@@ -88,6 +89,7 @@ impl TabStripMotion {
             slots: ids.into_iter().map(Slot::new).collect(),
             pill: None,
             reveal: None,
+            hovered: None,
             released_images: Vec::new(),
             needs_icon_flush: false,
         }
@@ -95,6 +97,27 @@ impl TabStripMotion {
 
     fn snap_pill(&mut self) {
         self.pill = None;
+    }
+
+    /// Keeps enter/leave events order-independent: a stale leave must not
+    /// clear a tab that was entered in the same frame.
+    fn set_hovered(&mut self, id: EntityId, hovered: bool) -> bool {
+        if hovered {
+            let changed = self.hovered != Some(id);
+            self.hovered = Some(id);
+            changed
+        } else if self.hovered == Some(id) {
+            self.hovered = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn clear_hovered(&mut self, id: EntityId) {
+        if self.hovered == Some(id) {
+            self.hovered = None;
+        }
     }
 
     fn record_released_slot(&mut self, slot: Slot) {
@@ -143,6 +166,7 @@ impl TabStripMotion {
     /// Used for reorder, cross-window transfer, and instant removal; intentionally snaps the pill.
     pub(super) fn remove(&mut self, id: EntityId) {
         self.snap_pill();
+        self.clear_hovered(id);
         let mut i = 0;
         while i < self.slots.len() {
             if self.slots[i].id == id {
@@ -157,8 +181,11 @@ impl TabStripMotion {
         }
     }
 
-    pub(super) fn close(&mut self, id: EntityId, reduce_motion: bool) {
-        if self.pill.as_ref().is_some_and(|pill| pill.active_id == id) {
+    /// `is_active` is the logical selection, which can move ahead of the
+    /// painted pill when a switch and close happen before the next draw.
+    pub(super) fn close(&mut self, id: EntityId, is_active: bool, reduce_motion: bool) {
+        self.clear_hovered(id);
+        if is_active || self.pill.as_ref().is_some_and(|pill| pill.active_id == id) {
             self.snap_pill();
         }
         let Some(slot) = self.slots.iter_mut().find(|slot| slot.id == id) else {
@@ -315,9 +342,10 @@ impl TabStripMotion {
                     velocity: 0.,
                 };
             }
-            if !pill.moving {
-                pill.painted_at = None;
-            }
+            // Every target change starts a fresh trajectory. Keeping the last
+            // painted timestamp would otherwise apply a paused frame's elapsed
+            // time to the new target and skip the reversal.
+            pill.painted_at = None;
             pill.active_id = active_id;
             pill.moving = true;
         }
@@ -453,6 +481,7 @@ impl Explorer {
         // a full-strip-width non-interactive container under the viewport-sized canvas
         // wrapper so child zero's index and canvas bounds remain unchanged.
         let pill_in_flight = motion.is_pill_moving();
+        let hovered = motion.hovered;
         let mut bg_layer = div().absolute().top_0().left_0().w(width).h_full();
         {
             let mut bg_offset = px(0.);
@@ -461,6 +490,13 @@ impl Explorer {
                     && slot.width.is_none()
                     && (Some(slot.id) != active_id || pill_in_flight)
                 {
+                    // Hover stays beneath the moving pill so its translucent
+                    // fill never cuts across the active capsule.
+                    let bg = if Some(slot.id) != active_id && hovered == Some(slot.id) {
+                        t.c("tab.hover.bg")
+                    } else {
+                        t.c("tab.bg")
+                    };
                     bg_layer = bg_layer.child(
                         div()
                             .absolute()
@@ -471,7 +507,7 @@ impl Explorer {
                             .rounded(px(8.))
                             .border_1()
                             .border_color(t.c("tab.border"))
-                            .bg(t.c("tab.bg")),
+                            .bg(bg),
                     );
                 }
                 bg_offset += slot.pitch(&snap);
@@ -667,7 +703,7 @@ mod tests {
         slot.face = Some(face());
         let (fraction, opacity) = (slot.fraction(), slot.opacity());
         assert!(fraction > 0.5 && fraction < 1. && opacity > 0. && opacity < 1.);
-        strip.close(second, false);
+        strip.close(second, false, false);
         assert!(strip.advance(middle, false));
         assert!(strip.slots[1].closing);
         assert_eq!(strip.slots[1].fraction(), fraction);
@@ -686,7 +722,7 @@ mod tests {
         assert_eq!(strip.insertion_at(px(94.), core::convert::identity), 1);
         assert_eq!(strip.insertion_at(px(368.), core::convert::identity), 2);
         strip.slots[1].face = Some(face());
-        strip.close(second, false);
+        strip.close(second, false, false);
         let now = Instant::now();
         strip.advance(now, false);
         strip.advance(now + Duration::from_millis(22), false);
@@ -828,6 +864,113 @@ mod tests {
     }
 
     #[test]
+    fn paused_mid_flight_reversal_keeps_painted_bounds_before_advancing() {
+        let now = Instant::now();
+        let first = 1.into();
+        let second = 2.into();
+        let third = 3.into();
+        let snap = |w: Pixels| w;
+        let mut strip = TabStripMotion::new([first, second, third]);
+
+        assert!(!strip.advance_pill(Some(first), now, false, &snap));
+        // Travel toward the third tab and paint until the pill is mid-flight.
+        assert!(strip.advance_pill(Some(third), now, false, &snap));
+        let t1 = now + Duration::from_millis(16);
+        assert!(strip.advance_pill(Some(third), t1, false, &snap));
+        let (left, width) = strip.pill_bounds().unwrap();
+        let pill = strip.pill.as_ref().unwrap();
+        let painted = (
+            pill.left.position,
+            pill.left.velocity,
+            pill.right.position,
+            pill.right.velocity,
+        );
+        assert!(left > 0. && left < 2. * TAB_PITCH);
+
+        // Painting pauses for 250ms, then the user reverses to the first tab.
+        let resumed = t1 + Duration::from_millis(250);
+        assert!(strip.advance_pill(Some(first), resumed, false, &snap));
+        let pill = strip.pill.as_ref().unwrap();
+        assert!(
+            (pill.left.position - painted.0).abs() < 1e-5
+                && (pill.left.velocity - painted.1).abs() < 1e-5
+                && (pill.right.position - painted.2).abs() < 1e-5
+                && (pill.right.velocity - painted.3).abs() < 1e-5,
+            "first retarget frame must preserve the last painted state"
+        );
+        assert!(pill.moving);
+        let (retarget_left, retarget_width) = strip.pill_bounds().unwrap();
+        assert!((retarget_left - left).abs() < 1e-4 && (retarget_width - width).abs() < 1e-4);
+
+        // Subsequent frames advance and settle cleanly on the first tab.
+        let mut settled = false;
+        for ms in (16..=400).step_by(16) {
+            if !strip.advance_pill(
+                Some(first),
+                resumed + Duration::from_millis(ms),
+                false,
+                &snap,
+            ) {
+                settled = true;
+                break;
+            }
+        }
+        assert!(settled, "reversal never settled");
+        assert_eq!(strip.pill_bounds(), Some((0., TAB_WIDTH)));
+    }
+
+    #[test]
+    fn closing_logically_active_tab_before_draw_snaps_to_the_successor() {
+        let now = Instant::now();
+        let first = 1.into();
+        let second = 2.into();
+        let third = 3.into();
+        let snap = |w: Pixels| w;
+        let mut strip = TabStripMotion::new([first, second, third]);
+        for slot in &mut strip.slots {
+            slot.face = Some(face());
+        }
+
+        // The pill is still settled on the first tab while logical selection
+        // has already moved to the second, then the second closes.
+        assert!(!strip.advance_pill(Some(first), now, false, &snap));
+        strip.close(second, true, false);
+        assert!(strip.advance(now, false));
+        // The next draw creates the pill at the third slot instead of
+        // animating all the way from the first.
+        assert!(!strip.advance_pill(Some(third), now, false, &snap));
+        assert_eq!(strip.pill_bounds(), Some((2. * TAB_PITCH, TAB_WIDTH)));
+
+        // As the closed middle tab folds away, the pill tracks the successor
+        // with zero lag.
+        assert!(!strip.advance(now + Duration::from_millis(200), false));
+        assert!(!strip.advance_pill(Some(third), now + Duration::from_millis(200), false, &snap));
+        assert_eq!(strip.pill_bounds(), Some((TAB_PITCH, TAB_WIDTH)));
+    }
+
+    #[test]
+    fn hovered_tab_clears_on_close_and_remove_without_stale_leaves() {
+        let first = 1.into();
+        let second = 2.into();
+        let third = 3.into();
+        let mut strip = TabStripMotion::new([first, second, third]);
+
+        assert!(strip.set_hovered(first, true));
+        assert!(!strip.set_hovered(first, true));
+        // Enter the second tab before a late leave from the first: the stale
+        // leave must not clear the tab under the pointer.
+        assert!(strip.set_hovered(second, true));
+        assert!(!strip.set_hovered(first, false));
+        assert_eq!(strip.hovered, Some(second));
+
+        strip.close(second, false, false);
+        assert_eq!(strip.hovered, None);
+        assert!(strip.set_hovered(third, true));
+        strip.remove(third);
+        assert_eq!(strip.hovered, None);
+    }
+
+    #[test]
     fn active_pill_snaps_on_active_close_hides_while_opening_and_tracks_left_fold() {
         let now = Instant::now();
         let first = 1.into();
@@ -841,29 +984,19 @@ mod tests {
 
         // Settle on second tab, then close first tab (left neighbor): pill stays locked with zero lag.
         assert!(!strip.advance_pill(Some(second), now, false, &snap));
-        strip.close(first, false);
+        strip.close(first, false, false);
         assert!(strip.advance(now, false));
         assert!(strip.advance(now + Duration::from_millis(24), false));
-        assert!(!strip.advance_pill(
-            Some(second),
-            now + Duration::from_millis(24),
-            false,
-            &snap
-        ));
+        assert!(!strip.advance_pill(Some(second), now + Duration::from_millis(24), false, &snap));
         let expected_left = f32::from(strip.slots[0].pitch(&snap));
         assert_eq!(strip.pill_bounds(), Some((expected_left, TAB_WIDTH)));
         assert!(!strip.advance(now + Duration::from_millis(200), false));
-        assert!(!strip.advance_pill(
-            Some(second),
-            now + Duration::from_millis(200),
-            false,
-            &snap
-        ));
+        assert!(!strip.advance_pill(Some(second), now + Duration::from_millis(200), false, &snap));
         assert_eq!(strip.pill_bounds(), Some((0., TAB_WIDTH)));
 
         // Closing active tab (second) snaps pill immediately to third (no boomerang).
         let t_close = now + Duration::from_millis(250);
-        strip.close(second, false);
+        strip.close(second, true, false);
         assert!(strip.advance(t_close, false));
         assert!(!strip.advance_pill(Some(third), t_close, false, &snap));
         assert_eq!(strip.pill_bounds(), Some((TAB_PITCH, TAB_WIDTH)));
@@ -890,12 +1023,22 @@ mod tests {
         strip.open(2, fifth, true);
         strip.slots[0].face = Some(face());
         let t_fold = now + Duration::from_millis(800);
-        strip.close(third, false);
+        strip.close(third, false, false);
         assert!(strip.advance(t_fold, false));
         assert!(strip.advance(t_fold + Duration::from_millis(24), false));
-        assert!(strip.advance_pill(Some(fifth), t_fold + Duration::from_millis(24), false, &snap));
+        assert!(strip.advance_pill(
+            Some(fifth),
+            t_fold + Duration::from_millis(24),
+            false,
+            &snap
+        ));
         assert!(!strip.advance(t_fold + Duration::from_millis(300), false));
-        assert!(!strip.advance_pill(Some(fifth), t_fold + Duration::from_millis(300), false, &snap));
+        assert!(!strip.advance_pill(
+            Some(fifth),
+            t_fold + Duration::from_millis(300),
+            false,
+            &snap
+        ));
         assert_eq!(strip.pill_bounds(), Some((TAB_PITCH, TAB_WIDTH)));
 
         // Clearing active_id (e.g. empty strip) clears the pill without requesting frames.
@@ -987,9 +1130,14 @@ fn live_tab_face(
         label: face.label.clone(),
         mode,
     };
-    let active = face.active;
     tab_face(("tab", id), face, paint_chrome, t)
         .debug_selector(move || format!("tab-{id}"))
+        .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+            if this.tab_motion.set_hovered(id, *hovered) {
+                cx.notify();
+            }
+        }))
+        .hover_listener_mode(gpui::HoverListenerMode::InputModalityIndependent)
         .on_drag(drag, move |drag, _, _, cx| {
             let _ = owner.update(cx, |this, cx| {
                 this.dragging_tab = Some(drag.id);
@@ -1015,7 +1163,6 @@ fn live_tab_face(
                 cx.notify();
             }),
         )
-        .when(!active, |d| d.hover(|s| s.bg(t.c("tab.hover.bg"))))
         .cursor_pointer()
         .child(
             close_mark(t)
