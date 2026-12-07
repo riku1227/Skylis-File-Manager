@@ -1663,6 +1663,95 @@ mod tests {
                 .unwrap();
         }
     }
+
+    #[gpui::test]
+    fn switching_tabs_stretches_and_settles_the_active_pill(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| cx.set_reduce_motion(false));
+        let window = settings_key_window(cx);
+        window
+            .update(cx, |probe, w, cx| {
+                probe.explorer.update(cx, |view, cx| {
+                    view.close_settings(w, cx);
+                    view.new_tab(&NewTab, w, cx);
+                    view.new_tab(&NewTab, w, cx);
+                });
+            })
+            .unwrap();
+        let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.simulate_resize(gpui::size(px(1200.), px(700.)));
+        settle_frames(&mut visual);
+
+        let third_bounds = visual.debug_bounds("active-tab-pill").unwrap();
+        assert_eq!(third_bounds.size.width, px(180.));
+
+        // Switch from tab 2 -> tab 0 and observe mid-flight stretch before settling.
+        window
+            .update(&mut visual, |probe, w, cx| {
+                probe
+                    .explorer
+                    .update(cx, |view, cx| view.switch(0, w, cx));
+            })
+            .unwrap();
+        let mut max_width = px(0.);
+        let mut frames = 0;
+        let mut settled_within_limit = false;
+        for _ in 0..60 {
+            visual.update(|w, cx| w.draw(cx).clear(cx));
+            let pill = visual.debug_bounds("active-tab-pill").unwrap();
+            if pill.size.width > max_width {
+                max_width = pill.size.width;
+            }
+            if visual.update(|w, cx| w.simulate_next_frame(cx)) == 0 {
+                settled_within_limit = true;
+                break;
+            }
+            frames += 1;
+            visual
+                .executor()
+                .advance_clock(std::time::Duration::from_millis(16));
+        }
+        assert!(settled_within_limit, "tab switch pill never settled");
+        assert!(frames > 1, "tab switch should animate across frames");
+        assert!(
+            max_width > px(190.),
+            "expected stretch wider than 180px, observed {max_width:?}"
+        );
+        let settled = visual.debug_bounds("active-tab-pill").unwrap();
+        assert!((settled.size.width - px(180.)).abs() < px(0.01));
+        assert!(((third_bounds.left() - settled.left()) - px(368.)).abs() < px(0.01));
+    }
+
+    #[gpui::test]
+    fn reduced_motion_tab_switch_moves_pill_without_frames(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let window = settings_key_window(cx);
+        window
+            .update(cx, |probe, w, cx| {
+                probe.explorer.update(cx, |view, cx| {
+                    view.close_settings(w, cx);
+                    view.new_tab(&NewTab, w, cx);
+                });
+            })
+            .unwrap();
+        let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.simulate_resize(gpui::size(px(1200.), px(700.)));
+        visual.update(|w, cx| w.draw(cx).clear(cx));
+        let second = visual.debug_bounds("active-tab-pill").unwrap();
+        assert_eq!(visual.update(|w, cx| w.simulate_next_frame(cx)), 0);
+
+        window
+            .update(&mut visual, |probe, w, cx| {
+                probe
+                    .explorer
+                    .update(cx, |view, cx| view.switch(0, w, cx));
+            })
+            .unwrap();
+        visual.update(|w, cx| w.draw(cx).clear(cx));
+        let first = visual.debug_bounds("active-tab-pill").unwrap();
+        assert_eq!(second.left() - first.left(), px(184.));
+        assert_eq!(first.size.width, px(180.));
+        assert_eq!(visual.update(|w, cx| w.simulate_next_frame(cx)), 0);
+    }
 }
 
 /// Native Windows hit tests retain drag, double-click zoom, resize and Snap behavior.
