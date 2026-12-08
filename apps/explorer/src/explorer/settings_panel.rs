@@ -662,6 +662,64 @@ impl Explorer {
                 );
             }
         }
+        if cfg!(any(windows, target_os = "macos")) && *category == SettingsCategory::Folders {
+            let legacy_io = value.use_legacy_os_io;
+            body = body.child(
+                div()
+                    .id("preference-legacy-os-io")
+                    .debug_selector(|| "settings-row-legacy-os-io".into())
+                    .py(px(14.))
+                    .px(px(10.))
+                    .rounded(px(6.))
+                    .flex()
+                    .items_center()
+                    .gap(px(12.))
+                    .border_b_1()
+                    .border_color(t.c("border.subtle"))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(t.c("state.hover")))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .child("旧来のOS標準ファイル操作を使用"),
+                            )
+                            .child(
+                                div()
+                                    .mt(px(6.))
+                                    .text_size(px(11.5))
+                                    .text_color(t.c("text.muted"))
+                                    .child("既定では内蔵の高速Rustファイル操作を使用します。有効にするとOS標準のコピー・移動へ切り替えます（ゴミ箱は常にOS標準です）"),
+                            )
+                            .child(
+                                div()
+                                    .mt(px(6.))
+                                    .text_size(px(11.))
+                                    .text_color(t.c("accent.fg"))
+                                    .child(if legacy_io { "OS標準を使用" } else { "内蔵エンジン（既定）" }),
+                            ),
+                    )
+                    .child(motion::switch(
+                        "settings-switch-legacy-os-io",
+                        legacy_io,
+                        34.,
+                        t.c("surface.field"),
+                        t.c("button.primary.bg"),
+                        t.c("text.secondary"),
+                        t.c("text.on-accent"),
+                    ))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.preferences.update(cx, |p, cx| {
+                            p.change(|s| s.use_legacy_os_io = !s.use_legacy_os_io, cx);
+                        });
+                    })),
+            );
+        }
         div().id("settings-backdrop").absolute().inset_0().occlude()
             .flex().items_center().justify_center().px(px(16.)).py(px(24.))
             .child(div().absolute().inset_0().bg(t.c("surface.backdrop")).opacity(progress))

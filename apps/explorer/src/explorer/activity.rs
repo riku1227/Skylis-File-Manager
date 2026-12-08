@@ -676,6 +676,9 @@ impl Explorer {
                 "操作を続けられません",
                 format!("{}\n{message}", item.display()),
             ),
+            PromptKind::LinkBoundary { item, message } => {
+                ("リンク境界の確認", format!("{}\n{message}", item.display()))
+            }
         };
         let panel = div()
             .id("activity-confirmation-sheet")
@@ -1110,17 +1113,52 @@ impl ActivityList {
             }))
         })
         .when(
-            job.cancellable && job.status != JobStatus::Cancelling,
+            (job.cancellable && job.status != JobStatus::Cancelling)
+                || (job.pausable && matches!(job.status, JobStatus::Running | JobStatus::Paused)),
             |d| {
+                let pause_center = cancel_center.clone();
+                let is_paused = job.status == JobStatus::Paused;
                 d.child(
-                    job_button("activity-cancel", id.0, "中止", t)
+                    div()
                         .mt(px(6.))
-                        .self_start()
-                        .when(interactive, |button| {
-                            keyboard_button(button, t).on_click(move |_, _, cx| {
-                                cancel_center.update(cx, |center, cx| center.cancel(id, cx));
-                            })
-                        }),
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .when(
+                            job.pausable
+                                && matches!(job.status, JobStatus::Running | JobStatus::Paused),
+                            |row| {
+                                let label = if is_paused { "再開" } else { "一時停止" };
+                                row.child(job_button("activity-pause", id.0, label, t).when(
+                                    interactive,
+                                    |button| {
+                                        keyboard_button(button, t).on_click(move |_, _, cx| {
+                                            pause_center.update(cx, |center, cx| {
+                                                if is_paused {
+                                                    center.resume(id, cx);
+                                                } else {
+                                                    center.pause(id, cx);
+                                                }
+                                            });
+                                        })
+                                    },
+                                ))
+                            },
+                        )
+                        .when(
+                            job.cancellable && job.status != JobStatus::Cancelling,
+                            |row| {
+                                row.child(job_button("activity-cancel", id.0, "中止", t).when(
+                                    interactive,
+                                    |button| {
+                                        keyboard_button(button, t).on_click(move |_, _, cx| {
+                                            cancel_center
+                                                .update(cx, |center, cx| center.cancel(id, cx));
+                                        })
+                                    },
+                                ))
+                            },
+                        ),
                 )
             },
         )
@@ -1155,13 +1193,22 @@ impl ActivityList {
             ProgressMeasure::Measured {
                 bytes_done,
                 bytes_total: TotalState::Known(total),
+                bytes_per_sec,
+                eta_seconds,
                 ..
             } => {
-                format!(
+                let mut text = format!(
                     "{} / {}",
                     explorer_core::format::size(bytes_done),
                     explorer_core::format::size(total)
-                )
+                );
+                if let Some(bps) = bytes_per_sec {
+                    text.push_str(&format!(" · {}/s", explorer_core::format::size(bps)));
+                }
+                if let Some(eta) = eta_seconds {
+                    text.push_str(&format!(" · 残り {}", format_eta(eta)));
+                }
+                text
             }
             ProgressMeasure::Measured {
                 items_done,
@@ -1226,6 +1273,20 @@ impl ActivityList {
                     }),
             )
             .into_any_element()
+    }
+}
+
+fn format_eta(seconds: u64) -> String {
+    if seconds < 60 {
+        format!("{seconds}秒")
+    } else if seconds < 3600 {
+        let mins = seconds / 60;
+        let secs = seconds % 60;
+        format!("{mins}分{secs}秒")
+    } else {
+        let hours = seconds / 3600;
+        let mins = (seconds % 3600) / 60;
+        format!("{hours}時間{mins}分")
     }
 }
 

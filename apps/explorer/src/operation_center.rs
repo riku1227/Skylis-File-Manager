@@ -75,6 +75,8 @@ pub(crate) struct OperationCenter {
 struct Record {
     job: JobSnapshot,
     cancel: Option<CancelToken>,
+    control: Option<explorer_core::transfer::control::ControlGate>,
+    pause_requested: bool,
     prompt: Option<(PromptRequest, Sender<PromptResponse>)>,
     lease: PathLease,
 }
@@ -218,8 +220,18 @@ impl OperationCenter {
             self.jobs.remove(oldest);
         }
         self.jobs.push_back(Record {
-            job: JobSnapshot::new(id, kind, backend, destination, origin, cancel.is_some()),
+            job: JobSnapshot::new(
+                id,
+                kind,
+                backend,
+                destination,
+                origin,
+                cancel.is_some(),
+                false,
+            ),
             cancel,
+            control: None,
+            pause_requested: false,
             prompt: None,
             lease: PathLease::default(),
         });
@@ -327,7 +339,8 @@ impl OperationCenter {
         )?;
         self.record(id).expect("new archive job").lease = lease;
         let (finished, terminal) = bounded(1);
-        let worker = self.job_worker(id, cancel, cx);
+        let control = explorer_core::transfer::control::ControlGate::new(cancel.core.clone());
+        let worker = self.job_worker(id, cancel, control, cx);
         self.pending.push_back(ArchiveCommand {
             id,
             finished,
@@ -527,6 +540,10 @@ impl OperationCenter {
             return false;
         };
         cancel.cancel();
+        if let Some(control) = &record.control {
+            control.cancel();
+        }
+        record.pause_requested = false;
         record.prompt.take();
         record.job.status = JobStatus::Cancelling;
         if let Some(index) = self.pending.iter().position(|command| command.id == id) {
@@ -563,10 +580,52 @@ impl OperationCenter {
         true
     }
 
+    pub fn pause(&mut self, id: JobId, cx: &mut Context<Self>) -> bool {
+        let Some(record) = self.record(id) else {
+            return false;
+        };
+        if !record.job.pausable {
+            return false;
+        }
+        let Some(control) = record.control.as_ref() else {
+            return false;
+        };
+        if !control.request_pause() {
+            return false;
+        }
+        record.pause_requested = true;
+        if record.job.status == JobStatus::Running {
+            record.job.status = JobStatus::Paused;
+        }
+        cx.notify();
+        true
+    }
+
+    pub fn resume(&mut self, id: JobId, cx: &mut Context<Self>) -> bool {
+        let Some(record) = self.record(id) else {
+            return false;
+        };
+        let Some(control) = record.control.as_ref() else {
+            return false;
+        };
+        if !control.resume() {
+            return false;
+        }
+        record.pause_requested = false;
+        if record.job.status == JobStatus::Paused {
+            record.job.status = JobStatus::Running;
+        }
+        cx.notify();
+        true
+    }
+
     fn cancel_workers(&mut self) {
         for record in &mut self.jobs {
             if let Some(cancel) = &record.cancel {
                 cancel.cancel();
+            }
+            if let Some(control) = &record.control {
+                control.cancel();
             }
         }
     }
@@ -622,14 +681,24 @@ impl OperationCenter {
         }
         let (_, sender) = record.prompt.take().expect("validated pending prompt");
         let sent = sender.try_send(response).is_ok();
-        record.job.status = JobStatus::Running;
+        record.job.status = if record.pause_requested {
+            JobStatus::Paused
+        } else {
+            JobStatus::Running
+        };
         cx.notify();
         sent
     }
 
-    fn job_worker(&self, id: JobId, cancel: CancelToken, cx: &mut Context<Self>) -> JobWorker {
+    fn job_worker(
+        &self,
+        id: JobId,
+        cancel: CancelToken,
+        control: explorer_core::transfer::control::ControlGate,
+        cx: &mut Context<Self>,
+    ) -> JobWorker {
         let (events, receiver) = bounded(1);
-        let worker = JobWorker::new(cancel, events);
+        let worker = JobWorker::new(cancel, control, events);
         let progress = worker.progress.clone();
         cx.spawn(async move |this, cx| {
             while let Ok(event) = receiver.recv().await {
@@ -683,7 +752,6 @@ struct ArchiveCommand {
 
 enum WorkerEvent {
     Progress,
-    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
     Prompt(PromptKind, Sender<PromptResponse>),
     #[cfg(windows)]
     Owner(Vec<WindowId>, Sender<Option<transfer::NativeOwner>>),
@@ -725,6 +793,7 @@ fn start_archive_worker() -> Result<Sender<ArchiveCommand>, String> {
 #[derive(Clone)]
 pub(crate) struct JobWorker {
     cancel: CancelToken,
+    control: explorer_core::transfer::control::ControlGate,
     progress: Arc<Mutex<WorkerProgress>>,
     issues: Arc<Mutex<JobIssues>>,
     events: Sender<WorkerEvent>,
@@ -738,9 +807,14 @@ struct WorkerProgress {
 }
 
 impl JobWorker {
-    fn new(cancel: CancelToken, events: Sender<WorkerEvent>) -> Self {
+    fn new(
+        cancel: CancelToken,
+        control: explorer_core::transfer::control::ControlGate,
+        events: Sender<WorkerEvent>,
+    ) -> Self {
         Self {
             cancel,
+            control,
             progress: Default::default(),
             issues: Default::default(),
             events,
@@ -749,6 +823,10 @@ impl JobWorker {
 
     pub fn is_cancelled(&self) -> bool {
         self.cancel.core.is_cancelled()
+    }
+
+    pub fn control_gate(&self) -> &explorer_core::transfer::control::ControlGate {
+        &self.control
     }
 
     pub fn report(&self, progress: JobProgress) {
@@ -778,7 +856,6 @@ impl JobWorker {
         }
     }
 
-    #[cfg_attr(not(windows), allow(dead_code))]
     pub fn issue(&self, issue: JobIssue) {
         self.issues
             .lock()
@@ -786,8 +863,7 @@ impl JobWorker {
             .add(issue);
     }
 
-    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
-    pub fn prompt(&mut self, kind: PromptKind) -> Option<PromptResponse> {
+    pub fn prompt(&self, kind: PromptKind) -> Option<PromptResponse> {
         if let Some(newest) = self.latest_progress() {
             let mut state = self.progress.lock().unwrap_or_else(|err| err.into_inner());
             state.mailbox = Some(newest);
@@ -811,7 +887,6 @@ impl JobWorker {
 struct CancelToken {
     core: explorer_core::CancelToken,
     signal: Sender<()>,
-    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
     cancelled: Receiver<()>,
 }
 
@@ -830,7 +905,6 @@ impl CancelToken {
         self.signal.close();
     }
 
-    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
     async fn until_cancelled<T>(&self, task: impl Future<Output = T>) -> Option<T> {
         use std::task::Poll;
         let mut task = std::pin::pin!(task);

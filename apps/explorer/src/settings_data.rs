@@ -22,6 +22,7 @@ pub struct Settings {
     pub high_refresh_rate: bool,
     pub smooth_scroll: bool,
     pub performance_overlay: bool,
+    pub use_legacy_os_io: bool,
     pub pinned_folders: Vec<PathBuf>,
 }
 impl Default for Settings {
@@ -37,6 +38,7 @@ impl Default for Settings {
             high_refresh_rate: true,
             smooth_scroll: true,
             performance_overlay: false,
+            use_legacy_os_io: false,
             pinned_folders: Vec::new(),
         }
     }
@@ -75,6 +77,7 @@ impl Settings {
                 "high_refresh_rate" => settings.high_refresh_rate = boolean()?,
                 "smooth_scroll" => settings.smooth_scroll = boolean()?,
                 "performance_overlay" => settings.performance_overlay = boolean()?,
+                "use_legacy_os_io" => settings.use_legacy_os_io = boolean()?,
                 // Version 1 files may contain the retired progress presentation options.
                 "file_transfer_engine" | "activity_display" => (),
                 "pin" => {
@@ -111,6 +114,7 @@ impl Settings {
             self.performance_overlay
         );
         text.push_str(&format!("restore_tabs={}\n", self.restore_tabs));
+        text.push_str(&format!("use_legacy_os_io={}\n", self.use_legacy_os_io));
         text.push_str(&format!("show_hidden={}\n", self.show_hidden));
         for path in &self.pinned_folders {
             text.push_str("pin=");
@@ -193,6 +197,22 @@ mod tests {
                 assert_eq!(Settings::decode(&saved).unwrap(), value);
             }
         }
+    }
+
+    #[test]
+    fn use_legacy_os_io_defaults_false_roundtrips_and_coexists_with_retired_keys() {
+        let missing = Settings::decode("version=1\ntheme=system\n").unwrap();
+        assert!(!missing.use_legacy_os_io);
+
+        let enabled = Settings::decode(
+            "version=1\nfile_transfer_engine=os_integrated\nuse_legacy_os_io=true\n",
+        )
+        .unwrap();
+        assert!(enabled.use_legacy_os_io);
+        let saved = enabled.encode();
+        assert!(saved.contains("use_legacy_os_io=true\n"));
+        assert!(!saved.contains("file_transfer_engine="));
+        assert_eq!(Settings::decode(&saved).unwrap(), enabled);
     }
 
     #[test]

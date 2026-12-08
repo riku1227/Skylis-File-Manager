@@ -25,11 +25,17 @@ type TransferWork = Box<dyn FnOnce(&mut JobWorker) -> TransferResult + Send>;
 
 pub(super) struct TransferCommand {
     pub(super) id: JobId,
+    plan: file_operations::OperationPlan,
     pub(super) result: Sender<TransferResult>,
     execute: TransferWork,
 }
 
 impl OperationCenter {
+    fn use_legacy_os_io(cx: &App) -> bool {
+        cx.try_global::<crate::settings::SharedPreferences>()
+            .is_some_and(|prefs| prefs.0.read(cx).value.use_legacy_os_io)
+    }
+
     pub fn transfer(
         &mut self,
         paths: Vec<PathBuf>,
@@ -39,13 +45,16 @@ impl OperationCenter {
         cx: &mut Context<Self>,
     ) -> Result<Receiver<TransferResult>, String> {
         file_operations::validate_arguments(&paths, &destination).map_err(|err| err.to_string())?;
+        let plan = file_operations::transfer_plan(Self::use_legacy_os_io(cx));
+        let backend = plan.backend;
         let lease = PathLease::transfer(kind.into(), &paths, Some(&destination));
-        self.submit_transfer(
+        self.submit_transfer_with_plan(
             kind.into(),
+            plan,
             lease,
             Some(destination.clone()),
             window.window_handle(),
-            move |worker| file_operations::transfer(&paths, &destination, kind, worker),
+            move |worker| file_operations::transfer(&paths, &destination, kind, backend, worker),
             cx,
         )
         .map(|(_, result)| result)
@@ -59,28 +68,50 @@ impl OperationCenter {
         cx: &mut Context<Self>,
     ) -> Result<Receiver<TransferResult>, String> {
         file_operations::validate_delete_arguments(&paths).map_err(|err| err.to_string())?;
-        if !file_operations::supports_delete(kind) {
-            return Err("このOSでは指定した削除方法に対応していません".into());
-        }
+        let Some(plan) = file_operations::delete_plan(kind, Self::use_legacy_os_io(cx)) else {
+            return Err("このOSまたは設定では指定した削除方法に対応していません".into());
+        };
+        let backend = plan.backend;
         let job = match kind {
             DeleteKind::Recycle => JobKind::Trash,
             DeleteKind::Permanent => JobKind::PermanentDelete,
         };
         let lease = PathLease::transfer(job, &paths, None);
-        self.submit_transfer(
+        self.submit_transfer_with_plan(
             job,
+            plan,
             lease,
             None,
             window.window_handle(),
-            move |worker| file_operations::delete(&paths, kind, worker),
+            move |worker| file_operations::delete(&paths, kind, backend, worker),
             cx,
         )
         .map(|(_, result)| result)
     }
 
+    #[cfg(test)]
     pub(super) fn submit_transfer(
         &mut self,
         kind: JobKind,
+        lease: PathLease,
+        destination: Option<PathBuf>,
+        origin: AnyWindowHandle,
+        execute: impl FnOnce(&mut JobWorker) -> TransferResult + Send + 'static,
+        cx: &mut Context<Self>,
+    ) -> Result<(JobId, Receiver<TransferResult>), String> {
+        let plan = file_operations::OperationPlan {
+            backend: JobBackend::OsDelegated,
+            cancellable: cfg!(not(target_os = "macos")) || kind == JobKind::Trash,
+            pausable: false,
+        };
+        self.submit_transfer_with_plan(kind, plan, lease, destination, origin, execute, cx)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn submit_transfer_with_plan(
+        &mut self,
+        kind: JobKind,
+        plan: file_operations::OperationPlan,
         lease: PathLease,
         destination: Option<PathBuf>,
         origin: AnyWindowHandle,
@@ -92,16 +123,19 @@ impl OperationCenter {
         }
         let id = self.insert(
             kind,
-            JobBackend::OsDelegated,
+            plan.backend,
             destination,
             origin,
             Some(CancelToken::new()),
             cx,
         )?;
-        self.record(id).expect("new transfer job").lease = lease;
+        let record = self.record(id).expect("new transfer job");
+        record.lease = lease;
+        record.job.pausable = plan.pausable;
         let (result, receiver) = bounded(1);
         self.transfer_pending.push_back(TransferCommand {
             id,
+            plan,
             result,
             execute: Box::new(execute),
         });
@@ -122,34 +156,44 @@ impl OperationCenter {
                 return;
             }
             let TransferCommand {
-                result, execute, ..
+                plan,
+                result,
+                execute,
+                ..
             } = self
                 .transfer_pending
                 .pop_front()
                 .expect("ready transfer job");
             let record = self.record(id).expect("queued transfer");
-            let cancellable =
-                cfg!(windows) || (cfg!(target_os = "macos") && record.job.kind == JobKind::Trash);
+            let cancellable = plan.cancellable;
             let cancel = record
                 .cancel
                 .as_ref()
                 .expect("queued transfers are cancellable")
                 .clone();
+            let control = explorer_core::transfer::control::ControlGate::new(cancel.core.clone());
             if !cancellable {
                 record.cancel = None;
             }
+            record.control = Some(control.clone());
             record.job.cancellable = cancellable;
+            record.job.pausable = plan.pausable;
             record.job.status = JobStatus::Running;
 
             let (finished, terminal) = bounded(1);
-            let mut worker = self.job_worker(id, cancel, cx);
+            let mut worker = self.job_worker(id, cancel, control, cx);
             match std::thread::Builder::new()
                 .name("file-operations".into())
                 .spawn(move || {
                     let outcome = if worker.is_cancelled() {
                         Ok(TransferOutcome::Aborted)
                     } else {
-                        execute(&mut worker)
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            execute(&mut worker)
+                        }))
+                        .unwrap_or_else(|_| {
+                            Err("ファイル操作のワーカーで予期しないエラーが発生しました。元と保存先を確認してください".into())
+                        })
                     };
                     let progress = worker.latest_progress();
                     let issues = std::mem::take(
@@ -200,6 +244,8 @@ impl OperationCenter {
     ) {
         if let Some(mut record) = self.take_record(id) {
             record.cancel.take();
+            record.control.take();
+            record.pause_requested = false;
             record.prompt.take();
             record.lease = PathLease::default();
             if let Some(progress) = progress {
