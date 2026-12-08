@@ -1,4 +1,4 @@
-//! Lock-free transfer progress accounting with pause-excluded EWMA throughput.
+//! Lock-free transfer progress accounting with pause- and prompt-excluded EWMA throughput.
 
 use std::sync::{
     Mutex,
@@ -29,6 +29,7 @@ pub struct ProgressSnapshot {
 }
 
 struct SpeedState {
+    io_started: bool,
     last_active: Duration,
     last_actual_bytes: u64,
     ewma_bps: Option<f64>,
@@ -64,6 +65,7 @@ impl ProgressTracker {
             hydrating_cloud: AtomicBool::new(false),
             current_item: Mutex::new(None),
             speed: Mutex::new(SpeedState {
+                io_started: false,
                 last_active: Duration::ZERO,
                 last_actual_bytes: 0,
                 ewma_bps: None,
@@ -76,6 +78,14 @@ impl ProgressTracker {
         self.bytes_total.store(bytes, Ordering::Release);
         self.items_total_known.store(known, Ordering::Release);
         self.bytes_total_known.store(known, Ordering::Release);
+    }
+
+    /// Sets known item totals while keeping byte totals `Unknown` (e.g. for permanent deletion).
+    pub fn set_item_totals_only(&self, items: u64, known: bool) {
+        self.items_total.store(items, Ordering::Release);
+        self.items_total_known.store(known, Ordering::Release);
+        self.bytes_total.store(0, Ordering::Release);
+        self.bytes_total_known.store(false, Ordering::Release);
     }
 
     pub fn add_discovered(&self, items: u64, bytes: u64) {
@@ -151,6 +161,14 @@ impl ProgressTracker {
 
         let bytes_per_sec = {
             let mut speed = self.speed.lock().unwrap_or_else(|e| e.into_inner());
+            if !speed.io_started {
+                if actual_bytes_transferred == 0 {
+                    // Advance baseline while prescanning/skipping so prescan time never distorts speed.
+                    speed.last_active = active_elapsed;
+                } else {
+                    speed.io_started = true;
+                }
+            }
             let dt = active_elapsed.saturating_sub(speed.last_active);
             let db = actual_bytes_transferred.saturating_sub(speed.last_actual_bytes);
             if dt >= Duration::from_millis(100) && db > 0 {
@@ -165,7 +183,6 @@ impl ProgressTracker {
                 speed.last_active = active_elapsed;
                 speed.last_actual_bytes = actual_bytes_transferred;
             } else if dt >= Duration::from_secs(1) && db == 0 && speed.ewma_bps.is_some() {
-                // Decay EWMA smoothly toward 0 when transfer stalls.
                 let dt_secs = dt.as_secs_f64();
                 let decay = (-dt_secs / EWMA_TAU_SECS).exp();
                 let decayed = speed.ewma_bps.unwrap_or(0.0) * decay;

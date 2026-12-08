@@ -363,8 +363,14 @@ pub(crate) enum PermanentDeleteReason {
     RecycleUnavailable,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ConflictKind {
+    FileOverwrite,
+    DirectoryMerge,
+    TypeMismatch,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[allow(dead_code)] // Other prompt kinds are for later backends.
 pub(crate) enum PromptKind {
     ConfirmPermanentDelete {
         representative: PathBuf,
@@ -375,6 +381,7 @@ pub(crate) enum PromptKind {
     FileConflict {
         source: PathBuf,
         destination: PathBuf,
+        conflict: ConflictKind,
         allow_replace: bool,
         allow_apply_to_all: bool,
     },

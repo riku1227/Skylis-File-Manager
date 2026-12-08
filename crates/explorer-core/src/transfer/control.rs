@@ -53,6 +53,22 @@ struct ClockState {
     started_at: Instant,
     paused_since: Option<Instant>,
     paused_total: Duration,
+    prompt_wait_since: Option<Instant>,
+    prompt_wait_total: Duration,
+}
+
+/// RAII guard that excludes user-prompt wait time from active throughput elapsed time.
+pub struct PromptWaitGuard<'a> {
+    gate: &'a ControlGate,
+}
+
+impl Drop for PromptWaitGuard<'_> {
+    fn drop(&mut self) {
+        let mut clock = self.gate.inner.mu.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(since) = clock.prompt_wait_since.take() {
+            clock.prompt_wait_total = clock.prompt_wait_total.saturating_add(since.elapsed());
+        }
+    }
 }
 
 impl ControlGate {
@@ -70,6 +86,8 @@ impl ControlGate {
                     started_at: Instant::now(),
                     paused_since: None,
                     paused_total: Duration::ZERO,
+                    prompt_wait_since: None,
+                    prompt_wait_total: Duration::ZERO,
                 }),
                 cv: Condvar::new(),
             }),
@@ -99,9 +117,18 @@ impl ControlGate {
         )
     }
 
+    /// Marks the beginning of a blocking user-prompt wait so the idle time is excluded
+    /// from throughput and ETA calculations.
+    pub fn enter_prompt_wait(&self) -> PromptWaitGuard<'_> {
+        let mut clock = self.inner.mu.lock().unwrap_or_else(|e| e.into_inner());
+        if clock.prompt_wait_since.is_none() {
+            clock.prompt_wait_since = Some(Instant::now());
+        }
+        PromptWaitGuard { gate: self }
+    }
+
     /// Requests the worker to pause at the next safe point.
-    /// Does not start `paused_since` until the worker actually reaches the safe point
-    /// (preventing artificial speed spikes from in-flight I/O).
+    /// Does not start `paused_since` until the worker actually reaches the safe point.
     pub fn request_pause(&self) -> bool {
         let _clock = self.inner.mu.lock().unwrap_or_else(|e| e.into_inner());
         if self.is_cancelled() {
@@ -146,7 +173,7 @@ impl ControlGate {
         self.inner.cv.notify_all();
     }
 
-    /// Safe-point check called by workers between files and I/O chunks.
+    /// Safe-point check called by workers between files, prompts, publish steps, and I/O chunks.
     ///
     /// - Returns `false` if cancelled (never blocks).
     /// - Blocks while paused (transitioning `PauseRequested` -> `Paused`) until resumed or cancelled.
@@ -194,7 +221,7 @@ impl ControlGate {
         }
     }
 
-    /// Returns elapsed active (non-paused) duration since gate creation.
+    /// Returns elapsed active duration excluding both paused windows and user-prompt waits.
     pub fn active_elapsed(&self) -> Duration {
         let clock = self.inner.mu.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
@@ -202,6 +229,14 @@ impl ControlGate {
         let current_pause = clock
             .paused_since
             .map_or(Duration::ZERO, |since| now.saturating_duration_since(since));
-        total.saturating_sub(clock.paused_total.saturating_add(current_pause))
+        let current_prompt = clock
+            .prompt_wait_since
+            .map_or(Duration::ZERO, |since| now.saturating_duration_since(since));
+        let excluded = clock
+            .paused_total
+            .saturating_add(current_pause)
+            .saturating_add(clock.prompt_wait_total)
+            .saturating_add(current_prompt);
+        total.saturating_sub(excluded)
     }
 }

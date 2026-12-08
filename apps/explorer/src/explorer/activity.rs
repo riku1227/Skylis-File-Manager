@@ -2,9 +2,9 @@ use super::*;
 use crate::{
     motion::{self, Presence},
     operation_center::{
-        self, JobBackend, JobKind, JobSnapshot, JobStatus, OperationCenter, PermanentDeleteReason,
-        ProgressMeasure, PromptAction, PromptId, PromptKind, PromptRequest, PromptResponse,
-        TotalState,
+        self, ConflictKind, JobBackend, JobKind, JobSnapshot, JobStatus, OperationCenter,
+        PermanentDeleteReason, ProgressMeasure, PromptAction, PromptId, PromptKind, PromptRequest,
+        PromptResponse, TotalState,
     },
 };
 use gpui::{
@@ -663,15 +663,30 @@ impl Explorer {
             PromptKind::FileConflict {
                 source,
                 destination,
+                conflict,
                 ..
-            } => (
-                "同じ名前の項目があります",
-                format!(
-                    "転送元  {}\n保存先  {}",
-                    source.display(),
-                    destination.display()
-                ),
-            ),
+            } => {
+                let title = match conflict {
+                    ConflictKind::FileOverwrite => "同じ名前の項目があります",
+                    ConflictKind::DirectoryMerge => "同じ名前のフォルダーがあります",
+                    ConflictKind::TypeMismatch => "種類が異なる同名項目があります",
+                };
+                let extra = match conflict {
+                    ConflictKind::DirectoryMerge => {
+                        "\n統合すると既存のフォルダー属性を保ったまま中身をコピー・移動します"
+                    }
+                    ConflictKind::TypeMismatch => "\nファイルとフォルダーは上書き置換できません",
+                    ConflictKind::FileOverwrite => "",
+                };
+                (
+                    title,
+                    format!(
+                        "転送元  {}\n保存先  {}{extra}",
+                        source.display(),
+                        destination.display()
+                    ),
+                )
+            }
             PromptKind::ItemError { item, message } => (
                 "操作を続けられません",
                 format!("{}\n{message}", item.display()),
@@ -725,7 +740,13 @@ impl Explorer {
                                 PromptAction::Cancel => "中止",
                                 PromptAction::Confirm => "完全に削除する",
                                 PromptAction::Skip => "スキップ",
-                                PromptAction::Replace => "置換",
+                                PromptAction::Replace => match &sheet.request.kind {
+                                    PromptKind::FileConflict {
+                                        conflict: ConflictKind::DirectoryMerge,
+                                        ..
+                                    } => "統合",
+                                    _ => "置換",
+                                },
                                 PromptAction::KeepBoth => "両方残す",
                                 PromptAction::Retry => "再試行",
                             };
@@ -1196,7 +1217,7 @@ impl ActivityList {
                 bytes_per_sec,
                 eta_seconds,
                 ..
-            } => {
+            } if total > 0 => {
                 let mut text = format!(
                     "{} / {}",
                     explorer_core::format::size(bytes_done),

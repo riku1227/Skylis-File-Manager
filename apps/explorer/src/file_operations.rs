@@ -1,7 +1,7 @@
 //! Native file operations. OperationCenter admits jobs and calls these adapters on workers.
 use crate::operation_center::{
-    JobBackend, JobIssue, JobProgress, JobWorker, ProgressMeasure, PromptAction, PromptKind,
-    TotalState,
+    ConflictKind, JobBackend, JobIssue, JobProgress, JobWorker, ProgressMeasure, PromptAction,
+    PromptKind, TotalState,
 };
 use anyhow::Context as _;
 use std::path::{Path, PathBuf};
@@ -380,7 +380,8 @@ pub(crate) fn transfer(
     worker: &mut JobWorker,
 ) -> TransferResult {
     (|| {
-        let prepared = prepare(paths, destination)?;
+        let allow_same_location = backend == JobBackend::Builtin && kind == TransferKind::Copy;
+        let prepared = prepare_with_options(paths, destination, allow_same_location)?;
         if worker.is_cancelled() {
             return Ok(TransferOutcome::Aborted);
         }
@@ -488,12 +489,23 @@ impl explorer_core::transfer::TransferObserver for WorkerTransferObserver<'_> {
             TransferPrompt::FileConflict {
                 source,
                 destination,
+                scope,
                 allow_replace,
                 allow_apply_to_all,
-                ..
             } => PromptKind::FileConflict {
                 source,
                 destination,
+                conflict: match scope {
+                    explorer_core::transfer::conflict::ConflictScope::FileOverwrite => {
+                        ConflictKind::FileOverwrite
+                    }
+                    explorer_core::transfer::conflict::ConflictScope::DirectoryMerge => {
+                        ConflictKind::DirectoryMerge
+                    }
+                    explorer_core::transfer::conflict::ConflictScope::TypeMismatch => {
+                        ConflictKind::TypeMismatch
+                    }
+                },
                 allow_replace,
                 allow_apply_to_all,
             },
@@ -592,7 +604,16 @@ pub(crate) fn validate_arguments(paths: &[PathBuf], destination: &Path) -> anyho
 }
 
 /// Filesystem resolution is intentionally performed only on the transfer worker.
+#[cfg(test)]
 fn prepare(paths: &[PathBuf], destination: &Path) -> anyhow::Result<Prepared> {
+    prepare_with_options(paths, destination, false)
+}
+
+fn prepare_with_options(
+    paths: &[PathBuf],
+    destination: &Path,
+    allow_same_location: bool,
+) -> anyhow::Result<Prepared> {
     validate_arguments(paths, destination)?;
     let target = destination
         .canonicalize()
@@ -624,21 +645,23 @@ fn prepare(paths: &[PathBuf], destination: &Path) -> anyhow::Result<Prepared> {
             "フォルダー自身やその内部へコピー・移動できません: {}",
             path.display()
         );
-        let existing_path = target.join(name);
-        if link {
-            if std::fs::symlink_metadata(&existing_path).is_ok() {
+        if !allow_same_location {
+            let existing_path = target.join(name);
+            if link {
+                if std::fs::symlink_metadata(&existing_path).is_ok() {
+                    anyhow::ensure!(
+                        existing_path != resolved,
+                        "同じ場所へコピー・移動することはできません: {}",
+                        path.display()
+                    );
+                }
+            } else if let Ok(existing) = existing_path.canonicalize() {
                 anyhow::ensure!(
-                    existing_path != resolved,
+                    existing != resolved,
                     "同じ場所へコピー・移動することはできません: {}",
                     path.display()
                 );
             }
-        } else if let Ok(existing) = existing_path.canonicalize() {
-            anyhow::ensure!(
-                existing != resolved,
-                "同じ場所へコピー・移動することはできません: {}",
-                path.display()
-            );
         }
         if seen.insert(path.as_path()) {
             sources.push((path.clone(), resolved, is_dir, link));

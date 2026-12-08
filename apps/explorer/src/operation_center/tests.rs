@@ -1023,10 +1023,16 @@ fn pause_requested_during_prompt_is_preserved_after_respond(cx: &mut gpui::TestA
         .unwrap();
 
     let _ = started_rx.recv_blocking();
-    cx.run_until_parked();
-    let prompt = center
-        .read_with(cx, |center, _| center.prompt_for(window.into()))
-        .expect("prompt should be active");
+    let mut prompt = None;
+    for _ in 0..200 {
+        cx.run_until_parked();
+        prompt = center.read_with(cx, |center, _| center.prompt_for(window.into()));
+        if prompt.is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let prompt = prompt.expect("prompt should be active");
     assert!(center.update(cx, |center, cx| center.pause(id, cx)));
     assert!(center.update(cx, |center, cx| {
         center.respond(
@@ -1092,11 +1098,17 @@ fn prompt_arriving_while_paused_still_presents_and_returns_to_paused_after_respo
     let _ = ready_rx.recv_blocking();
     assert!(center.update(cx, |center, cx| center.pause(id, cx)));
     let _ = send_prompt_tx.try_send(());
-    cx.run_until_parked();
 
-    let prompt = center
-        .read_with(cx, |center, _| center.prompt_for(window.into()))
-        .expect("prompt arriving while Paused must not be dropped");
+    let mut prompt = None;
+    for _ in 0..200 {
+        cx.run_until_parked();
+        prompt = center.read_with(cx, |center, _| center.prompt_for(window.into()));
+        if prompt.is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let prompt = prompt.expect("prompt arriving while Paused must not be dropped");
     assert!(center.update(cx, |center, cx| {
         center.respond(
             PromptResponse {

@@ -15,6 +15,13 @@ use std::time::{Duration, Instant, SystemTime};
 /// Chunk size for streaming copies (1 MiB, aligned to both 4 KiB and 16 KiB pages).
 pub const STREAM_CHUNK_BYTES: usize = 1024 * 1024;
 
+/// Maximum open-FD recursion depth for Unix FD-based recursive deletion
+/// (stays safely under macOS default `RLIMIT_NOFILE = 256`).
+#[cfg(target_os = "macos")]
+pub const MAX_DELETE_FD_DEPTH: usize = 128;
+#[cfg(all(unix, not(target_os = "macos")))]
+pub const MAX_DELETE_FD_DEPTH: usize = 256;
+
 /// Fingerprint used to verify that a source entry was not replaced or modified
 /// before removing it at the end of a cross-volume Move, and to detect same-entity transfers.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -36,7 +43,7 @@ pub struct FileIdentity {
 
 impl FileIdentity {
     pub fn from_path(path: &Path, meta: &Metadata) -> Option<Self> {
-        let is_symlink = meta.file_type().is_symlink();
+        let is_symlink = is_link(path, meta).unwrap_or_else(|_| meta.file_type().is_symlink());
         let link_target = if is_symlink {
             fs::read_link(path).ok()
         } else {
@@ -151,6 +158,81 @@ pub fn is_cloud_placeholder(meta: &Metadata) -> bool {
     }
 }
 
+/// Returns `true` if `path` is a mounted volume root or bind-mount boundary (e.g. `/Volumes/USB`).
+pub fn is_mount_point(path: &Path) -> bool {
+    let Some(parent) = path.parent() else {
+        return true;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let (Ok(meta), Ok(parent_meta)) =
+            (fs::symlink_metadata(path), fs::symlink_metadata(parent))
+        else {
+            return false;
+        };
+        if meta.file_type().is_symlink() {
+            return false;
+        }
+        if meta.dev() != parent_meta.dev() {
+            return true;
+        }
+        #[cfg(target_os = "linux")]
+        if let (Some(m1), Some(m2)) = (linux_mount_id(path), linux_mount_id(parent))
+            && m1 != m2
+        {
+            return true;
+        }
+        false
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = parent;
+        false
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_mount_id(path: &Path) -> Option<u64> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let cpath = CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut stx: libc::statx = unsafe { std::mem::zeroed() };
+    let rc = unsafe {
+        libc::statx(
+            libc::AT_FDCWD,
+            cpath.as_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW | libc::AT_NO_AUTOMOUNT,
+            libc::STATX_MNT_ID,
+            &mut stx,
+        )
+    };
+    if rc == 0 && (stx.stx_mask & libc::STATX_MNT_ID) != 0 {
+        Some(stx.stx_mnt_id)
+    } else {
+        None
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_fd_mount_id(fd: libc::c_int) -> Option<u64> {
+    let mut stx: libc::statx = unsafe { std::mem::zeroed() };
+    let rc = unsafe {
+        libc::statx(
+            fd,
+            c"".as_ptr(),
+            libc::AT_EMPTY_PATH | libc::AT_NO_AUTOMOUNT,
+            libc::STATX_MNT_ID,
+            &mut stx,
+        )
+    };
+    if rc == 0 && (stx.stx_mask & libc::STATX_MNT_ID) != 0 {
+        Some(stx.stx_mnt_id)
+    } else {
+        None
+    }
+}
+
 /// Exclusive atomic rename that NEVER overwrites an existing destination.
 /// Returns `ErrorKind::AlreadyExists` if `destination` already exists.
 pub fn rename_exclusive(source: &Path, destination: &Path) -> io::Result<()> {
@@ -203,7 +285,16 @@ pub fn rename_exclusive(source: &Path, destination: &Path) -> io::Result<()> {
         };
         if rc != 0 {
             let err = io::Error::last_os_error();
-            if matches!(err.raw_os_error(), Some(libc::ENOSYS | libc::EOPNOTSUPP)) {
+            let raw = err.raw_os_error();
+            if matches!(raw, Some(libc::ENOSYS | libc::EOPNOTSUPP)) {
+                return unix_exclusive_rename_fallback(source, destination);
+            }
+            // Linux vfat/exfat/cifs/fuse frequently return EINVAL for RENAME_NOREPLACE.
+            // Only fall back when source exists and destination is not a descendant of source.
+            if raw == Some(libc::EINVAL)
+                && fs::symlink_metadata(source).is_ok()
+                && !destination.starts_with(source)
+            {
                 return unix_exclusive_rename_fallback(source, destination);
             }
             return Err(err);
@@ -224,7 +315,6 @@ pub fn rename_exclusive(source: &Path, destination: &Path) -> io::Result<()> {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn unix_exclusive_rename_fallback(source: &Path, destination: &Path) -> io::Result<()> {
-    // Fallback strictly for filesystems that return ENOSYS/EOPNOTSUPP (e.g. FAT32/exFAT/FUSE).
     if fs::symlink_metadata(destination).is_ok() {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
@@ -234,7 +324,6 @@ fn unix_exclusive_rename_fallback(source: &Path, destination: &Path) -> io::Resu
     match fs::hard_link(source, destination) {
         Ok(()) => {
             if let Err(err) = fs::remove_file(source) {
-                // Roll back the new link to avoid silently leaving duplicate hard links.
                 let _ = fs::remove_file(destination);
                 return Err(err);
             }
@@ -243,8 +332,13 @@ fn unix_exclusive_rename_fallback(source: &Path, destination: &Path) -> io::Resu
         Err(err) if err.kind() == io::ErrorKind::AlreadyExists || is_cross_device_error(&err) => {
             Err(err)
         }
-        Err(_) => {
-            // Hard links unsupported (e.g. FAT32/exFAT/directory): re-check and rename.
+        Err(err)
+            if matches!(
+                err.raw_os_error(),
+                Some(libc::EPERM | libc::EOPNOTSUPP | libc::ENOSYS | libc::EINVAL)
+            ) =>
+        {
+            // Filesystems like FAT32/exFAT/SMB lack both RENAME_NOREPLACE and hard links.
             if fs::symlink_metadata(destination).is_ok() {
                 return Err(io::Error::new(
                     io::ErrorKind::AlreadyExists,
@@ -253,6 +347,7 @@ fn unix_exclusive_rename_fallback(source: &Path, destination: &Path) -> io::Resu
             }
             fs::rename(source, destination)
         }
+        Err(err) => Err(err),
     }
 }
 
@@ -271,6 +366,8 @@ pub fn rename_replace_approved(source: &Path, destination: &Path) -> io::Result<
     }
     #[cfg(not(windows))]
     {
+        #[cfg(target_os = "macos")]
+        macos_clear_immutable_flags_no_follow(destination);
         fs::rename(source, destination)
     }
 }
@@ -293,17 +390,23 @@ pub fn is_cross_device_error(err: &io::Error) -> bool {
 }
 
 /// Copies a symlink itself (not its target) to `destination` without following it.
+/// On Windows, NTFS junctions (`IO_REPARSE_TAG_MOUNT_POINT`) are explicitly rejected
+/// rather than silently converted into symlinks or failing with privilege errors.
 pub fn copy_symlink(source: &Path, destination: &Path) -> io::Result<()> {
-    let target = fs::read_link(source)?;
-    #[cfg(unix)]
-    {
-        std::os::unix::fs::symlink(&target, destination)
-    }
     #[cfg(windows)]
     {
+        const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
+        if let Ok(tag) = windows_reparse_tag(source)
+            && tag == IO_REPARSE_TAG_MOUNT_POINT
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "NTFSジャンクションの複製には対応していません",
+            ));
+        }
         use std::os::windows::fs::MetadataExt;
         use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY;
-        // Inspect the symlink itself so dangling directory symlinks are preserved accurately.
+        let target = fs::read_link(source)?;
         let is_dir_link = fs::symlink_metadata(source)
             .is_ok_and(|m| m.file_attributes() & FILE_ATTRIBUTE_DIRECTORY != 0);
         if is_dir_link {
@@ -312,9 +415,14 @@ pub fn copy_symlink(source: &Path, destination: &Path) -> io::Result<()> {
             std::os::windows::fs::symlink_file(&target, destination)
         }
     }
+    #[cfg(unix)]
+    {
+        let target = fs::read_link(source)?;
+        std::os::unix::fs::symlink(&target, destination)
+    }
     #[cfg(not(any(unix, windows)))]
     {
-        let _ = (target, destination);
+        let _ = (source, destination);
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "symlink copy unsupported on this platform",
@@ -323,7 +431,7 @@ pub fn copy_symlink(source: &Path, destination: &Path) -> io::Result<()> {
 }
 
 /// Attempts an APFS Copy-on-Write clone to a non-existent `staging_path` on macOS.
-/// Returns `Ok(true)` if cloned, `Ok(false)` if unsupported / cross-volume (caller should fall back).
+/// Clears `UF_IMMUTABLE | UF_APPEND` on the cloned staging file so subsequent rename/publish succeeds.
 #[cfg(target_os = "macos")]
 pub fn try_apfs_clone(source: &Path, staging_path: &Path) -> io::Result<bool> {
     use std::ffi::CString;
@@ -352,6 +460,8 @@ pub fn try_apfs_clone(source: &Path, staging_path: &Path) -> io::Result<bool> {
         )
     };
     if rc == 0 {
+        // Clear immutable/append flags on staging so rename(2) does not fail with EPERM.
+        macos_clear_immutable_flags_no_follow(staging_path);
         return Ok(true);
     }
     let err = io::Error::last_os_error();
@@ -361,17 +471,16 @@ pub fn try_apfs_clone(source: &Path, staging_path: &Path) -> io::Result<bool> {
     }
 }
 
-/// Copies regular file data from `source` to a new file at `staging_path`.
+/// Copies regular file data from `source` to a new file at `guard.path()`, arming `guard`
+/// ONLY after exclusive creation succeeds so `Drop` can never delete a pre-existing file.
 ///
-/// - On Windows: uses `CopyFile2` (creating `staging_path` exclusively via `COPY_FILE_FAIL_IF_EXISTS`,
-///   preserving ADS, and checking `ControlGate` in the progress callback).
-/// - On macOS: tries APFS `clonefile` first; on cross-volume / non-APFS falls back to streaming copy
-///   and delegates metadata (xattr / ACL / Finder flags) to `fcopyfile(..., COPYFILE_METADATA)`.
-/// - On Linux/other Unix: streaming copy with pause/cancel checks and preserves permissions/timestamps.
+/// When `durable_sync` is `true` (e.g. cross-volume Move), flushes and syncs data to storage
+/// before returning so the source is never deleted before the destination is durable.
 pub fn copy_regular_file_to_staging(
     source: &Path,
-    staging_path: &Path,
+    guard: &mut StagingGuard,
     source_meta: &Metadata,
+    durable_sync: bool,
     gate: &ControlGate,
     progress: &ProgressTracker,
     on_progress: &mut dyn FnMut(),
@@ -384,8 +493,9 @@ pub fn copy_regular_file_to_staging(
     {
         windows_copy_file2(
             source,
-            staging_path,
+            guard,
             source_meta.len(),
+            durable_sync,
             gate,
             progress,
             on_progress,
@@ -395,15 +505,17 @@ pub fn copy_regular_file_to_staging(
 
     #[cfg(target_os = "macos")]
     {
-        if try_apfs_clone(source, staging_path)? {
+        if try_apfs_clone(source, guard.path())? {
+            guard.arm();
             progress.record_logical_bytes(source_meta.len());
             on_progress();
             return Ok(true);
         }
         streaming_copy_to_staging(
             source,
-            staging_path,
+            guard,
             source_meta,
+            durable_sync,
             gate,
             progress,
             on_progress,
@@ -415,8 +527,9 @@ pub fn copy_regular_file_to_staging(
     {
         streaming_copy_to_staging(
             source,
-            staging_path,
+            guard,
             source_meta,
+            durable_sync,
             gate,
             progress,
             on_progress,
@@ -428,8 +541,9 @@ pub fn copy_regular_file_to_staging(
 #[cfg(not(windows))]
 fn streaming_copy_to_staging(
     source: &Path,
-    staging_path: &Path,
+    guard: &mut StagingGuard,
     source_meta: &Metadata,
+    durable_sync: bool,
     gate: &ControlGate,
     progress: &ProgressTracker,
     on_progress: &mut dyn FnMut(),
@@ -448,9 +562,12 @@ fn streaming_copy_to_staging(
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        dst_opts.custom_flags(libc::O_NOFOLLOW);
+        // Restrict staging file to owner-only while copying/paused so private files never leak.
+        dst_opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
     }
-    let mut writer = dst_opts.open(staging_path)?;
+    let mut writer = dst_opts.open(guard.path())?;
+    // Exclusive creation succeeded; we now own this staging file.
+    guard.arm();
 
     let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
     let mut last_emit = Instant::now();
@@ -490,15 +607,18 @@ fn streaming_copy_to_staging(
         }
     }
 
-    // Flush data BEFORE restoring timestamps and restrictive permissions.
+    // Flush data BEFORE restoring metadata and restrictive permissions.
     writer.flush()?;
 
-    // On macOS, best-effort copy xattrs/ACLs/Finder metadata via fcopyfile(COPYFILE_METADATA).
+    // On macOS, copy ACL + STAT + XATTR via fcopyfile(COPYFILE_METADATA), then clear
+    // UF_IMMUTABLE | UF_APPEND on the staging FD so rename(2) cannot fail with EPERM.
     #[cfg(target_os = "macos")]
     {
         use std::os::fd::AsRawFd;
-        const COPYFILE_XATTR: u32 = 1 << 2;
+        const COPYFILE_ACL: u32 = 1 << 0;
         const COPYFILE_STAT: u32 = 1 << 1;
+        const COPYFILE_XATTR: u32 = 1 << 2;
+        const COPYFILE_METADATA: u32 = COPYFILE_ACL | COPYFILE_STAT | COPYFILE_XATTR;
         unsafe extern "C" {
             fn fcopyfile(
                 from: libc::c_int,
@@ -507,14 +627,25 @@ fn streaming_copy_to_staging(
                 flags: u32,
             ) -> libc::c_int;
         }
-        let _ = unsafe {
+        let rc = unsafe {
             fcopyfile(
                 reader.as_raw_fd(),
                 writer.as_raw_fd(),
                 std::ptr::null_mut(),
-                COPYFILE_XATTR | COPYFILE_STAT,
+                COPYFILE_METADATA,
             )
         };
+        if rc != 0 {
+            let err = io::Error::last_os_error();
+            // Non-APFS targets (exFAT/SMB) may reject ACL/xattr; ignore ENOTSUP/EPERM/EINVAL.
+            if !matches!(
+                err.raw_os_error(),
+                Some(libc::ENOTSUP | libc::EPERM | libc::EINVAL | libc::EACCES)
+            ) {
+                return Err(err);
+            }
+        }
+        macos_clear_immutable_flags_fd(writer.as_raw_fd());
     }
 
     if let Ok(modified) = source_meta.modified() {
@@ -528,7 +659,25 @@ fn streaming_copy_to_staging(
         let _ = writer.set_permissions(fs::Permissions::from_mode(mode));
     }
 
+    if durable_sync {
+        writer.sync_all()?;
+    }
+
     Ok(())
+}
+
+/// Syncs a parent directory on Unix after an atomic rename during cross-volume Move.
+pub fn sync_parent_dir(dir: &Path) {
+    #[cfg(unix)]
+    {
+        if let Ok(f) = fs::File::open(dir) {
+            let _ = f.sync_all();
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+    }
 }
 
 /// Restores directory mtime and safe attributes ONLY for directories newly created
@@ -600,20 +749,24 @@ fn set_path_mtime_unix(path: &Path, modified: SystemTime) -> io::Result<()> {
     Ok(())
 }
 
-/// Removes a file or symlink without ever modifying symlink targets.
+/// Removes a file or symlink/junction without ever modifying symlink targets.
 pub fn remove_file_or_link(path: &Path) -> io::Result<()> {
     #[cfg(windows)]
     {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY;
         windows_clear_readonly_attr(path);
+        // Check FILE_ATTRIBUTE_DIRECTORY directly so directory symlinks and junctions
+        // are always removed via remove_dir (Metadata::is_dir returns false for symlinks).
         if let Ok(meta) = fs::symlink_metadata(path)
-            && meta.is_dir()
+            && (meta.file_attributes() & FILE_ATTRIBUTE_DIRECTORY) != 0
         {
             return fs::remove_dir(path);
         }
     }
     #[cfg(target_os = "macos")]
     {
-        macos_clear_immutable_no_follow(path);
+        macos_clear_immutable_flags_no_follow(path);
     }
     fs::remove_file(path)
 }
@@ -626,24 +779,39 @@ pub fn remove_empty_dir(path: &Path) -> io::Result<()> {
     }
     #[cfg(target_os = "macos")]
     {
-        macos_clear_immutable_no_follow(path);
+        macos_clear_immutable_flags_no_follow(path);
     }
     fs::remove_dir(path)
 }
 
 #[cfg(target_os = "macos")]
-fn macos_clear_immutable_no_follow(path: &Path) {
+fn macos_clear_immutable_flags_no_follow(path: &Path) {
     use std::ffi::CString;
     use std::os::macos::fs::MetadataExt;
     use std::os::unix::ffi::OsStrExt;
     const UF_IMMUTABLE: u32 = 0x0000_0002;
+    const UF_APPEND: u32 = 0x0000_0004;
+    const LOCK_MASK: u32 = UF_IMMUTABLE | UF_APPEND;
     if let Ok(meta) = fs::symlink_metadata(path)
         && !meta.file_type().is_symlink()
-        && meta.st_flags() & UF_IMMUTABLE != 0
+        && meta.st_flags() & LOCK_MASK != 0
         && let Ok(cpath) = CString::new(path.as_os_str().as_bytes())
     {
         unsafe {
-            libc::chflags(cpath.as_ptr(), meta.st_flags() & !UF_IMMUTABLE);
+            libc::chflags(cpath.as_ptr(), meta.st_flags() & !LOCK_MASK);
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_clear_immutable_flags_fd(fd: libc::c_int) {
+    const UF_IMMUTABLE: u32 = 0x0000_0002;
+    const UF_APPEND: u32 = 0x0000_0004;
+    const LOCK_MASK: u32 = UF_IMMUTABLE | UF_APPEND;
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(fd, &mut st) } == 0 && (st.st_flags & LOCK_MASK) != 0 {
+        unsafe {
+            libc::fchflags(fd, st.st_flags & !LOCK_MASK);
         }
     }
 }
@@ -710,13 +878,13 @@ pub fn check_parent_link_boundary(root: &Path, relative: &Path) -> io::Result<()
     Ok(())
 }
 
-/// FD-based recursive delete on Unix using `openat(O_DIRECTORY | O_NOFOLLOW)` + `fstat`
-/// (`st_dev == root_dev`) + `unlinkat` to eliminate symlink-swap TOCTOU and mount-boundary crossings.
+/// FD-based recursive delete on Unix using batched `readdir` + `rewinddir` (safe on APFS),
+/// `openat(O_DIRECTORY | O_NOFOLLOW)`, `fstat` (`st_dev` + Linux `stx_mnt_id` mount boundary),
+/// macOS `fchflags` immutable clearing, and bounded FD recursion depth.
 #[cfg(unix)]
 pub fn unix_delete_dir_fd_based(
     dir_path: &Path,
     gate: &ControlGate,
-    max_depth: usize,
     on_issue: &mut impl FnMut(PathBuf, String),
 ) -> UnixDeleteOutcome {
     use std::ffi::CString;
@@ -758,8 +926,14 @@ pub fn unix_delete_dir_fd_based(
         return UnixDeleteOutcome::RetainedWithIssues;
     }
     let root_dev = st.st_dev;
+    #[cfg(target_os = "linux")]
+    let root_mnt_id = linux_fd_mount_id(fd);
+    #[cfg(not(target_os = "linux"))]
+    let root_mnt_id: Option<u64> = None;
 
-    // Make writable if needed before deleting children.
+    #[cfg(target_os = "macos")]
+    macos_clear_immutable_flags_fd(fd);
+
     if (st.st_mode & 0o200) == 0 {
         unsafe {
             libc::fchmod(fd, (st.st_mode & 0o7777) | 0o700);
@@ -767,8 +941,7 @@ pub fn unix_delete_dir_fd_based(
     }
 
     let child_outcome =
-        unix_delete_dir_children_fd(fd, dir_path, root_dev, gate, 0, max_depth, on_issue);
-    // `unix_delete_dir_children_fd` closes `fd` via `closedir`.
+        unix_delete_dir_children_fd(fd, dir_path, root_dev, root_mnt_id, gate, 0, on_issue);
     match child_outcome {
         UnixDeleteOutcome::Aborted => UnixDeleteOutcome::Aborted,
         UnixDeleteOutcome::RetainedWithIssues => UnixDeleteOutcome::RetainedWithIssues,
@@ -795,19 +968,23 @@ pub enum UnixDeleteOutcome {
 }
 
 #[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
 fn unix_delete_dir_children_fd(
     dir_fd: libc::c_int,
     dir_path: &Path,
     root_dev: libc::dev_t,
+    root_mnt_id: Option<u64>,
     gate: &ControlGate,
     depth: usize,
-    max_depth: usize,
     on_issue: &mut impl FnMut(PathBuf, String),
 ) -> UnixDeleteOutcome {
-    use std::ffi::{CStr, OsStr};
+    use std::collections::HashSet;
+    use std::ffi::{CStr, CString, OsStr};
     use std::os::unix::ffi::OsStrExt;
 
-    if depth > max_depth {
+    const BATCH_SIZE: usize = 512;
+
+    if depth >= MAX_DELETE_FD_DEPTH {
         unsafe { libc::close(dir_fd) };
         on_issue(
             dir_path.to_path_buf(),
@@ -816,7 +993,6 @@ fn unix_delete_dir_children_fd(
         return UnixDeleteOutcome::RetainedWithIssues;
     }
 
-    // `fdopendir` takes ownership of `dir_fd` on success.
     let dir_ptr = unsafe { libc::fdopendir(dir_fd) };
     if dir_ptr.is_null() {
         let err = io::Error::last_os_error();
@@ -830,130 +1006,209 @@ fn unix_delete_dir_children_fd(
 
     let mut had_error = false;
     let mut aborted = false;
+    // Track entries that failed deletion so rewinddir never loops infinitely on them.
+    let mut failed_names: HashSet<Vec<u8>> = HashSet::new();
 
     loop {
         if !gate.check_or_wait() {
             aborted = true;
             break;
         }
-        // Clear errno before readdir to distinguish end-of-stream from error.
-        set_errno(0);
-        let entry = unsafe { libc::readdir(dir_ptr) };
-        if entry.is_null() {
-            let err = io::Error::last_os_error();
-            if err.raw_os_error().unwrap_or(0) != 0 {
-                had_error = true;
-                on_issue(
-                    dir_path.to_path_buf(),
-                    format!("フォルダー内の項目を読み取れません: {err}"),
-                );
+
+        // Collect a bounded batch BEFORE calling unlinkat so APFS/ext4 directory mutation
+        // never causes readdir to skip entries.
+        let mut batch: Vec<CString> = Vec::new();
+        let mut saw_more = false;
+        loop {
+            set_errno(0);
+            let entry = unsafe { libc::readdir(dir_ptr) };
+            if entry.is_null() {
+                let err = io::Error::last_os_error();
+                if err.raw_os_error().unwrap_or(0) != 0 {
+                    had_error = true;
+                    on_issue(
+                        dir_path.to_path_buf(),
+                        format!("フォルダー内の項目を読み取れません: {err}"),
+                    );
+                }
+                break;
             }
+            let name_cstr = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
+            let name_bytes = name_cstr.to_bytes();
+            if name_bytes == b"." || name_bytes == b".." || failed_names.contains(name_bytes) {
+                continue;
+            }
+            if batch.len() >= BATCH_SIZE {
+                saw_more = true;
+                break;
+            }
+            batch.push(name_cstr.to_owned());
+        }
+
+        if batch.is_empty() {
             break;
         }
-        let name_cstr = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
-        let name_bytes = name_cstr.to_bytes();
-        if name_bytes == b"." || name_bytes == b".." {
-            continue;
-        }
-        let child_path = dir_path.join(OsStr::from_bytes(name_bytes));
 
-        let mut st: libc::stat = unsafe { std::mem::zeroed() };
-        if unsafe {
-            libc::fstatat(
-                dir_fd,
-                name_cstr.as_ptr(),
-                &mut st,
-                libc::AT_SYMLINK_NOFOLLOW,
-            )
-        } != 0
-        {
-            let err = io::Error::last_os_error();
-            if err.kind() != io::ErrorKind::NotFound {
-                had_error = true;
-                on_issue(child_path, format!("項目を確認できません: {err}"));
-            }
-            continue;
-        }
-
-        let is_dir = (st.st_mode & libc::S_IFMT) == libc::S_IFDIR;
-        if !is_dir {
-            if unsafe { libc::unlinkat(dir_fd, name_cstr.as_ptr(), 0) } != 0 {
-                let err = io::Error::last_os_error();
-                if err.kind() != io::ErrorKind::NotFound {
-                    had_error = true;
-                    on_issue(child_path, format!("削除できません: {err}"));
-                }
-            }
-            continue;
-        }
-
-        if st.st_dev != root_dev {
-            had_error = true;
-            on_issue(
-                child_path,
-                "別のマウントポイント配下は自動削除しません".into(),
-            );
-            continue;
-        }
-
-        let child_fd = unsafe {
-            libc::openat(
-                dir_fd,
-                name_cstr.as_ptr(),
-                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            )
-        };
-        if child_fd < 0 {
-            let err = io::Error::last_os_error();
-            if err.kind() != io::ErrorKind::NotFound {
-                had_error = true;
-                on_issue(child_path, format!("サブフォルダーを開けません: {err}"));
-            }
-            continue;
-        }
-
-        let mut child_st: libc::stat = unsafe { std::mem::zeroed() };
-        if unsafe { libc::fstat(child_fd, &mut child_st) } != 0 || child_st.st_dev != root_dev {
-            unsafe { libc::close(child_fd) };
-            had_error = true;
-            on_issue(
-                child_path,
-                "マウント境界またはサブフォルダーの検証に失敗しました".into(),
-            );
-            continue;
-        }
-        if (child_st.st_mode & 0o200) == 0 {
-            unsafe {
-                libc::fchmod(child_fd, (child_st.st_mode & 0o7777) | 0o700);
-            }
-        }
-
-        match unix_delete_dir_children_fd(
-            child_fd,
-            &child_path,
-            root_dev,
-            gate,
-            depth + 1,
-            max_depth,
-            on_issue,
-        ) {
-            UnixDeleteOutcome::Aborted => {
+        let mut made_progress = false;
+        for name_cstr in batch {
+            if !gate.check_or_wait() {
                 aborted = true;
                 break;
             }
-            UnixDeleteOutcome::RetainedWithIssues => {
-                had_error = true;
+            let name_bytes = name_cstr.as_bytes();
+            let child_path = dir_path.join(OsStr::from_bytes(name_bytes));
+
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            if unsafe {
+                libc::fstatat(
+                    dir_fd,
+                    name_cstr.as_ptr(),
+                    &mut st,
+                    libc::AT_SYMLINK_NOFOLLOW,
+                )
+            } != 0
+            {
+                let err = io::Error::last_os_error();
+                if err.kind() != io::ErrorKind::NotFound {
+                    had_error = true;
+                    failed_names.insert(name_bytes.to_vec());
+                    on_issue(child_path, format!("項目を確認できません: {err}"));
+                } else {
+                    made_progress = true;
+                }
+                continue;
             }
-            UnixDeleteOutcome::Removed => {
-                if unsafe { libc::unlinkat(dir_fd, name_cstr.as_ptr(), libc::AT_REMOVEDIR) } != 0 {
+
+            let is_dir = (st.st_mode & libc::S_IFMT) == libc::S_IFDIR;
+            if !is_dir {
+                #[cfg(target_os = "macos")]
+                macos_clear_immutable_flags_no_follow(&child_path);
+
+                if unsafe { libc::unlinkat(dir_fd, name_cstr.as_ptr(), 0) } != 0 {
                     let err = io::Error::last_os_error();
                     if err.kind() != io::ErrorKind::NotFound {
                         had_error = true;
-                        on_issue(child_path, format!("フォルダーを削除できません: {err}"));
+                        failed_names.insert(name_bytes.to_vec());
+                        on_issue(child_path, format!("削除できません: {err}"));
+                    } else {
+                        made_progress = true;
+                    }
+                } else {
+                    made_progress = true;
+                }
+                continue;
+            }
+
+            if st.st_dev != root_dev {
+                had_error = true;
+                failed_names.insert(name_bytes.to_vec());
+                on_issue(
+                    child_path,
+                    "別のマウントポイント配下は自動削除しません".into(),
+                );
+                continue;
+            }
+
+            let child_fd = unsafe {
+                libc::openat(
+                    dir_fd,
+                    name_cstr.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            };
+            if child_fd < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() != io::ErrorKind::NotFound {
+                    had_error = true;
+                    failed_names.insert(name_bytes.to_vec());
+                    on_issue(child_path, format!("サブフォルダーを開けません: {err}"));
+                } else {
+                    made_progress = true;
+                }
+                continue;
+            }
+
+            let mut child_st: libc::stat = unsafe { std::mem::zeroed() };
+            let fstat_ok = unsafe { libc::fstat(child_fd, &mut child_st) } == 0;
+            let same_mount = fstat_ok && child_st.st_dev == root_dev && {
+                #[cfg(target_os = "linux")]
+                {
+                    match (root_mnt_id, linux_fd_mount_id(child_fd)) {
+                        (Some(r), Some(c)) => r == c,
+                        _ => true,
+                    }
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    let _ = root_mnt_id;
+                    true
+                }
+            };
+            if !same_mount {
+                unsafe { libc::close(child_fd) };
+                had_error = true;
+                failed_names.insert(name_bytes.to_vec());
+                on_issue(
+                    child_path,
+                    "別のマウントポイント配下は自動削除しません".into(),
+                );
+                continue;
+            }
+
+            #[cfg(target_os = "macos")]
+            macos_clear_immutable_flags_fd(child_fd);
+
+            if (child_st.st_mode & 0o200) == 0 {
+                unsafe {
+                    libc::fchmod(child_fd, (child_st.st_mode & 0o7777) | 0o700);
+                }
+            }
+
+            match unix_delete_dir_children_fd(
+                child_fd,
+                &child_path,
+                root_dev,
+                root_mnt_id,
+                gate,
+                depth + 1,
+                on_issue,
+            ) {
+                UnixDeleteOutcome::Aborted => {
+                    aborted = true;
+                    break;
+                }
+                UnixDeleteOutcome::RetainedWithIssues => {
+                    had_error = true;
+                    failed_names.insert(name_bytes.to_vec());
+                }
+                UnixDeleteOutcome::Removed => {
+                    if unsafe { libc::unlinkat(dir_fd, name_cstr.as_ptr(), libc::AT_REMOVEDIR) }
+                        != 0
+                    {
+                        let err = io::Error::last_os_error();
+                        if err.kind() != io::ErrorKind::NotFound {
+                            had_error = true;
+                            failed_names.insert(name_bytes.to_vec());
+                            on_issue(child_path, format!("フォルダーを削除できません: {err}"));
+                        } else {
+                            made_progress = true;
+                        }
+                    } else {
+                        made_progress = true;
                     }
                 }
             }
         }
+
+        if aborted || !made_progress || (!saw_more && failed_names.is_empty()) {
+            if !aborted && made_progress {
+                // Rewind once more to catch any entries shifted by unlinkat.
+                unsafe { libc::rewinddir(dir_ptr) };
+                continue;
+            }
+            break;
+        }
+        unsafe { libc::rewinddir(dir_ptr) };
     }
 
     unsafe {
@@ -1015,7 +1270,6 @@ fn windows_clear_readonly_attr(path: &Path) {
     };
     let attrs = unsafe { GetFileAttributesW(wide.as_ptr()) };
     if attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_READONLY) != 0 {
-        // SetFileAttributesW acts on the reparse point itself without following symlink targets.
         unsafe {
             SetFileAttributesW(wide.as_ptr(), attrs & !FILE_ATTRIBUTE_READONLY);
         }
@@ -1030,7 +1284,6 @@ fn windows_set_dir_mtime(path: &Path, modified: SystemTime) -> io::Result<()> {
         FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE,
         FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, SetFileTime,
     };
-    // FILETIME epoch is 1601-01-01; Unix epoch is 11,644,473,600 seconds later.
     const UNIX_TO_WIN_SECS: u64 = 11_644_473_600;
     let dur = modified
         .duration_since(SystemTime::UNIX_EPOCH)
@@ -1102,7 +1355,6 @@ fn windows_extended_path(path: &Path) -> io::Result<Vec<u16>> {
             "NUL byte in path",
         ));
     }
-    // Already verbatim (\\?\) or device path (\\.\)
     if raw.len() >= 4
         && raw[0] == b'\\' as u16
         && raw[1] == b'\\' as u16
@@ -1157,8 +1409,9 @@ fn windows_extended_path(path: &Path) -> io::Result<Vec<u16>> {
 #[cfg(windows)]
 fn windows_copy_file2(
     source: &Path,
-    staging_path: &Path,
+    guard: &mut StagingGuard,
     expected_len: u64,
+    durable_sync: bool,
     gate: &ControlGate,
     progress: &ProgressTracker,
     on_progress: &mut dyn FnMut(),
@@ -1209,7 +1462,7 @@ fn windows_copy_file2(
     }
 
     let src = windows_extended_path(source)?;
-    let dst = windows_extended_path(staging_path)?;
+    let dst = windows_extended_path(guard.path())?;
     let mut ctx = CopyCtx {
         gate,
         progress,
@@ -1238,7 +1491,17 @@ fn windows_copy_file2(
             "CopyFile2 HRESULT 0x{hr_u32:08x}"
         )));
     }
-    // Reconcile any remaining bytes if CopyFile2 used offload/clone without chunk callbacks.
+    // CopyFile2 succeeded with COPY_FILE_FAIL_IF_EXISTS; we now exclusively own this staging file.
+    guard.arm();
+
+    if durable_sync {
+        // Clear read-only temporarily if needed so FlushFileBuffers can open for write, then restore.
+        windows_clear_readonly_attr(guard.path());
+        if let Ok(file) = OpenOptions::new().write(true).open(guard.path()) {
+            let _ = file.sync_all();
+        }
+    }
+
     if expected_len > ctx.last_bytes {
         let remainder = expected_len - ctx.last_bytes;
         if ctx.last_bytes == 0 {
@@ -1250,8 +1513,7 @@ fn windows_copy_file2(
     Ok(())
 }
 
-/// Creates a unique staging path inside `parent` without pre-creating the file on disk
-/// (so both Windows `CopyFile2(FAIL_IF_EXISTS)` and macOS `clonefile` can create it exclusively).
+/// Creates a unique staging path inside `parent` without pre-creating the file on disk.
 pub fn unique_staging_path(parent: &Path, seq: u64) -> PathBuf {
     let stamp = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
@@ -1263,15 +1525,20 @@ pub fn unique_staging_path(parent: &Path, seq: u64) -> PathBuf {
     ))
 }
 
-/// RAII guard for an owned staging file path that removes it on drop unless disarmed on publish.
+/// RAII guard for an owned staging file path. Starts **unarmed** and is armed ONLY after
+/// exclusive creation succeeds, preventing `Drop` from ever deleting a pre-existing file.
 pub struct StagingGuard {
     path: PathBuf,
     armed: bool,
 }
 
 impl StagingGuard {
-    pub fn new(path: PathBuf) -> Self {
-        Self { path, armed: true }
+    pub fn unarmed(path: PathBuf) -> Self {
+        Self { path, armed: false }
+    }
+
+    pub fn arm(&mut self) {
+        self.armed = true;
     }
 
     pub fn path(&self) -> &Path {
