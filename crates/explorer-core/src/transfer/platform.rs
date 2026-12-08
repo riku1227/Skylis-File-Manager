@@ -258,7 +258,14 @@ pub fn rename_exclusive(source: &Path, destination: &Path) -> io::Result<()> {
         let rc = unsafe { libc::renamex_np(src.as_ptr(), dst.as_ptr(), libc::RENAME_EXCL) };
         if rc != 0 {
             let err = io::Error::last_os_error();
-            if err.raw_os_error() == Some(libc::ENOTSUP) {
+            let raw = err.raw_os_error();
+            if matches!(raw, Some(libc::ENOTSUP | libc::EOPNOTSUPP)) {
+                return unix_exclusive_rename_fallback(source, destination);
+            }
+            if raw == Some(libc::EINVAL)
+                && fs::symlink_metadata(source).is_ok()
+                && !destination.starts_with(source)
+            {
                 return unix_exclusive_rename_fallback(source, destination);
             }
             return Err(err);
@@ -816,6 +823,29 @@ fn macos_clear_immutable_flags_fd(fd: libc::c_int) {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn macos_clear_immutable_flags_at(dir_fd: libc::c_int, name_cstr: &std::ffi::CStr, st_flags: u32) {
+    const UF_IMMUTABLE: u32 = 0x0000_0002;
+    const UF_APPEND: u32 = 0x0000_0004;
+    const LOCK_MASK: u32 = UF_IMMUTABLE | UF_APPEND;
+    if (st_flags & LOCK_MASK) == 0 {
+        return;
+    }
+    let fd = unsafe {
+        libc::openat(
+            dir_fd,
+            name_cstr.as_ptr(),
+            libc::O_EVTONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd >= 0 {
+        macos_clear_immutable_flags_fd(fd);
+        unsafe {
+            libc::close(fd);
+        }
+    }
+}
+
 /// Ensures a newly created directory is writable while children are being populated.
 /// Never follows symlinks.
 pub fn ensure_writable_dir(path: &Path) {
@@ -1082,7 +1112,7 @@ fn unix_delete_dir_children_fd(
             let is_dir = (st.st_mode & libc::S_IFMT) == libc::S_IFDIR;
             if !is_dir {
                 #[cfg(target_os = "macos")]
-                macos_clear_immutable_flags_no_follow(&child_path);
+                macos_clear_immutable_flags_at(dir_fd, &name_cstr, st.st_flags);
 
                 if unsafe { libc::unlinkat(dir_fd, name_cstr.as_ptr(), 0) } != 0 {
                     let err = io::Error::last_os_error();
@@ -1495,11 +1525,49 @@ fn windows_copy_file2(
     guard.arm();
 
     if durable_sync {
-        // Clear read-only temporarily if needed so FlushFileBuffers can open for write, then restore.
-        windows_clear_readonly_attr(guard.path());
-        if let Ok(file) = OpenOptions::new().write(true).open(guard.path()) {
-            let _ = file.sync_all();
+        use std::os::windows::ffi::OsStringExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_ATTRIBUTE_READONLY, GetFileAttributesW, INVALID_FILE_ATTRIBUTES,
+            SetFileAttributesW,
+        };
+
+        struct ReadonlyRestoreGuard<'a> {
+            wide_path: &'a [u16],
+            restore_attrs: Option<u32>,
         }
+
+        impl Drop for ReadonlyRestoreGuard<'_> {
+            fn drop(&mut self) {
+                if let Some(attrs) = self.restore_attrs {
+                    unsafe {
+                        SetFileAttributesW(self.wide_path.as_ptr(), attrs);
+                    }
+                }
+            }
+        }
+
+        // Clear FILE_ATTRIBUTE_READONLY only if present so FlushFileBuffers can open for write,
+        // and always restore it via RAII regardless of sync_all() outcome.
+        let pre_attrs = unsafe { GetFileAttributesW(dst.as_ptr()) };
+        let mut _ro_guard = ReadonlyRestoreGuard {
+            wide_path: &dst,
+            restore_attrs: None,
+        };
+        if pre_attrs != INVALID_FILE_ATTRIBUTES && (pre_attrs & FILE_ATTRIBUTE_READONLY) != 0 {
+            if unsafe { SetFileAttributesW(dst.as_ptr(), pre_attrs & !FILE_ATTRIBUTE_READONLY) }
+                == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            _ro_guard.restore_attrs = Some(pre_attrs);
+        }
+
+        let extended_dst = PathBuf::from(std::ffi::OsString::from_wide(
+            &dst[..dst.len().saturating_sub(1)],
+        ));
+        let file = OpenOptions::new().write(true).open(&extended_dst)?;
+        file.sync_all()?;
+        drop(file);
     }
 
     if expected_len > ctx.last_bytes {

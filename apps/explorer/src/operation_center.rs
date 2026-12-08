@@ -14,7 +14,7 @@ use leases::PathLease;
 pub(crate) use model::*;
 use std::{
     cell::RefCell,
-    collections::{HashMap, VecDeque},
+    collections::{BTreeSet, HashMap, VecDeque},
     path::PathBuf,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -796,6 +796,7 @@ pub(crate) struct JobWorker {
     control: explorer_core::transfer::control::ControlGate,
     progress: Arc<Mutex<WorkerProgress>>,
     issues: Arc<Mutex<JobIssues>>,
+    modified_directories: Arc<Mutex<BTreeSet<PathBuf>>>,
     events: Sender<WorkerEvent>,
 }
 
@@ -817,6 +818,7 @@ impl JobWorker {
             control,
             progress: Default::default(),
             issues: Default::default(),
+            modified_directories: Default::default(),
             events,
         }
     }
@@ -827,6 +829,28 @@ impl JobWorker {
 
     pub fn control_gate(&self) -> &explorer_core::transfer::control::ControlGate {
         &self.control
+    }
+
+    pub fn record_modified_directories(&self, dirs: impl IntoIterator<Item = PathBuf>) {
+        let mut guard = self
+            .modified_directories
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        for dir in dirs {
+            if guard.len() >= 256 {
+                break;
+            }
+            guard.insert(dir);
+        }
+    }
+
+    pub(super) fn take_modified_directories(&self) -> BTreeSet<PathBuf> {
+        std::mem::take(
+            &mut *self
+                .modified_directories
+                .lock()
+                .unwrap_or_else(|err| err.into_inner()),
+        )
     }
 
     pub fn report(&self, progress: JobProgress) {

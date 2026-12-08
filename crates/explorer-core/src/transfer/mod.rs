@@ -125,6 +125,14 @@ impl<'a, O: TransferObserver> Engine<'a, O> {
         }
     }
 
+    fn record_move_skipped(&mut self, source: &Path) {
+        self.any_move_skipped = true;
+        self.record_issue(
+            Some(source.to_path_buf()),
+            "競合のため移動をスキップしました",
+        );
+    }
+
     fn track_modified(&mut self, dir: PathBuf) {
         if self.modified_destinations.len() < MAX_TRACKED_PATHS {
             self.modified_destinations.insert(dir);
@@ -241,7 +249,7 @@ pub fn run_transfer<O: TransferObserver>(
                 item: dst_root.join(rel),
                 message: err.to_string(),
             });
-            if !engine.gate.check_or_wait() || decision.action == PromptDecisionAction::Cancel {
+            if decision.action == PromptDecisionAction::Cancel || !engine.gate.check_or_wait() {
                 aborted = true;
                 break;
             }
@@ -411,8 +419,10 @@ fn verify_approved_replace_target(
     dst_path: &Path,
     approved_dst_identity: Option<&FileIdentity>,
 ) -> Result<bool, String> {
-    let Ok(meta) = fs::symlink_metadata(dst_path) else {
-        return Ok(true);
+    let meta = match fs::symlink_metadata(dst_path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(true),
+        Err(_) => return Ok(false),
     };
     let dst_is_link = is_link(dst_path, &meta).unwrap_or(false);
     if meta.is_dir() && !dst_is_link {
@@ -421,11 +431,13 @@ fn verify_approved_replace_target(
             dst_path.display()
         ));
     }
-    if let Some(expected_dst) = approved_dst_identity
-        && let Some(cur_dst) = FileIdentity::from_path(dst_path, &meta)
-        && cur_dst != *expected_dst
-    {
-        return Ok(false);
+    if let Some(expected_dst) = approved_dst_identity {
+        let Some(cur_dst) = FileIdentity::from_path(dst_path, &meta) else {
+            return Ok(false);
+        };
+        if cur_dst != *expected_dst {
+            return Ok(false);
+        }
     }
     Ok(true)
 }
@@ -438,9 +450,11 @@ fn transfer_symlink<O: TransferObserver>(
     src_identity: Option<&FileIdentity>,
     mode: TransferMode,
 ) -> Result<EntryOutcome, String> {
-    let mut dst_path = dst_root.join(relative);
+    let original_dst_path = dst_root.join(relative);
+    let mut dst_path = original_dst_path.clone();
     let mut approved_replace = false;
     let mut approved_dst_identity: Option<FileIdentity> = None;
+    let mut keep_both = false;
 
     if let Some((scope, allow_replace, allow_apply_to_all, pre_dst_id)) =
         classify_file_conflict(&dst_path, src_identity)
@@ -452,27 +466,29 @@ fn transfer_symlink<O: TransferObserver>(
             allow_replace,
             allow_apply_to_all,
         });
-        if !engine.gate.check_or_wait() || decision.action == PromptDecisionAction::Cancel {
+        if decision.action == PromptDecisionAction::Cancel || !engine.gate.check_or_wait() {
             return Ok(EntryOutcome::Aborted);
         }
         match decision.action {
             PromptDecisionAction::Skip => {
                 if mode == TransferMode::Move {
-                    engine.any_move_skipped = true;
+                    engine.record_move_skipped(source);
                 }
                 engine.progress.record_item_done();
                 return Ok(EntryOutcome::Skipped);
             }
             PromptDecisionAction::KeepBoth => {
-                dst_path = next_available_path(&dst_path)?;
+                keep_both = true;
+                dst_path = next_available_path(&original_dst_path)?;
             }
             PromptDecisionAction::Replace if allow_replace => {
                 approved_replace = true;
                 approved_dst_identity = pre_dst_id;
+                keep_both = false;
             }
             _ => {
                 if mode == TransferMode::Move {
-                    engine.any_move_skipped = true;
+                    engine.record_move_skipped(source);
                 }
                 engine.progress.record_item_done();
                 return Ok(EntryOutcome::Skipped);
@@ -545,6 +561,7 @@ fn transfer_symlink<O: TransferObserver>(
         {
             approved_replace = false;
             approved_dst_identity = None;
+            keep_both = false;
             continue;
         }
 
@@ -563,6 +580,10 @@ fn transfer_symlink<O: TransferObserver>(
                 break;
             }
             Err(e) if !approved_replace && e.kind() == io::ErrorKind::AlreadyExists => {
+                if keep_both {
+                    dst_path = next_available_path(&original_dst_path)?;
+                    continue;
+                }
                 let (scope, allow_replace, allow_apply_to_all, pre_dst_id) =
                     classify_file_conflict(&dst_path, src_identity).unwrap_or((
                         ConflictScope::FileOverwrite,
@@ -577,27 +598,29 @@ fn transfer_symlink<O: TransferObserver>(
                     allow_replace,
                     allow_apply_to_all,
                 });
-                if !engine.gate.check_or_wait() || decision.action == PromptDecisionAction::Cancel {
+                if decision.action == PromptDecisionAction::Cancel || !engine.gate.check_or_wait() {
                     return Ok(EntryOutcome::Aborted);
                 }
                 match decision.action {
                     PromptDecisionAction::Skip => {
                         if mode == TransferMode::Move {
-                            engine.any_move_skipped = true;
+                            engine.record_move_skipped(source);
                         }
                         engine.progress.record_item_done();
                         return Ok(EntryOutcome::Skipped);
                     }
                     PromptDecisionAction::KeepBoth => {
-                        dst_path = next_available_path(&dst_path)?;
+                        keep_both = true;
+                        dst_path = next_available_path(&original_dst_path)?;
                     }
                     PromptDecisionAction::Replace if allow_replace => {
                         approved_replace = true;
                         approved_dst_identity = pre_dst_id;
+                        keep_both = false;
                     }
                     _ => {
                         if mode == TransferMode::Move {
-                            engine.any_move_skipped = true;
+                            engine.record_move_skipped(source);
                         }
                         engine.progress.record_item_done();
                         return Ok(EntryOutcome::Skipped);
@@ -639,9 +662,11 @@ fn transfer_regular_file<O: TransferObserver>(
     src_identity: Option<&FileIdentity>,
     mode: TransferMode,
 ) -> Result<EntryOutcome, String> {
-    let mut dst_path = dst_root.join(relative);
+    let original_dst_path = dst_root.join(relative);
+    let mut dst_path = original_dst_path.clone();
     let mut approved_replace = false;
     let mut approved_dst_identity: Option<FileIdentity> = None;
+    let mut keep_both = false;
 
     if let Some((scope, allow_replace, allow_apply_to_all, pre_dst_id)) =
         classify_file_conflict(&dst_path, src_identity)
@@ -653,30 +678,32 @@ fn transfer_regular_file<O: TransferObserver>(
             allow_replace,
             allow_apply_to_all,
         });
-        if !engine.gate.check_or_wait() || decision.action == PromptDecisionAction::Cancel {
+        if decision.action == PromptDecisionAction::Cancel || !engine.gate.check_or_wait() {
             return Ok(EntryOutcome::Aborted);
         }
         match decision.action {
             PromptDecisionAction::Skip => {
                 if mode == TransferMode::Move {
-                    engine.any_move_skipped = true;
+                    engine.record_move_skipped(source);
                 }
                 engine.progress.record_logical_bytes(src_meta.len());
                 engine.progress.record_item_done();
                 return Ok(EntryOutcome::Skipped);
             }
             PromptDecisionAction::KeepBoth => {
-                dst_path = next_available_path(&dst_path)?;
+                keep_both = true;
+                dst_path = next_available_path(&original_dst_path)?;
             }
             PromptDecisionAction::Replace if allow_replace => {
                 approved_replace = true;
                 // Record destination identity captured BEFORE the prompt so swaps during
                 // prompt wait are detected prior to replace.
                 approved_dst_identity = pre_dst_id;
+                keep_both = false;
             }
             _ => {
                 if mode == TransferMode::Move {
-                    engine.any_move_skipped = true;
+                    engine.record_move_skipped(source);
                 }
                 engine.progress.record_logical_bytes(src_meta.len());
                 engine.progress.record_item_done();
@@ -694,9 +721,12 @@ fn transfer_regular_file<O: TransferObserver>(
             if approved_replace
                 && !verify_approved_replace_target(&dst_path, approved_dst_identity.as_ref())?
             {
+                // Destination changed since approval: revoke approval and re-check/re-prompt
+                // inside the same-volume Move loop instead of falling back to physical copy.
                 approved_replace = false;
                 approved_dst_identity = None;
-                break;
+                keep_both = false;
+                continue;
             }
             let rename_attempt = if approved_replace {
                 rename_replace_approved(source, &dst_path)
@@ -716,9 +746,53 @@ fn transfer_regular_file<O: TransferObserver>(
                 }
                 Err(e) if is_cross_device_error(&e) => break,
                 Err(e) if !approved_replace && e.kind() == io::ErrorKind::AlreadyExists => {
-                    // Retry next candidate if KeepBoth collided concurrently on the same volume.
-                    dst_path = next_available_path(&dst_path)?;
-                    continue;
+                    if keep_both {
+                        // Retry next candidate from original path if KeepBoth collided concurrently.
+                        dst_path = next_available_path(&original_dst_path)?;
+                        continue;
+                    }
+                    let (scope, allow_replace, allow_apply_to_all, pre_dst_id) =
+                        classify_file_conflict(&dst_path, src_identity).unwrap_or((
+                            ConflictScope::FileOverwrite,
+                            true,
+                            true,
+                            None,
+                        ));
+                    let decision = engine.ask_prompt(TransferPrompt::FileConflict {
+                        source: source.to_path_buf(),
+                        destination: dst_path.clone(),
+                        scope,
+                        allow_replace,
+                        allow_apply_to_all,
+                    });
+                    if decision.action == PromptDecisionAction::Cancel
+                        || !engine.gate.check_or_wait()
+                    {
+                        return Ok(EntryOutcome::Aborted);
+                    }
+                    match decision.action {
+                        PromptDecisionAction::Skip => {
+                            engine.record_move_skipped(source);
+                            engine.progress.record_logical_bytes(src_meta.len());
+                            engine.progress.record_item_done();
+                            return Ok(EntryOutcome::Skipped);
+                        }
+                        PromptDecisionAction::KeepBoth => {
+                            keep_both = true;
+                            dst_path = next_available_path(&original_dst_path)?;
+                        }
+                        PromptDecisionAction::Replace if allow_replace => {
+                            approved_replace = true;
+                            approved_dst_identity = pre_dst_id;
+                            keep_both = false;
+                        }
+                        _ => {
+                            engine.record_move_skipped(source);
+                            engine.progress.record_logical_bytes(src_meta.len());
+                            engine.progress.record_item_done();
+                            return Ok(EntryOutcome::Skipped);
+                        }
+                    }
                 }
                 Err(e) => {
                     return Err(format!("移動できませんでした: {}: {e}", source.display()));
@@ -771,6 +845,7 @@ fn transfer_regular_file<O: TransferObserver>(
         {
             approved_replace = false;
             approved_dst_identity = None;
+            keep_both = false;
             continue;
         }
 
@@ -789,6 +864,10 @@ fn transfer_regular_file<O: TransferObserver>(
                 break;
             }
             Err(e) if !approved_replace && e.kind() == io::ErrorKind::AlreadyExists => {
+                if keep_both {
+                    dst_path = next_available_path(&original_dst_path)?;
+                    continue;
+                }
                 let (scope, allow_replace, allow_apply_to_all, pre_dst_id) =
                     classify_file_conflict(&dst_path, src_identity).unwrap_or((
                         ConflictScope::FileOverwrite,
@@ -803,27 +882,29 @@ fn transfer_regular_file<O: TransferObserver>(
                     allow_replace,
                     allow_apply_to_all,
                 });
-                if !engine.gate.check_or_wait() || decision.action == PromptDecisionAction::Cancel {
+                if decision.action == PromptDecisionAction::Cancel || !engine.gate.check_or_wait() {
                     return Ok(EntryOutcome::Aborted);
                 }
                 match decision.action {
                     PromptDecisionAction::Skip => {
                         if mode == TransferMode::Move {
-                            engine.any_move_skipped = true;
+                            engine.record_move_skipped(source);
                         }
                         engine.progress.record_item_done();
                         return Ok(EntryOutcome::Skipped);
                     }
                     PromptDecisionAction::KeepBoth => {
-                        dst_path = next_available_path(&dst_path)?;
+                        keep_both = true;
+                        dst_path = next_available_path(&original_dst_path)?;
                     }
                     PromptDecisionAction::Replace if allow_replace => {
                         approved_replace = true;
                         approved_dst_identity = pre_dst_id;
+                        keep_both = false;
                     }
                     _ => {
                         if mode == TransferMode::Move {
-                            engine.any_move_skipped = true;
+                            engine.record_move_skipped(source);
                         }
                         engine.progress.record_item_done();
                         return Ok(EntryOutcome::Skipped);
@@ -914,7 +995,7 @@ fn transfer_directory<O: TransferObserver>(
                     item: dst_path.clone(),
                     message: "保存先に同名のリンクが存在するため統合できません".into(),
                 });
-                if !engine.gate.check_or_wait() || decision.action == PromptDecisionAction::Cancel {
+                if decision.action == PromptDecisionAction::Cancel || !engine.gate.check_or_wait() {
                     return Ok(EntryOutcome::Aborted);
                 }
                 engine.record_issue(
@@ -932,13 +1013,13 @@ fn transfer_directory<O: TransferObserver>(
                     allow_replace: !same,
                     allow_apply_to_all: !same,
                 });
-                if !engine.gate.check_or_wait() || decision.action == PromptDecisionAction::Cancel {
+                if decision.action == PromptDecisionAction::Cancel || !engine.gate.check_or_wait() {
                     return Ok(EntryOutcome::Aborted);
                 }
                 match decision.action {
                     PromptDecisionAction::Skip => {
                         if mode == TransferMode::Move {
-                            engine.any_move_skipped = true;
+                            engine.record_move_skipped(source);
                         }
                         let (skip_items, skip_bytes) = count_subtree(source, engine.gate);
                         engine.progress.record_logical_bytes(skip_bytes);
@@ -956,7 +1037,7 @@ fn transfer_directory<O: TransferObserver>(
                     }
                     _ => {
                         if mode == TransferMode::Move {
-                            engine.any_move_skipped = true;
+                            engine.record_move_skipped(source);
                         }
                         let (skip_items, skip_bytes) = count_subtree(source, engine.gate);
                         engine.progress.record_logical_bytes(skip_bytes);
@@ -972,7 +1053,7 @@ fn transfer_directory<O: TransferObserver>(
                     allow_replace: false,
                     allow_apply_to_all: true,
                 });
-                if !engine.gate.check_or_wait() || decision.action == PromptDecisionAction::Cancel {
+                if decision.action == PromptDecisionAction::Cancel || !engine.gate.check_or_wait() {
                     return Ok(EntryOutcome::Aborted);
                 }
                 match decision.action {
@@ -984,7 +1065,7 @@ fn transfer_directory<O: TransferObserver>(
                     }
                     _ => {
                         if mode == TransferMode::Move {
-                            engine.any_move_skipped = true;
+                            engine.record_move_skipped(source);
                         }
                         let (skip_items, skip_bytes) = count_subtree(source, engine.gate);
                         engine.progress.record_logical_bytes(skip_bytes);
@@ -1078,7 +1159,7 @@ fn transfer_directory<O: TransferObserver>(
                 item: dst_root.join(&child_rel),
                 message: err.to_string(),
             });
-            if !engine.gate.check_or_wait() || decision.action == PromptDecisionAction::Cancel {
+            if decision.action == PromptDecisionAction::Cancel || !engine.gate.check_or_wait() {
                 if created_new_dir {
                     finalize_new_directory(&dst_path, src_meta);
                 }
@@ -1313,7 +1394,8 @@ pub fn run_permanent_delete<O: TransferObserver>(
         }
         #[cfg(not(unix))]
         {
-            match delete_dir_recursive_windows(&mut engine, path, 0) {
+            let expected_id = FileIdentity::from_path(path, &meta);
+            match delete_dir_recursive_windows(&mut engine, path, expected_id.as_ref(), 0) {
                 DeleteDirOutcome::Removed => engine.track_removed(path.clone()),
                 DeleteDirOutcome::RetainedWithIssues => {}
                 DeleteDirOutcome::Aborted => {
@@ -1338,13 +1420,79 @@ enum DeleteDirOutcome {
 }
 
 #[cfg(not(unix))]
+enum WindowsDirCheck {
+    Valid,
+    Gone,
+    Compromised,
+}
+
+#[cfg(not(unix))]
+fn verify_windows_delete_dir<O: TransferObserver>(
+    engine: &mut Engine<'_, O>,
+    dir: &Path,
+    expected_id: Option<&FileIdentity>,
+) -> WindowsDirCheck {
+    let cur_meta = match fs::symlink_metadata(dir) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return WindowsDirCheck::Gone,
+        Err(e) => {
+            engine.record_issue(
+                Some(dir.to_path_buf()),
+                format!("削除対象フォルダーを再確認できません: {e}"),
+            );
+            return WindowsDirCheck::Compromised;
+        }
+    };
+    let cur_is_link = match is_link(dir, &cur_meta) {
+        Ok(l) => l,
+        Err(e) => {
+            engine.record_issue(
+                Some(dir.to_path_buf()),
+                format!("削除対象フォルダーの種類を再確認できません: {e}"),
+            );
+            return WindowsDirCheck::Compromised;
+        }
+    };
+    if cur_is_link || !cur_meta.is_dir() {
+        engine.record_issue(
+            Some(dir.to_path_buf()),
+            "削除中にフォルダーがリンクまたは別項目に差し替えられたため中止しました",
+        );
+        return WindowsDirCheck::Compromised;
+    }
+    if let Some(expected) = expected_id {
+        let Some(cur_id) = FileIdentity::from_path(dir, &cur_meta) else {
+            engine.record_issue(
+                Some(dir.to_path_buf()),
+                "削除対象フォルダーの同一性を再確認できないため中止しました",
+            );
+            return WindowsDirCheck::Compromised;
+        };
+        if !expected.same_object(&cur_id) || !cur_id.is_dir || cur_id.is_symlink {
+            engine.record_issue(
+                Some(dir.to_path_buf()),
+                "削除中にフォルダーが差し替えられたため中止しました",
+            );
+            return WindowsDirCheck::Compromised;
+        }
+    }
+    WindowsDirCheck::Valid
+}
+
+#[cfg(not(unix))]
 fn delete_dir_recursive_windows<O: TransferObserver>(
     engine: &mut Engine<'_, O>,
     dir: &Path,
+    expected_id: Option<&FileIdentity>,
     depth: usize,
 ) -> DeleteDirOutcome {
     if !engine.gate.check_or_wait() {
         return DeleteDirOutcome::Aborted;
+    }
+    match verify_windows_delete_dir(engine, dir, expected_id) {
+        WindowsDirCheck::Valid => {}
+        WindowsDirCheck::Gone => return DeleteDirOutcome::Removed,
+        WindowsDirCheck::Compromised => return DeleteDirOutcome::RetainedWithIssues,
     }
     if depth > MAX_DIR_DEPTH {
         engine.record_issue(Some(dir.to_path_buf()), "フォルダーの階層が深すぎます");
@@ -1365,6 +1513,11 @@ fn delete_dir_recursive_windows<O: TransferObserver>(
     for entry in entries {
         if !engine.gate.check_or_wait() {
             return DeleteDirOutcome::Aborted;
+        }
+        match verify_windows_delete_dir(engine, dir, expected_id) {
+            WindowsDirCheck::Valid => {}
+            WindowsDirCheck::Gone => return DeleteDirOutcome::Removed,
+            WindowsDirCheck::Compromised => return DeleteDirOutcome::RetainedWithIssues,
         }
         let entry = match entry {
             Ok(e) => e,
@@ -1402,7 +1555,8 @@ fn delete_dir_recursive_windows<O: TransferObserver>(
             }
             continue;
         }
-        match delete_dir_recursive_windows(engine, &path, depth + 1) {
+        let child_id = FileIdentity::from_path(&path, &meta);
+        match delete_dir_recursive_windows(engine, &path, child_id.as_ref(), depth + 1) {
             DeleteDirOutcome::Removed => {}
             DeleteDirOutcome::RetainedWithIssues => had_error = true,
             DeleteDirOutcome::Aborted => return DeleteDirOutcome::Aborted,
@@ -1411,6 +1565,11 @@ fn delete_dir_recursive_windows<O: TransferObserver>(
 
     if had_error {
         return DeleteDirOutcome::RetainedWithIssues;
+    }
+    match verify_windows_delete_dir(engine, dir, expected_id) {
+        WindowsDirCheck::Valid => {}
+        WindowsDirCheck::Gone => return DeleteDirOutcome::Removed,
+        WindowsDirCheck::Compromised => return DeleteDirOutcome::RetainedWithIssues,
     }
     match remove_empty_dir(dir) {
         Ok(()) => DeleteDirOutcome::Removed,

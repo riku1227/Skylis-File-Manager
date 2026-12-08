@@ -43,21 +43,34 @@ impl OperationCenter {
         kind: TransferKind,
         window: &Window,
         cx: &mut Context<Self>,
-    ) -> Result<Receiver<TransferResult>, String> {
+    ) -> Result<(Receiver<TransferResult>, Arc<Mutex<BTreeSet<PathBuf>>>), String> {
         file_operations::validate_arguments(&paths, &destination).map_err(|err| err.to_string())?;
         let plan = file_operations::transfer_plan(Self::use_legacy_os_io(cx));
         let backend = plan.backend;
         let lease = PathLease::transfer(kind.into(), &paths, Some(&destination));
+        let modified_directories = Arc::new(Mutex::new(BTreeSet::new()));
+        let modified_out = modified_directories.clone();
         self.submit_transfer_with_plan(
             kind.into(),
             plan,
             lease,
             Some(destination.clone()),
             window.window_handle(),
-            move |worker| file_operations::transfer(&paths, &destination, kind, backend, worker),
+            move |worker| {
+                let outcome =
+                    file_operations::transfer(&paths, &destination, kind, backend, worker);
+                let recorded = worker.take_modified_directories();
+                if !recorded.is_empty() {
+                    modified_directories
+                        .lock()
+                        .unwrap_or_else(|err| err.into_inner())
+                        .extend(recorded);
+                }
+                outcome
+            },
             cx,
         )
-        .map(|(_, result)| result)
+        .map(|(_, result)| (result, modified_out))
     }
 
     pub fn delete(

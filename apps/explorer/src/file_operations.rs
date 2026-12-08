@@ -572,7 +572,43 @@ fn builtin_transfer(
         &mut observer,
     )
     .map_err(anyhow::Error::msg)?;
+    worker.record_modified_directories(
+        summary
+            .modified_destinations
+            .into_iter()
+            .map(strip_windows_verbatim_prefix),
+    );
     Ok(map_transfer_status(summary.status))
+}
+
+fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        strip_windows_verbatim_prefix_impl(path)
+    }
+    #[cfg(not(windows))]
+    {
+        path
+    }
+}
+
+#[cfg(any(windows, test))]
+fn strip_windows_verbatim_prefix_impl(path: PathBuf) -> PathBuf {
+    let Some(raw) = path.to_str() else {
+        return path;
+    };
+    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{unc}"))
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        let bytes = rest.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            PathBuf::from(rest)
+        } else {
+            path
+        }
+    } else {
+        path
+    }
 }
 
 fn builtin_permanent_delete(
@@ -896,6 +932,26 @@ mod tests {
         assert_eq!(prepared, [parent, sibling.clone()]);
         assert_eq!(std::fs::read_to_string(&child).unwrap(), "unchanged");
         assert_eq!(std::fs::read_to_string(&sibling).unwrap(), "sibling");
+    }
+
+    #[test]
+    fn strip_windows_verbatim_prefix_normalizes_drive_and_unc_paths() {
+        assert_eq!(
+            strip_windows_verbatim_prefix_impl(PathBuf::from(r"\\?\C:\Users\demo\sub")),
+            PathBuf::from(r"C:\Users\demo\sub")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix_impl(PathBuf::from(r"\\?\UNC\server\share\dir")),
+            PathBuf::from(r"\\server\share\dir")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix_impl(PathBuf::from(r"\\?\Volume{1234}\dir")),
+            PathBuf::from(r"\\?\Volume{1234}\dir")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix_impl(PathBuf::from(r"C:\Users\demo\sub")),
+            PathBuf::from(r"C:\Users\demo\sub")
+        );
     }
 
     #[cfg(windows)]
