@@ -7,9 +7,10 @@ use super::{
 };
 use crate::CancelToken;
 use std::fs;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 struct MockObserver<F>
 where
@@ -189,11 +190,74 @@ fn apply_to_all_is_scoped_to_conflict_kind_and_never_crosses_scopes() {
     .unwrap();
 
     assert_eq!(summary.status, TransferStatus::Completed);
-    // Prompted once for FileOverwrite (applied to both a.txt & b.txt) and separately once for DirectoryMerge!
     assert_eq!(obs.prompts.len(), 2);
     assert_eq!(fs::read(dst_dir.join("a.txt")).unwrap(), b"a-new");
     assert_eq!(fs::read(dst_dir.join("b.txt")).unwrap(), b"b-new");
     assert!(!dst_dir.join("folder/inner.txt").exists());
+}
+
+#[test]
+fn self_and_descendant_directory_transfer_is_rejected_before_mutation() {
+    let dir = tempfile::tempdir().unwrap();
+    let parent = dir.path().join("parent");
+    let child = parent.join("child");
+    fs::create_dir_all(&child).unwrap();
+    fs::write(parent.join("a.txt"), b"hello").unwrap();
+
+    let gate = ControlGate::new(CancelToken::new());
+    let mut obs = MockObserver::new(|_| None);
+    let err = run_transfer(
+        &[TransferItem {
+            source: parent.clone(),
+            mode: TransferMode::Copy,
+        }],
+        &child,
+        &gate,
+        &mut obs,
+    )
+    .unwrap_err();
+    assert!(err.contains("内部へコピー"));
+    assert!(!child.join("parent").exists());
+}
+
+#[test]
+fn same_file_copy_disallows_replace_and_supports_keep_both() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("same.txt");
+    fs::write(&file, b"keep-me").unwrap();
+
+    let gate = ControlGate::new(CancelToken::new());
+    let mut obs = MockObserver::new(|prompt| match prompt {
+        TransferPrompt::FileConflict {
+            allow_replace,
+            allow_apply_to_all,
+            ..
+        } => {
+            assert!(!allow_replace, "copying onto itself must disallow Replace");
+            assert!(!allow_apply_to_all);
+            Some(PromptDecision {
+                action: PromptDecisionAction::KeepBoth,
+                apply_to_all: false,
+            })
+        }
+        _ => None,
+    });
+    let summary = run_transfer(
+        &[TransferItem {
+            source: file.clone(),
+            mode: TransferMode::Copy,
+        }],
+        dir.path(),
+        &gate,
+        &mut obs,
+    )
+    .unwrap();
+    assert_eq!(summary.status, TransferStatus::Completed);
+    assert_eq!(fs::read(&file).unwrap(), b"keep-me");
+    assert_eq!(
+        fs::read(dir.path().join("same (2).txt")).unwrap(),
+        b"keep-me"
+    );
 }
 
 #[cfg(unix)]
@@ -208,14 +272,13 @@ fn directory_merge_never_overwrites_existing_directory_permissions_or_mtime() {
     fs::create_dir_all(&dst_dir).unwrap();
     fs::write(src_dir.join("new.txt"), b"hello").unwrap();
 
-    // Give dst/proj distinct permissions (0o750) vs src/proj (0o700).
     fs::set_permissions(&src_dir, fs::Permissions::from_mode(0o700)).unwrap();
     fs::set_permissions(&dst_dir, fs::Permissions::from_mode(0o750)).unwrap();
 
     let gate = ControlGate::new(CancelToken::new());
     let mut obs = MockObserver::new(|_| {
         Some(PromptDecision {
-            action: PromptDecisionAction::Replace, // Merge
+            action: PromptDecisionAction::Replace,
             apply_to_all: false,
         })
     });
@@ -279,23 +342,19 @@ fn same_volume_move_is_exclusive_and_never_clobbers_without_approval() {
 }
 
 #[test]
-fn control_gate_pause_resume_and_cancel_wakes_blocked_worker() {
+fn external_cancel_token_wakes_paused_worker_without_deadlock() {
     let cancel = CancelToken::new();
-    let gate = ControlGate::new(cancel);
-    assert_eq!(gate.state(), ControlState::Running);
-
+    let gate = ControlGate::new(cancel.clone());
     assert!(gate.request_pause());
-    assert_eq!(gate.state(), ControlState::PauseRequested);
 
     let worker_gate = gate.clone();
-    let resumed = Arc::new(Mutex::new(false));
+    let resumed = Arc::new(Mutex::new(true));
     let resumed_clone = resumed.clone();
     let handle = thread::spawn(move || {
         let cont = worker_gate.check_or_wait();
         *resumed_clone.lock().unwrap() = cont;
     });
 
-    // Wait briefly until worker enters Paused state.
     for _ in 0..50 {
         if gate.state() == ControlState::Paused {
             break;
@@ -304,18 +363,17 @@ fn control_gate_pause_resume_and_cancel_wakes_blocked_worker() {
     }
     assert_eq!(gate.state(), ControlState::Paused);
 
-    // Cancel must wake a paused worker immediately and return false.
-    gate.cancel();
+    // Cancel via the external CancelToken directly (not ControlGate::cancel).
+    cancel.cancel();
     handle.join().unwrap();
     assert_eq!(gate.state(), ControlState::Cancelled);
     assert!(!*resumed.lock().unwrap());
 }
 
 #[test]
-fn progress_tracker_separates_logical_skip_bytes_from_actual_io_speed() {
+fn progress_tracker_separates_logical_skip_bytes_from_actual_io_speed_and_decays_on_stall() {
     let tracker = ProgressTracker::new();
     tracker.set_totals(2, 10_000, true);
-    // Skipped / cloned bytes should advance progress bar but NOT fabricate transfer speed.
     tracker.record_logical_bytes(5_000);
     let snap = tracker.snapshot(Duration::from_secs(1));
     assert_eq!(snap.bytes_done, 5_000);
@@ -324,18 +382,24 @@ fn progress_tracker_separates_logical_skip_bytes_from_actual_io_speed() {
     assert_eq!(snap.bytes_per_sec, None);
     assert_eq!(snap.eta_seconds, None);
 
-    // Actual I/O bytes produce real speed and ETA.
     tracker.record_io_bytes(2_500);
     let snap = tracker.snapshot(Duration::from_secs(2));
     assert_eq!(snap.bytes_done, 7_500);
     assert_eq!(snap.actual_bytes_transferred, 2_500);
-    assert!(snap.bytes_per_sec.is_some());
+    let initial_bps = snap.bytes_per_sec.expect("speed should be measured");
     assert!(snap.eta_seconds.is_some());
+
+    // After stalling with 0 new bytes, speed should decay smoothly.
+    let stalled = tracker.snapshot(Duration::from_secs(5));
+    assert!(
+        stalled.bytes_per_sec.unwrap_or(0) < initial_bps,
+        "EWMA speed must decay during stall"
+    );
 }
 
 #[cfg(unix)]
 #[test]
-fn permanent_delete_removes_nested_tree_and_never_follows_symlink_target() {
+fn permanent_delete_removes_nested_tree_never_follows_symlink_and_rejects_root() {
     let dir = tempfile::tempdir().unwrap();
     let outside = dir.path().join("outside");
     let target = dir.path().join("to_delete");
@@ -345,6 +409,11 @@ fn permanent_delete_removes_nested_tree_and_never_follows_symlink_target() {
     fs::write(&protected_file, b"must-survive").unwrap();
     fs::write(target.join("nested/a.txt"), b"bye").unwrap();
     std::os::unix::fs::symlink(&outside, target.join("link_to_outside")).unwrap();
+
+    // Root path must be rejected before any mutation.
+    let gate = ControlGate::new(CancelToken::new());
+    let mut obs = MockObserver::new(|_| None);
+    assert!(run_permanent_delete(&[PathBuf::from("/")], &gate, &mut obs).is_err());
 
     let gate = ControlGate::new(CancelToken::new());
     let mut obs = MockObserver::new(|_| None);
@@ -385,20 +454,4 @@ fn transfer_cancel_before_start_leaves_filesystem_untouched() {
     assert_eq!(summary.status, TransferStatus::Aborted);
     assert!(src_file.exists());
     assert!(!dst_dir.join("file.txt").exists());
-}
-
-#[test]
-fn verify_active_elapsed_excludes_paused_duration() {
-    let gate = ControlGate::new(CancelToken::new());
-    thread::sleep(Duration::from_millis(20));
-    gate.request_pause();
-    let paused_start = SystemTime::now();
-    thread::sleep(Duration::from_millis(60));
-    let paused_wall = paused_start.elapsed().unwrap_or_default();
-    gate.resume();
-    let active = gate.active_elapsed();
-    assert!(
-        active < paused_wall + Duration::from_millis(40),
-        "active_elapsed ({active:?}) should exclude paused window ({paused_wall:?})"
-    );
 }

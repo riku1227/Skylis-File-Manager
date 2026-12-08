@@ -12,6 +12,9 @@ const STATE_PAUSE_REQUESTED: u8 = 1;
 const STATE_PAUSED: u8 = 2;
 const STATE_CANCELLED: u8 = 3;
 
+/// Polling timeout while paused so external `CancelToken::cancel()` calls also wake the worker.
+const PAUSE_WAIT_SLICE: Duration = Duration::from_millis(50);
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ControlState {
     Running,
@@ -97,9 +100,10 @@ impl ControlGate {
     }
 
     /// Requests the worker to pause at the next safe point.
-    /// Returns `false` if already cancelled.
+    /// Does not start `paused_since` until the worker actually reaches the safe point
+    /// (preventing artificial speed spikes from in-flight I/O).
     pub fn request_pause(&self) -> bool {
-        let mut clock = self.inner.mu.lock().unwrap_or_else(|e| e.into_inner());
+        let _clock = self.inner.mu.lock().unwrap_or_else(|e| e.into_inner());
         if self.is_cancelled() {
             return false;
         }
@@ -108,9 +112,6 @@ impl ControlGate {
             self.inner
                 .state
                 .store(STATE_PAUSE_REQUESTED, Ordering::Release);
-            if clock.paused_since.is_none() {
-                clock.paused_since = Some(Instant::now());
-            }
             self.inner.cv.notify_all();
         }
         true
@@ -137,7 +138,10 @@ impl ControlGate {
     /// Cancels execution immediately and wakes every thread waiting on pause.
     pub fn cancel(&self) {
         self.inner.cancel.cancel();
-        let _clock = self.inner.mu.lock().unwrap_or_else(|e| e.into_inner());
+        let mut clock = self.inner.mu.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(since) = clock.paused_since.take() {
+            clock.paused_total = clock.paused_total.saturating_add(since.elapsed());
+        }
         self.inner.state.store(STATE_CANCELLED, Ordering::Release);
         self.inner.cv.notify_all();
     }
@@ -157,6 +161,10 @@ impl ControlGate {
         let mut clock = self.inner.mu.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             if self.is_cancelled() {
+                if let Some(since) = clock.paused_since.take() {
+                    clock.paused_total = clock.paused_total.saturating_add(since.elapsed());
+                }
+                self.inner.state.store(STATE_CANCELLED, Ordering::Release);
                 return false;
             }
             match self.inner.state.load(Ordering::Acquire) {
@@ -166,10 +174,20 @@ impl ControlGate {
                     if clock.paused_since.is_none() {
                         clock.paused_since = Some(Instant::now());
                     }
-                    clock = self.inner.cv.wait(clock).unwrap_or_else(|e| e.into_inner());
+                    let (guard, _) = self
+                        .inner
+                        .cv
+                        .wait_timeout(clock, PAUSE_WAIT_SLICE)
+                        .unwrap_or_else(|e| e.into_inner());
+                    clock = guard;
                 }
                 STATE_PAUSED => {
-                    clock = self.inner.cv.wait(clock).unwrap_or_else(|e| e.into_inner());
+                    let (guard, _) = self
+                        .inner
+                        .cv
+                        .wait_timeout(clock, PAUSE_WAIT_SLICE)
+                        .unwrap_or_else(|e| e.into_inner());
+                    clock = guard;
                 }
                 _ => return false,
             }

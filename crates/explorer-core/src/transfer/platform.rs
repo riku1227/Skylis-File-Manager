@@ -16,33 +16,93 @@ use std::time::SystemTime;
 pub const STREAM_CHUNK_BYTES: usize = 1024 * 1024;
 
 /// Fingerprint used to verify that a source entry was not replaced or modified
-/// before removing it at the end of a cross-volume Move.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// before removing it at the end of a cross-volume Move, and to detect same-entity transfers.
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FileIdentity {
     #[cfg(unix)]
     pub dev: u64,
     #[cfg(unix)]
     pub ino: u64,
+    #[cfg(windows)]
+    pub volume_serial: u32,
+    #[cfg(windows)]
+    pub file_index: u64,
     pub len: u64,
     pub modified: Option<SystemTime>,
     pub is_symlink: bool,
     pub is_dir: bool,
+    pub link_target: Option<PathBuf>,
 }
 
 impl FileIdentity {
-    pub fn from_metadata(meta: &Metadata) -> Self {
+    pub fn from_path(path: &Path, meta: &Metadata) -> Option<Self> {
+        let is_symlink = meta.file_type().is_symlink();
+        let link_target = if is_symlink {
+            fs::read_link(path).ok()
+        } else {
+            None
+        };
         #[cfg(unix)]
-        use std::os::unix::fs::MetadataExt;
-        Self {
-            #[cfg(unix)]
-            dev: meta.dev(),
-            #[cfg(unix)]
-            ino: meta.ino(),
-            len: meta.len(),
-            modified: meta.modified().ok(),
-            is_symlink: meta.file_type().is_symlink(),
-            is_dir: meta.is_dir(),
+        {
+            use std::os::unix::fs::MetadataExt;
+            Some(Self {
+                dev: meta.dev(),
+                ino: meta.ino(),
+                len: meta.len(),
+                modified: meta.modified().ok(),
+                is_symlink,
+                is_dir: meta.is_dir(),
+                link_target,
+            })
         }
+        #[cfg(windows)]
+        {
+            let (volume_serial, file_index) = windows_file_id(path)?;
+            Some(Self {
+                volume_serial,
+                file_index,
+                len: meta.len(),
+                modified: meta.modified().ok(),
+                is_symlink,
+                is_dir: meta.is_dir(),
+                link_target,
+            })
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            Some(Self {
+                len: meta.len(),
+                modified: meta.modified().ok(),
+                is_symlink,
+                is_dir: meta.is_dir(),
+                link_target,
+            })
+        }
+    }
+
+    /// Returns `true` if `self` and `other` point to the exact same filesystem object.
+    pub fn same_object(&self, other: &Self) -> bool {
+        #[cfg(unix)]
+        {
+            self.dev == other.dev && self.ino == other.ino
+        }
+        #[cfg(windows)]
+        {
+            self.volume_serial == other.volume_serial && self.file_index == other.file_index
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = other;
+            false
+        }
+    }
+
+    /// Strict verification for Stage 3 source deletion: requires both known mtime and exact match.
+    pub fn verified_unchanged(&self, current: &Self) -> bool {
+        if self.modified.is_none() || current.modified.is_none() {
+            return false;
+        }
+        self == current
     }
 }
 
@@ -75,14 +135,12 @@ pub fn is_cloud_placeholder(meta: &Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
-        // FILE_ATTRIBUTE_RECALL_ON_OPEN (0x00040000) | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS (0x00400000)
         const RECALL_MASK: u32 = 0x0004_0000 | 0x0040_0000;
         meta.file_attributes() & RECALL_MASK != 0
     }
     #[cfg(target_os = "macos")]
     {
         use std::os::macos::fs::MetadataExt;
-        // SF_DATALESS = 0x40000000
         const SF_DATALESS: u32 = 0x4000_0000;
         meta.st_flags() & SF_DATALESS != 0
     }
@@ -91,13 +149,6 @@ pub fn is_cloud_placeholder(meta: &Metadata) -> bool {
         let _ = meta;
         false
     }
-}
-
-/// Returns the device/volume identifier for mount-boundary checks during recursive delete.
-#[cfg(unix)]
-pub fn device_id(meta: &Metadata) -> u64 {
-    use std::os::unix::fs::MetadataExt;
-    meta.dev()
 }
 
 /// Exclusive atomic rename that NEVER overwrites an existing destination.
@@ -152,10 +203,7 @@ pub fn rename_exclusive(source: &Path, destination: &Path) -> io::Result<()> {
         };
         if rc != 0 {
             let err = io::Error::last_os_error();
-            if matches!(
-                err.raw_os_error(),
-                Some(libc::ENOSYS | libc::EOPNOTSUPP | libc::EINVAL)
-            ) {
+            if matches!(err.raw_os_error(), Some(libc::ENOSYS | libc::EOPNOTSUPP)) {
                 return unix_exclusive_rename_fallback(source, destination);
             }
             return Err(err);
@@ -176,25 +224,36 @@ pub fn rename_exclusive(source: &Path, destination: &Path) -> io::Result<()> {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn unix_exclusive_rename_fallback(source: &Path, destination: &Path) -> io::Result<()> {
-    // Fallback for FAT32/exFAT/FUSE filesystems that do not support RENAME_NOREPLACE / RENAME_EXCL.
-    // For regular files, hard-link + unlink is atomic where supported; otherwise check symlink_metadata.
+    // Fallback strictly for filesystems that return ENOSYS/EOPNOTSUPP (e.g. FAT32/exFAT/FUSE).
     if fs::symlink_metadata(destination).is_ok() {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
             "destination already exists",
         ));
     }
-    if fs::hard_link(source, destination).is_ok() {
-        let _ = fs::remove_file(source);
-        return Ok(());
+    match fs::hard_link(source, destination) {
+        Ok(()) => {
+            if let Err(err) = fs::remove_file(source) {
+                // Roll back the new link to avoid silently leaving duplicate hard links.
+                let _ = fs::remove_file(destination);
+                return Err(err);
+            }
+            Ok(())
+        }
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists || is_cross_device_error(&err) => {
+            Err(err)
+        }
+        Err(_) => {
+            // Hard links unsupported (e.g. FAT32/exFAT/directory): re-check and rename.
+            if fs::symlink_metadata(destination).is_ok() {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "destination already exists",
+                ));
+            }
+            fs::rename(source, destination)
+        }
     }
-    if fs::symlink_metadata(destination).is_ok() {
-        return Err(io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            "destination already exists",
-        ));
-    }
-    fs::rename(source, destination)
 }
 
 /// Replaces `destination` with `source` ONLY after explicit user conflict approval.
@@ -202,8 +261,7 @@ pub fn rename_replace_approved(source: &Path, destination: &Path) -> io::Result<
     #[cfg(windows)]
     {
         use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_REPLACE_EXISTING, MoveFileExW};
-        // Clear read-only attribute on destination only after explicit replacement approval.
-        clear_readonly_if_needed(destination);
+        windows_clear_readonly_attr(destination);
         let src = windows_extended_path(source)?;
         let dst = windows_extended_path(destination)?;
         if unsafe { MoveFileExW(src.as_ptr(), dst.as_ptr(), MOVEFILE_REPLACE_EXISTING) } == 0 {
@@ -225,7 +283,6 @@ pub fn is_cross_device_error(err: &io::Error) -> bool {
     }
     #[cfg(windows)]
     {
-        // ERROR_NOT_SAME_DEVICE = 17
         err.raw_os_error() == Some(17)
     }
     #[cfg(not(any(unix, windows)))]
@@ -244,7 +301,11 @@ pub fn copy_symlink(source: &Path, destination: &Path) -> io::Result<()> {
     }
     #[cfg(windows)]
     {
-        let is_dir_link = fs::metadata(source).is_ok_and(|m| m.is_dir());
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY;
+        // Inspect the symlink itself so dangling directory symlinks are preserved accurately.
+        let is_dir_link = fs::symlink_metadata(source)
+            .is_ok_and(|m| m.file_attributes() & FILE_ATTRIBUTE_DIRECTORY != 0);
         if is_dir_link {
             std::os::windows::fs::symlink_dir(&target, destination)
         } else {
@@ -303,13 +364,10 @@ pub fn try_apfs_clone(source: &Path, staging_path: &Path) -> io::Result<bool> {
 /// Copies regular file data from `source` to a new file at `staging_path`.
 ///
 /// - On Windows: uses `CopyFile2` (creating `staging_path` exclusively via `COPY_FILE_FAIL_IF_EXISTS`,
-///   avoiding the `HIDDEN` pre-creation conflict, preserving ADS, and checking `ControlGate` in the
-///   progress callback).
+///   preserving ADS, and checking `ControlGate` in the progress callback).
 /// - On macOS: tries APFS `clonefile` first; on cross-volume / non-APFS falls back to streaming copy
-///   with pause/cancel checks and preserves permissions/timestamps.
+///   and delegates metadata (xattr / ACL / Finder flags) to `fcopyfile(..., COPYFILE_METADATA)`.
 /// - On Linux/other Unix: streaming copy with pause/cancel checks and preserves permissions/timestamps.
-///
-/// Returns `Ok(true)` if copied via instant CoW clone, `Ok(false)` if copied via I/O.
 pub fn copy_regular_file_to_staging(
     source: &Path,
     staging_path: &Path,
@@ -323,8 +381,7 @@ pub fn copy_regular_file_to_staging(
 
     #[cfg(windows)]
     {
-        let _ = source_meta;
-        windows_copy_file2(source, staging_path, gate, progress)?;
+        windows_copy_file2(source, staging_path, source_meta.len(), gate, progress)?;
         Ok(false)
     }
 
@@ -404,13 +461,37 @@ fn streaming_copy_to_staging(
         }
     }
 
-    // Preserve modified timestamp before applying restrictive permissions.
+    // Flush data BEFORE restoring timestamps and restrictive permissions.
+    writer.flush()?;
+
+    // On macOS, best-effort copy xattrs/ACLs/Finder metadata via fcopyfile(COPYFILE_METADATA).
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::fd::AsRawFd;
+        const COPYFILE_XATTR: u32 = 1 << 2;
+        const COPYFILE_STAT: u32 = 1 << 1;
+        unsafe extern "C" {
+            fn fcopyfile(
+                from: libc::c_int,
+                to: libc::c_int,
+                state: *mut libc::c_void,
+                flags: u32,
+            ) -> libc::c_int;
+        }
+        let _ = unsafe {
+            fcopyfile(
+                reader.as_raw_fd(),
+                writer.as_raw_fd(),
+                std::ptr::null_mut(),
+                COPYFILE_XATTR | COPYFILE_STAT,
+            )
+        };
+    }
+
     if let Ok(modified) = source_meta.modified() {
         let _ = writer.set_modified(modified);
     }
-    writer.flush()?;
 
-    // Apply source permissions (preserving executable bits; stripping setuid/setgid for safety).
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -421,7 +502,7 @@ fn streaming_copy_to_staging(
     Ok(())
 }
 
-/// Restores directory mtime and read-only permissions ONLY for directories newly created
+/// Restores directory mtime and safe attributes ONLY for directories newly created
 /// by the current transfer job. Never call on merged pre-existing directories.
 pub fn finalize_new_directory(dst_dir: &Path, source_meta: &Metadata) {
     #[cfg(unix)]
@@ -437,13 +518,20 @@ pub fn finalize_new_directory(dst_dir: &Path, source_meta: &Metadata) {
     {
         use std::os::windows::fs::MetadataExt;
         use windows_sys::Win32::Storage::FileSystem::{
-            FILE_ATTRIBUTE_READONLY, SetFileAttributesW,
+            FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_READONLY,
+            SetFileAttributesW,
         };
-        if source_meta.file_attributes() & FILE_ATTRIBUTE_READONLY != 0 {
-            if let Ok(wide) = windows_extended_path(dst_dir) {
-                unsafe {
-                    SetFileAttributesW(wide.as_ptr(), source_meta.file_attributes());
-                }
+        if let Ok(modified) = source_meta.modified() {
+            let _ = windows_set_dir_mtime(dst_dir, modified);
+        }
+        const COPYABLE_ATTRS: u32 =
+            FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_ARCHIVE;
+        let attrs = source_meta.file_attributes() & COPYABLE_ATTRS;
+        if attrs != 0
+            && let Ok(wide) = windows_extended_path(dst_dir)
+        {
+            unsafe {
+                SetFileAttributesW(wide.as_ptr(), attrs);
             }
         }
     }
@@ -483,44 +571,64 @@ fn set_path_mtime_unix(path: &Path, modified: SystemTime) -> io::Result<()> {
     Ok(())
 }
 
-/// Removes a file or symlink, clearing read-only attribute if needed (only called for approved deletions).
+/// Removes a file or symlink without ever modifying symlink targets.
 pub fn remove_file_or_link(path: &Path) -> io::Result<()> {
-    clear_readonly_if_needed(path);
     #[cfg(windows)]
     {
-        // On Windows, directory symlinks/junctions are removed with remove_dir.
+        windows_clear_readonly_attr(path);
         if let Ok(meta) = fs::symlink_metadata(path)
             && meta.is_dir()
         {
             return fs::remove_dir(path);
         }
     }
+    #[cfg(target_os = "macos")]
+    {
+        macos_clear_immutable_no_follow(path);
+    }
     fs::remove_file(path)
 }
 
-/// Removes an empty directory, clearing read-only attribute if needed.
+/// Removes an empty directory without following symlinks.
 pub fn remove_empty_dir(path: &Path) -> io::Result<()> {
-    clear_readonly_if_needed(path);
+    #[cfg(windows)]
+    {
+        windows_clear_readonly_attr(path);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos_clear_immutable_no_follow(path);
+    }
     fs::remove_dir(path)
 }
 
-fn clear_readonly_if_needed(path: &Path) {
-    if let Ok(meta) = fs::symlink_metadata(path) {
-        let mut perms = meta.permissions();
-        if perms.readonly() {
-            #[allow(clippy::permissions_set_readonly_false)]
-            perms.set_readonly(false);
-            let _ = fs::set_permissions(path, perms);
+#[cfg(target_os = "macos")]
+fn macos_clear_immutable_no_follow(path: &Path) {
+    use std::ffi::CString;
+    use std::os::macos::fs::MetadataExt;
+    use std::os::unix::ffi::OsStrExt;
+    const UF_IMMUTABLE: u32 = 0x0000_0002;
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && !meta.file_type().is_symlink()
+        && meta.st_flags() & UF_IMMUTABLE != 0
+        && let Ok(cpath) = CString::new(path.as_os_str().as_bytes())
+    {
+        unsafe {
+            libc::chflags(cpath.as_ptr(), meta.st_flags() & !UF_IMMUTABLE);
         }
     }
 }
 
 /// Ensures a newly created directory is writable while children are being populated.
+/// Never follows symlinks.
 pub fn ensure_writable_dir(path: &Path) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        if let Ok(meta) = fs::symlink_metadata(path) {
+        if let Ok(meta) = fs::symlink_metadata(path)
+            && meta.is_dir()
+            && !meta.file_type().is_symlink()
+        {
             let mode = meta.permissions().mode();
             if mode & 0o200 == 0 {
                 let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode | 0o700));
@@ -529,15 +637,19 @@ pub fn ensure_writable_dir(path: &Path) {
     }
     #[cfg(windows)]
     {
-        clear_readonly_if_needed(path);
+        windows_clear_readonly_attr(path);
     }
 }
 
-/// Verifies that no component below `root` is a symlink/junction redirect.
-pub fn check_relative_link_boundary(root: &Path, relative: &Path) -> io::Result<()> {
+/// Verifies that no intermediate parent component below `root` is a symlink/junction redirect.
+/// The final component is NOT rejected here so normal file/symlink conflict resolution can handle it.
+pub fn check_parent_link_boundary(root: &Path, relative: &Path) -> io::Result<()> {
     use std::path::Component;
+    let Some(parent_rel) = relative.parent() else {
+        return Ok(());
+    };
     let mut current = root.to_path_buf();
-    for component in relative.components() {
+    for component in parent_rel.components() {
         match component {
             Component::Normal(name) => {
                 current.push(name);
@@ -546,7 +658,10 @@ pub fn check_relative_link_boundary(root: &Path, relative: &Path) -> io::Result<
                         if is_link(&current, &meta)? {
                             return Err(io::Error::new(
                                 io::ErrorKind::PermissionDenied,
-                                format!("宛先パスにリンクが含まれています: {}", current.display()),
+                                format!(
+                                    "宛先パスの中間にリンクが含まれています: {}",
+                                    current.display()
+                                ),
                             ));
                         }
                     }
@@ -562,6 +677,351 @@ pub fn check_relative_link_boundary(root: &Path, relative: &Path) -> io::Result<
                 ));
             }
         }
+    }
+    Ok(())
+}
+
+/// FD-based recursive delete on Unix using `openat(O_DIRECTORY | O_NOFOLLOW)` + `fstat`
+/// (`st_dev == root_dev`) + `unlinkat` to eliminate symlink-swap TOCTOU and mount-boundary crossings.
+#[cfg(unix)]
+pub fn unix_delete_dir_fd_based(
+    dir_path: &Path,
+    gate: &ControlGate,
+    max_depth: usize,
+    on_issue: &mut impl FnMut(PathBuf, String),
+) -> UnixDeleteOutcome {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let Ok(cpath) = CString::new(dir_path.as_os_str().as_bytes()) else {
+        on_issue(
+            dir_path.to_path_buf(),
+            "パスにNUL文字が含まれています".into(),
+        );
+        return UnixDeleteOutcome::RetainedWithIssues;
+    };
+    let fd = unsafe {
+        libc::open(
+            cpath.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::NotFound {
+            return UnixDeleteOutcome::Removed;
+        }
+        on_issue(
+            dir_path.to_path_buf(),
+            format!("フォルダーを開けません: {err}"),
+        );
+        return UnixDeleteOutcome::RetainedWithIssues;
+    }
+
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(fd, &mut st) } != 0 {
+        let err = io::Error::last_os_error();
+        unsafe { libc::close(fd) };
+        on_issue(
+            dir_path.to_path_buf(),
+            format!("フォルダー情報を取得できません: {err}"),
+        );
+        return UnixDeleteOutcome::RetainedWithIssues;
+    }
+    let root_dev = st.st_dev;
+
+    // Make writable if needed before deleting children.
+    if (st.st_mode & 0o200) == 0 {
+        unsafe {
+            libc::fchmod(fd, (st.st_mode & 0o7777) | 0o700);
+        }
+    }
+
+    let child_outcome =
+        unix_delete_dir_children_fd(fd, dir_path, root_dev, gate, 0, max_depth, on_issue);
+    // `unix_delete_dir_children_fd` closes `fd` via `closedir`.
+    match child_outcome {
+        UnixDeleteOutcome::Aborted => UnixDeleteOutcome::Aborted,
+        UnixDeleteOutcome::RetainedWithIssues => UnixDeleteOutcome::RetainedWithIssues,
+        UnixDeleteOutcome::Removed => match remove_empty_dir(dir_path) {
+            Ok(()) => UnixDeleteOutcome::Removed,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => UnixDeleteOutcome::Removed,
+            Err(e) => {
+                on_issue(
+                    dir_path.to_path_buf(),
+                    format!("フォルダーを削除できません: {e}"),
+                );
+                UnixDeleteOutcome::RetainedWithIssues
+            }
+        },
+    }
+}
+
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum UnixDeleteOutcome {
+    Removed,
+    RetainedWithIssues,
+    Aborted,
+}
+
+#[cfg(unix)]
+fn unix_delete_dir_children_fd(
+    dir_fd: libc::c_int,
+    dir_path: &Path,
+    root_dev: libc::dev_t,
+    gate: &ControlGate,
+    depth: usize,
+    max_depth: usize,
+    on_issue: &mut impl FnMut(PathBuf, String),
+) -> UnixDeleteOutcome {
+    use std::ffi::{CStr, OsStr};
+    use std::os::unix::ffi::OsStrExt;
+
+    if depth > max_depth {
+        unsafe { libc::close(dir_fd) };
+        on_issue(
+            dir_path.to_path_buf(),
+            "フォルダーの階層が深すぎます".into(),
+        );
+        return UnixDeleteOutcome::RetainedWithIssues;
+    }
+
+    // `fdopendir` takes ownership of `dir_fd` on success.
+    let dir_ptr = unsafe { libc::fdopendir(dir_fd) };
+    if dir_ptr.is_null() {
+        let err = io::Error::last_os_error();
+        unsafe { libc::close(dir_fd) };
+        on_issue(
+            dir_path.to_path_buf(),
+            format!("フォルダーを読み取れません: {err}"),
+        );
+        return UnixDeleteOutcome::RetainedWithIssues;
+    }
+
+    let mut had_error = false;
+    let mut aborted = false;
+
+    loop {
+        if !gate.check_or_wait() {
+            aborted = true;
+            break;
+        }
+        // Clear errno before readdir to distinguish end-of-stream from error.
+        set_errno(0);
+        let entry = unsafe { libc::readdir(dir_ptr) };
+        if entry.is_null() {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error().unwrap_or(0) != 0 {
+                had_error = true;
+                on_issue(
+                    dir_path.to_path_buf(),
+                    format!("フォルダー内の項目を読み取れません: {err}"),
+                );
+            }
+            break;
+        }
+        let name_cstr = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
+        let name_bytes = name_cstr.to_bytes();
+        if name_bytes == b"." || name_bytes == b".." {
+            continue;
+        }
+        let child_path = dir_path.join(OsStr::from_bytes(name_bytes));
+
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe {
+            libc::fstatat(
+                dir_fd,
+                name_cstr.as_ptr(),
+                &mut st,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        } != 0
+        {
+            let err = io::Error::last_os_error();
+            if err.kind() != io::ErrorKind::NotFound {
+                had_error = true;
+                on_issue(child_path, format!("項目を確認できません: {err}"));
+            }
+            continue;
+        }
+
+        let is_dir = (st.st_mode & libc::S_IFMT) == libc::S_IFDIR;
+        if !is_dir {
+            if unsafe { libc::unlinkat(dir_fd, name_cstr.as_ptr(), 0) } != 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() != io::ErrorKind::NotFound {
+                    had_error = true;
+                    on_issue(child_path, format!("削除できません: {err}"));
+                }
+            }
+            continue;
+        }
+
+        if st.st_dev != root_dev {
+            had_error = true;
+            on_issue(
+                child_path,
+                "別のマウントポイント配下は自動削除しません".into(),
+            );
+            continue;
+        }
+
+        let child_fd = unsafe {
+            libc::openat(
+                dir_fd,
+                name_cstr.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if child_fd < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() != io::ErrorKind::NotFound {
+                had_error = true;
+                on_issue(child_path, format!("サブフォルダーを開けません: {err}"));
+            }
+            continue;
+        }
+
+        let mut child_st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(child_fd, &mut child_st) } != 0 || child_st.st_dev != root_dev {
+            unsafe { libc::close(child_fd) };
+            had_error = true;
+            on_issue(
+                child_path,
+                "マウント境界またはサブフォルダーの検証に失敗しました".into(),
+            );
+            continue;
+        }
+        if (child_st.st_mode & 0o200) == 0 {
+            unsafe {
+                libc::fchmod(child_fd, (child_st.st_mode & 0o7777) | 0o700);
+            }
+        }
+
+        match unix_delete_dir_children_fd(
+            child_fd,
+            &child_path,
+            root_dev,
+            gate,
+            depth + 1,
+            max_depth,
+            on_issue,
+        ) {
+            UnixDeleteOutcome::Aborted => {
+                aborted = true;
+                break;
+            }
+            UnixDeleteOutcome::RetainedWithIssues => {
+                had_error = true;
+            }
+            UnixDeleteOutcome::Removed => {
+                if unsafe { libc::unlinkat(dir_fd, name_cstr.as_ptr(), libc::AT_REMOVEDIR) } != 0 {
+                    let err = io::Error::last_os_error();
+                    if err.kind() != io::ErrorKind::NotFound {
+                        had_error = true;
+                        on_issue(child_path, format!("フォルダーを削除できません: {err}"));
+                    }
+                }
+            }
+        }
+    }
+
+    unsafe {
+        libc::closedir(dir_ptr);
+    }
+
+    if aborted {
+        UnixDeleteOutcome::Aborted
+    } else if had_error {
+        UnixDeleteOutcome::RetainedWithIssues
+    } else {
+        UnixDeleteOutcome::Removed
+    }
+}
+
+#[cfg(unix)]
+fn set_errno(val: libc::c_int) {
+    #[cfg(target_os = "linux")]
+    unsafe {
+        *libc::__errno_location() = val;
+    }
+    #[cfg(target_os = "macos")]
+    unsafe {
+        *libc::__error() = val;
+    }
+}
+
+#[cfg(windows)]
+fn windows_file_id(path: &Path) -> Option<(u32, u64)> {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        GetFileInformationByHandle,
+    };
+
+    let file = OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)
+        .ok()?;
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
+    if ok == 0 {
+        return None;
+    }
+    let file_index = ((info.nFileIndexHigh as u64) << 32) | (info.nFileIndexLow as u64);
+    Some((info.dwVolumeSerialNumber, file_index))
+}
+
+#[cfg(windows)]
+fn windows_clear_readonly_attr(path: &Path) {
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_READONLY, GetFileAttributesW, INVALID_FILE_ATTRIBUTES, SetFileAttributesW,
+    };
+    let Ok(wide) = windows_extended_path(path) else {
+        return;
+    };
+    let attrs = unsafe { GetFileAttributesW(wide.as_ptr()) };
+    if attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_READONLY) != 0 {
+        // SetFileAttributesW acts on the reparse point itself without following symlink targets.
+        unsafe {
+            SetFileAttributesW(wide.as_ptr(), attrs & !FILE_ATTRIBUTE_READONLY);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn windows_set_dir_mtime(path: &Path, modified: SystemTime) -> io::Result<()> {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, SetFileTime,
+    };
+    // FILETIME epoch is 1601-01-01; Unix epoch is 11,644,473,600 seconds later.
+    const UNIX_TO_WIN_SECS: u64 = 11_644_473_600;
+    let dur = modified
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap_or_default();
+    let ticks = dur
+        .as_secs()
+        .saturating_add(UNIX_TO_WIN_SECS)
+        .saturating_mul(10_000_000)
+        .saturating_add((dur.subsec_nanos() / 100) as u64);
+    let ft = FILETIME {
+        dwLowDateTime: (ticks & 0xFFFF_FFFF) as u32,
+        dwHighDateTime: (ticks >> 32) as u32,
+    };
+    let dir = OpenOptions::new()
+        .access_mode(FILE_WRITE_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    if unsafe { SetFileTime(dir.as_raw_handle(), std::ptr::null(), std::ptr::null(), &ft) } == 0 {
+        return Err(io::Error::last_os_error());
     }
     Ok(())
 }
@@ -599,36 +1059,68 @@ fn windows_reparse_tag(path: &Path) -> io::Result<u32> {
     })
 }
 
+/// Converts any path to a normalized extended-length UTF-16 NUL-terminated path (`\\?\...` or `\\?\UNC\...`)
+/// via `GetFullPathNameW` so relative paths, `/` separators, and `.`/`..` components are never corrupted.
 #[cfg(windows)]
 fn windows_extended_path(path: &Path) -> io::Result<Vec<u16>> {
     use std::os::windows::ffi::OsStrExt;
-    let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
-    if wide.contains(&0) {
+    use windows_sys::Win32::Storage::FileSystem::GetFullPathNameW;
+
+    let mut raw: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if raw.contains(&0) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "NUL byte in path",
         ));
     }
     // Already verbatim (\\?\) or device path (\\.\)
-    if wide.len() >= 4
-        && wide[0] == b'\\' as u16
-        && wide[1] == b'\\' as u16
-        && (wide[2] == b'?' as u16 || wide[2] == b'.' as u16)
-        && wide[3] == b'\\' as u16
+    if raw.len() >= 4
+        && raw[0] == b'\\' as u16
+        && raw[1] == b'\\' as u16
+        && (raw[2] == b'?' as u16 || raw[2] == b'.' as u16)
+        && raw[3] == b'\\' as u16
     {
-        let mut out = wide;
-        out.push(0);
-        return Ok(out);
+        raw.push(0);
+        return Ok(raw);
     }
-    // UNC path \\server\share -> \\?\UNC\server\share
-    if wide.len() >= 2 && wide[0] == b'\\' as u16 && wide[1] == b'\\' as u16 {
+    raw.push(0);
+
+    let needed =
+        unsafe { GetFullPathNameW(raw.as_ptr(), 0, std::ptr::null_mut(), std::ptr::null_mut()) };
+    if needed == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut full = vec![0u16; needed as usize];
+    let written = unsafe {
+        GetFullPathNameW(
+            raw.as_ptr(),
+            full.len() as u32,
+            full.as_mut_ptr(),
+            std::ptr::null_mut(),
+        )
+    };
+    if written == 0 || written as usize >= full.len() {
+        return Err(io::Error::last_os_error());
+    }
+    full.truncate(written as usize);
+
+    if full.len() >= 4
+        && full[0] == b'\\' as u16
+        && full[1] == b'\\' as u16
+        && (full[2] == b'?' as u16 || full[2] == b'.' as u16)
+        && full[3] == b'\\' as u16
+    {
+        full.push(0);
+        return Ok(full);
+    }
+    if full.len() >= 2 && full[0] == b'\\' as u16 && full[1] == b'\\' as u16 {
         let mut out: Vec<u16> = r"\\?\UNC\".encode_utf16().collect();
-        out.extend_from_slice(&wide[2..]);
+        out.extend_from_slice(&full[2..]);
         out.push(0);
         return Ok(out);
     }
     let mut out: Vec<u16> = r"\\?\".encode_utf16().collect();
-    out.extend_from_slice(&wide);
+    out.extend_from_slice(&full);
     out.push(0);
     Ok(out)
 }
@@ -637,6 +1129,7 @@ fn windows_extended_path(path: &Path) -> io::Result<Vec<u16>> {
 fn windows_copy_file2(
     source: &Path,
     staging_path: &Path,
+    expected_len: u64,
     gate: &ControlGate,
     progress: &ProgressTracker,
 ) -> io::Result<()> {
@@ -648,7 +1141,6 @@ fn windows_copy_file2(
         CopyFile2,
     };
     const COPY_FILE_FAIL_IF_EXISTS: u32 = 0x0000_0001;
-    const COPY_FILE_COPY_SYMLINK: u32 = 0x0000_0800;
 
     struct CopyCtx<'a> {
         gate: &'a ControlGate,
@@ -689,7 +1181,7 @@ fn windows_copy_file2(
     };
     let params = COPYFILE2_EXTENDED_PARAMETERS {
         dwSize: std::mem::size_of::<COPYFILE2_EXTENDED_PARAMETERS>() as u32,
-        dwCopyFlags: COPY_FILE_FAIL_IF_EXISTS | COPY_FILE_COPY_SYMLINK,
+        dwCopyFlags: COPY_FILE_FAIL_IF_EXISTS,
         pfCancel: std::ptr::null_mut(),
         pProgressRoutine: Some(callback),
         pvCallbackContext: (&mut ctx as *mut CopyCtx<'_>).cast(),
@@ -700,7 +1192,22 @@ fn windows_copy_file2(
         if gate.is_cancelled() {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
         }
-        return Err(io::Error::from_raw_os_error(hr & 0xFFFF));
+        let hr_u32 = hr as u32;
+        if (hr_u32 & 0xFFFF_0000) == 0x8007_0000 {
+            return Err(io::Error::from_raw_os_error((hr_u32 & 0xFFFF) as i32));
+        }
+        return Err(io::Error::other(format!(
+            "CopyFile2 HRESULT 0x{hr_u32:08x}"
+        )));
+    }
+    // Reconcile any remaining bytes if CopyFile2 used offload/clone without chunk callbacks.
+    if expected_len > ctx.last_bytes {
+        let remainder = expected_len - ctx.last_bytes;
+        if ctx.last_bytes == 0 {
+            progress.record_logical_bytes(remainder);
+        } else {
+            progress.record_io_bytes(remainder);
+        }
     }
     Ok(())
 }

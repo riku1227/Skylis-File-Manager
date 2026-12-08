@@ -47,44 +47,66 @@ pub struct PromptDecision {
 }
 
 /// Serializes UI prompts to at most one active prompt per job and caches
-/// strictly scoped `apply_to_all` decisions (never leaking across conflict kinds
-/// or security prompts).
+/// strictly scoped `apply_to_all` decisions without holding the policy lock
+/// across blocking UI waits.
 pub struct PromptArbiter {
-    gate: Mutex<HashMap<ConflictScope, PromptDecisionAction>>,
+    policies: Mutex<HashMap<ConflictScope, PromptDecisionAction>>,
+    prompt_serial: Mutex<()>,
 }
 
 impl PromptArbiter {
     pub fn new() -> Self {
         Self {
-            gate: Mutex::new(HashMap::new()),
+            policies: Mutex::new(HashMap::new()),
+            prompt_serial: Mutex::new(()),
         }
+    }
+
+    fn lookup_cached(&self, prompt: &TransferPrompt) -> Option<PromptDecision> {
+        let TransferPrompt::FileConflict {
+            scope,
+            allow_replace,
+            allow_apply_to_all: true,
+            ..
+        } = prompt
+        else {
+            return None;
+        };
+        let policies = self.policies.lock().unwrap_or_else(|e| e.into_inner());
+        let &cached = policies.get(scope)?;
+        if cached == PromptDecisionAction::Replace && !*allow_replace {
+            return None;
+        }
+        Some(PromptDecision {
+            action: cached,
+            apply_to_all: true,
+        })
     }
 
     pub fn resolve<F>(&self, prompt: TransferPrompt, mut ask: F) -> PromptDecision
     where
         F: FnMut(TransferPrompt) -> Option<PromptDecision>,
     {
-        let mut policies = self.gate.lock().unwrap_or_else(|e| e.into_inner());
-        if let TransferPrompt::FileConflict {
-            scope,
-            allow_replace,
-            ..
-        } = &prompt
-            && let Some(&cached) = policies.get(scope)
-            && (cached != PromptDecisionAction::Replace || *allow_replace)
-        {
-            return PromptDecision {
-                action: cached,
-                apply_to_all: true,
-            };
+        // Fast path: check cached policy without blocking on any active prompt.
+        if let Some(decision) = self.lookup_cached(&prompt) {
+            return decision;
         }
 
-        let scope_if_cacheable = match &prompt {
+        // Serialize UI prompt presentation so at most one prompt is active per job.
+        let _serial = self.prompt_serial.lock().unwrap_or_else(|e| e.into_inner());
+
+        // Re-check cache in case a preceding prompt just installed an apply_to_all policy.
+        if let Some(decision) = self.lookup_cached(&prompt) {
+            return decision;
+        }
+
+        let cache_spec = match &prompt {
             TransferPrompt::FileConflict {
                 scope,
+                allow_replace,
                 allow_apply_to_all: true,
                 ..
-            } => Some(*scope),
+            } => Some((*scope, *allow_replace)),
             // Security/link-boundary and item-error prompts are never cached for apply_to_all.
             _ => None,
         };
@@ -95,10 +117,17 @@ impl PromptArbiter {
         });
 
         if decision.apply_to_all
-            && decision.action != PromptDecisionAction::Cancel
-            && let Some(scope) = scope_if_cacheable
+            && let Some((scope, allow_replace)) = cache_spec
         {
-            policies.insert(scope, decision.action);
+            let cacheable_action = matches!(
+                decision.action,
+                PromptDecisionAction::Skip | PromptDecisionAction::KeepBoth
+            ) || (decision.action == PromptDecisionAction::Replace
+                && allow_replace);
+            if cacheable_action {
+                let mut policies = self.policies.lock().unwrap_or_else(|e| e.into_inner());
+                policies.insert(scope, decision.action);
+            }
         }
 
         decision

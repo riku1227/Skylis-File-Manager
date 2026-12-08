@@ -34,6 +34,9 @@ struct SpeedState {
     ewma_bps: Option<f64>,
 }
 
+/// Time constant for time-weighted EWMA smoothing (seconds).
+const EWMA_TAU_SECS: f64 = 1.5;
+
 /// Tracks both logical completion and actual I/O throughput without locking the I/O hot path.
 pub struct ProgressTracker {
     bytes_done: AtomicU64,
@@ -100,6 +103,12 @@ impl ProgressTracker {
         }
     }
 
+    pub fn record_items_done(&self, count: u64) {
+        if count > 0 {
+            self.items_done.fetch_add(count, Ordering::Relaxed);
+        }
+    }
+
     pub fn record_item_done(&self) {
         self.items_done.fetch_add(1, Ordering::Relaxed);
     }
@@ -145,14 +154,23 @@ impl ProgressTracker {
             let dt = active_elapsed.saturating_sub(speed.last_active);
             let db = actual_bytes_transferred.saturating_sub(speed.last_actual_bytes);
             if dt >= Duration::from_millis(100) && db > 0 {
-                let instant_bps = db as f64 / dt.as_secs_f64();
+                let dt_secs = dt.as_secs_f64();
+                let instant_bps = db as f64 / dt_secs;
+                let alpha = 1.0 - (-dt_secs / EWMA_TAU_SECS).exp();
                 let smoothed = match speed.ewma_bps {
-                    Some(prev) => prev * 0.7 + instant_bps * 0.3,
+                    Some(prev) => prev + alpha * (instant_bps - prev),
                     None => instant_bps,
                 };
                 speed.ewma_bps = Some(smoothed);
                 speed.last_active = active_elapsed;
                 speed.last_actual_bytes = actual_bytes_transferred;
+            } else if dt >= Duration::from_secs(1) && db == 0 && speed.ewma_bps.is_some() {
+                // Decay EWMA smoothly toward 0 when transfer stalls.
+                let dt_secs = dt.as_secs_f64();
+                let decay = (-dt_secs / EWMA_TAU_SECS).exp();
+                let decayed = speed.ewma_bps.unwrap_or(0.0) * decay;
+                speed.ewma_bps = if decayed >= 1.0 { Some(decayed) } else { None };
+                speed.last_active = active_elapsed;
             }
             speed
                 .ewma_bps
