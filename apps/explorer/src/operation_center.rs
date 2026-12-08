@@ -644,7 +644,7 @@ impl OperationCenter {
         let Some(record) = self.record(id) else {
             return;
         };
-        if record.job.status != JobStatus::Running {
+        if !matches!(record.job.status, JobStatus::Running | JobStatus::Paused) {
             return;
         }
         record.prompt = Some((

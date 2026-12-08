@@ -574,7 +574,6 @@ fn builtin_permanent_delete(
     Ok(map_transfer_status(summary.status))
 }
 
-#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 struct Prepared {
     paths: Vec<PathBuf>,
     destination: PathBuf,

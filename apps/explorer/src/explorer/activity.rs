@@ -1202,11 +1202,13 @@ impl ActivityList {
                     explorer_core::format::size(bytes_done),
                     explorer_core::format::size(total)
                 );
-                if let Some(bps) = bytes_per_sec {
-                    text.push_str(&format!(" · {}/s", explorer_core::format::size(bps)));
-                }
-                if let Some(eta) = eta_seconds {
-                    text.push_str(&format!(" · 残り {}", format_eta(eta)));
+                if job.status == JobStatus::Running {
+                    if let Some(bps) = bytes_per_sec {
+                        text.push_str(&format!(" · {}/s", explorer_core::format::size(bps)));
+                    }
+                    if let Some(eta) = eta_seconds {
+                        text.push_str(&format!(" · 残り {}", format_eta(eta)));
+                    }
                 }
                 text
             }
@@ -1219,13 +1221,20 @@ impl ActivityList {
             ProgressMeasure::Measured {
                 bytes_done,
                 items_done,
+                bytes_per_sec,
                 ..
             } => {
-                format!(
+                let mut text = format!(
                     "{} · {} 項目",
                     explorer_core::format::size(bytes_done),
                     items_done
-                )
+                );
+                if job.status == JobStatus::Running
+                    && let Some(bps) = bytes_per_sec
+                {
+                    text.push_str(&format!(" · {}/s", explorer_core::format::size(bps)));
+                }
+                text
             }
             ProgressMeasure::Relative { work_total, .. } if work_total > 0 => {
                 "Windows からの進捗".into()

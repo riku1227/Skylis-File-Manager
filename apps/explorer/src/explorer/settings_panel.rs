@@ -693,7 +693,11 @@ impl Explorer {
                                     .mt(px(6.))
                                     .text_size(px(11.5))
                                     .text_color(t.c("text.muted"))
-                                    .child("既定では内蔵の高速Rustファイル操作を使用します。有効にするとOS標準のコピー・移動へ切り替えます（ゴミ箱は常にOS標準です）"),
+                                    .child(if cfg!(target_os = "macos") {
+                                        "既定では内蔵の高速Rustファイル操作を使用します。有効にするとFinder委譲へ切り替えます（ゴミ箱は常にOS標準、旧来方式では完全削除非対応）"
+                                    } else {
+                                        "既定では内蔵の高速Rustファイル操作を使用します。有効にするとOS標準のコピー・移動・完全削除へ切り替えます（ゴミ箱は常にOS標準です）"
+                                    }),
                             )
                             .child(
                                 div()

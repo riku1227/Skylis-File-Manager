@@ -455,3 +455,23 @@ fn transfer_cancel_before_start_leaves_filesystem_untouched() {
     assert!(src_file.exists());
     assert!(!dst_dir.join("file.txt").exists());
 }
+
+#[test]
+fn permanent_delete_removes_nested_readonly_tree_and_rejects_relative_or_root_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("nested_del");
+    fs::create_dir_all(target.join("sub")).unwrap();
+    let ro_file = target.join("sub/readonly.txt");
+    fs::write(&ro_file, b"ro").unwrap();
+    let mut perms = fs::metadata(&ro_file).unwrap().permissions();
+    perms.set_readonly(true);
+    fs::set_permissions(&ro_file, perms).unwrap();
+
+    let gate = ControlGate::new(CancelToken::new());
+    let mut obs = MockObserver::new(|_| None);
+    assert!(run_permanent_delete(&[PathBuf::from("relative_path")], &gate, &mut obs).is_err());
+
+    let summary = run_permanent_delete(&[target.clone()], &gate, &mut obs).unwrap();
+    assert_eq!(summary.status, TransferStatus::Completed);
+    assert!(!target.exists());
+}

@@ -10,7 +10,7 @@ use std::io;
 #[cfg(not(windows))]
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 /// Chunk size for streaming copies (1 MiB, aligned to both 4 KiB and 16 KiB pages).
 pub const STREAM_CHUNK_BYTES: usize = 1024 * 1024;
@@ -374,6 +374,7 @@ pub fn copy_regular_file_to_staging(
     source_meta: &Metadata,
     gate: &ControlGate,
     progress: &ProgressTracker,
+    on_progress: &mut dyn FnMut(),
 ) -> io::Result<bool> {
     if !gate.check_or_wait() {
         return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
@@ -381,7 +382,14 @@ pub fn copy_regular_file_to_staging(
 
     #[cfg(windows)]
     {
-        windows_copy_file2(source, staging_path, source_meta.len(), gate, progress)?;
+        windows_copy_file2(
+            source,
+            staging_path,
+            source_meta.len(),
+            gate,
+            progress,
+            on_progress,
+        )?;
         Ok(false)
     }
 
@@ -389,15 +397,30 @@ pub fn copy_regular_file_to_staging(
     {
         if try_apfs_clone(source, staging_path)? {
             progress.record_logical_bytes(source_meta.len());
+            on_progress();
             return Ok(true);
         }
-        streaming_copy_to_staging(source, staging_path, source_meta, gate, progress)?;
+        streaming_copy_to_staging(
+            source,
+            staging_path,
+            source_meta,
+            gate,
+            progress,
+            on_progress,
+        )?;
         Ok(false)
     }
 
     #[cfg(not(any(windows, target_os = "macos")))]
     {
-        streaming_copy_to_staging(source, staging_path, source_meta, gate, progress)?;
+        streaming_copy_to_staging(
+            source,
+            staging_path,
+            source_meta,
+            gate,
+            progress,
+            on_progress,
+        )?;
         Ok(false)
     }
 }
@@ -409,6 +432,7 @@ fn streaming_copy_to_staging(
     source_meta: &Metadata,
     gate: &ControlGate,
     progress: &ProgressTracker,
+    on_progress: &mut dyn FnMut(),
 ) -> io::Result<()> {
     let mut src_opts = OpenOptions::new();
     src_opts.read(true);
@@ -429,6 +453,7 @@ fn streaming_copy_to_staging(
     let mut writer = dst_opts.open(staging_path)?;
 
     let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
+    let mut last_emit = Instant::now();
     loop {
         if !gate.check_or_wait() {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
@@ -454,6 +479,10 @@ fn streaming_copy_to_staging(
                 Ok(n) => {
                     written += n;
                     progress.record_io_bytes(n as u64);
+                    if last_emit.elapsed() >= Duration::from_millis(100) {
+                        on_progress();
+                        last_emit = Instant::now();
+                    }
                 }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) => return Err(e),
@@ -1132,6 +1161,7 @@ fn windows_copy_file2(
     expected_len: u64,
     gate: &ControlGate,
     progress: &ProgressTracker,
+    on_progress: &mut dyn FnMut(),
 ) -> io::Result<()> {
     use std::ffi::c_void;
     use windows_sys::Win32::Foundation::S_OK;
@@ -1145,7 +1175,9 @@ fn windows_copy_file2(
     struct CopyCtx<'a> {
         gate: &'a ControlGate,
         progress: &'a ProgressTracker,
+        on_progress: &'a mut dyn FnMut(),
         last_bytes: u64,
+        last_emit: Instant,
     }
 
     unsafe extern "system" fn callback(
@@ -1166,6 +1198,10 @@ fn windows_copy_file2(
                 let delta = transferred.saturating_sub(ctx.last_bytes);
                 ctx.last_bytes = transferred;
                 ctx.progress.record_io_bytes(delta);
+                if ctx.last_emit.elapsed() >= Duration::from_millis(100) {
+                    (ctx.on_progress)();
+                    ctx.last_emit = Instant::now();
+                }
             }
             COPYFILE2_PROGRESS_CONTINUE
         }));
@@ -1177,7 +1213,9 @@ fn windows_copy_file2(
     let mut ctx = CopyCtx {
         gate,
         progress,
+        on_progress,
         last_bytes: 0,
+        last_emit: Instant::now(),
     };
     let params = COPYFILE2_EXTENDED_PARAMETERS {
         dwSize: std::mem::size_of::<COPYFILE2_EXTENDED_PARAMETERS>() as u32,

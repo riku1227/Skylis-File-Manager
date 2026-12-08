@@ -601,13 +601,16 @@ fn transfer_regular_file<O: TransferObserver>(
     let staging_path = unique_staging_path(&parent, seq);
     let mut guard = StagingGuard::new(staging_path);
 
-    if let Err(err) = copy_regular_file_to_staging(
-        source,
-        guard.path(),
-        src_meta,
-        engine.gate,
-        &engine.progress,
-    ) {
+    let copy_res = {
+        let gate = engine.gate;
+        let progress = &engine.progress;
+        let observer = &mut *engine.observer;
+        let mut emit = || {
+            observer.on_progress(progress.snapshot(gate.active_elapsed()));
+        };
+        copy_regular_file_to_staging(source, guard.path(), src_meta, gate, progress, &mut emit)
+    };
+    if let Err(err) = copy_res {
         if engine.gate.is_cancelled() || err.kind() == io::ErrorKind::Interrupted {
             return Ok(EntryOutcome::Aborted);
         }
@@ -712,11 +715,7 @@ fn transfer_regular_file<O: TransferObserver>(
     })
 }
 
-fn create_unique_dir(
-    original_dst: &Path,
-    relative: &Path,
-    dst_root: &Path,
-) -> Result<(PathBuf, PathBuf), String> {
+fn create_unique_dir(original_dst: &Path, relative: &Path) -> Result<(PathBuf, PathBuf), String> {
     let parent = original_dst
         .parent()
         .ok_or_else(|| "保存先の親フォルダーが不正です".to_string())?;
@@ -733,15 +732,7 @@ fn create_unique_dir(
                     Some(p) if !p.as_os_str().is_empty() => p.join(&candidate_name),
                     _ => PathBuf::from(&candidate_name),
                 };
-                return Ok((
-                    new_rel,
-                    dst_root
-                        .join(&candidate_name)
-                        .with_file_name(&candidate_name)
-                        .parent()
-                        .map(|_| candidate.clone())
-                        .unwrap_or(candidate),
-                ));
+                return Ok((new_rel, candidate));
             }
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(format!("フォルダーを作成できません: {e}")),
@@ -804,7 +795,7 @@ fn transfer_directory<O: TransferObserver>(
                         return Ok(EntryOutcome::Skipped);
                     }
                     PromptDecisionAction::KeepBoth => {
-                        let (new_rel, new_path) = create_unique_dir(&dst_path, relative, dst_root)?;
+                        let (new_rel, new_path) = create_unique_dir(&dst_path, relative)?;
                         dst_rel = new_rel;
                         dst_path = new_path;
                         created_new_dir = true;
@@ -830,7 +821,7 @@ fn transfer_directory<O: TransferObserver>(
                 match decision.action {
                     PromptDecisionAction::Cancel => return Ok(EntryOutcome::Aborted),
                     PromptDecisionAction::KeepBoth => {
-                        let (new_rel, new_path) = create_unique_dir(&dst_path, relative, dst_root)?;
+                        let (new_rel, new_path) = create_unique_dir(&dst_path, relative)?;
                         dst_rel = new_rel;
                         dst_path = new_path;
                         created_new_dir = true;
@@ -1309,7 +1300,7 @@ fn prescan_items(items: &[TransferItem], gate: &ControlGate) -> (u64, u64, bool)
         items.iter().rev().map(|i| (i.source.clone(), 0)).collect();
 
     while let Some((path, depth)) = stack.pop() {
-        if gate.is_cancelled() {
+        if !gate.check_or_wait() {
             return (total_items, total_bytes, false);
         }
         if total_items >= MAX_PRESCAN_ENTRIES || depth > MAX_DIR_DEPTH {

@@ -1048,3 +1048,74 @@ fn pause_requested_during_prompt_is_preserved_after_respond(cx: &mut gpui::TestA
     assert!(center.update(cx, |center, cx| center.resume(id, cx)));
     drain_workers(&center, cx);
 }
+
+#[gpui::test]
+fn prompt_arriving_while_paused_still_presents_and_returns_to_paused_after_respond(
+    cx: &mut gpui::TestAppContext,
+) {
+    cx.background_executor.allow_parking();
+    let window = cx.add_window(|_, _| gpui::Empty);
+    let center = cx.new(OperationCenter::new);
+    center.update(cx, |center, _| center.register_window(window.into()));
+
+    let (ready_tx, ready_rx) = bounded(1);
+    let (send_prompt_tx, send_prompt_rx) = bounded(1);
+    let (response_tx, response_rx) = bounded(1);
+    let plan = crate::file_operations::OperationPlan {
+        backend: JobBackend::Builtin,
+        cancellable: true,
+        pausable: true,
+    };
+    let (id, _result) = center
+        .update(cx, |center, cx| {
+            center.submit_transfer_with_plan(
+                JobKind::Copy,
+                plan,
+                PathLease::default(),
+                None,
+                window.into(),
+                move |worker| {
+                    let _ = ready_tx.try_send(());
+                    let _ = send_prompt_rx.recv_blocking();
+                    let resp = worker.prompt(PromptKind::LinkBoundary {
+                        item: PathBuf::from("/tmp/paused-link"),
+                        message: "boundary while paused".into(),
+                    });
+                    let _ = response_tx.try_send(resp.map(|r| r.action));
+                    Ok(TransferOutcome::Completed)
+                },
+                cx,
+            )
+        })
+        .unwrap();
+
+    let _ = ready_rx.recv_blocking();
+    assert!(center.update(cx, |center, cx| center.pause(id, cx)));
+    let _ = send_prompt_tx.try_send(());
+    cx.run_until_parked();
+
+    let prompt = center
+        .read_with(cx, |center, _| center.prompt_for(window.into()))
+        .expect("prompt arriving while Paused must not be dropped");
+    assert!(center.update(cx, |center, cx| {
+        center.respond(
+            PromptResponse {
+                job: id,
+                prompt: prompt.id,
+                action: PromptAction::Skip,
+                apply_to_all: false,
+            },
+            cx,
+        )
+    }));
+    assert_eq!(
+        response_rx.recv_blocking().unwrap(),
+        Some(PromptAction::Skip)
+    );
+    center.read_with(cx, |center, _| {
+        let job = center.snapshots().find(|j| j.id == id).unwrap();
+        assert_eq!(job.status, JobStatus::Paused);
+    });
+    assert!(center.update(cx, |center, cx| center.resume(id, cx)));
+    drain_workers(&center, cx);
+}
