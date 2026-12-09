@@ -42,7 +42,6 @@ pub(crate) enum JobBackend {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(dead_code)] // Pausing is for a later backend.
 pub(crate) enum JobStatus {
     Queued,
     Running,
@@ -227,6 +226,7 @@ pub(crate) struct JobSnapshot {
     pub progress: JobProgress,
     pub percent: Option<u8>,
     pub cancellable: bool,
+    pub pausable: bool,
     pub unread_error: bool,
     pub issue_count: usize,
     pub(super) issues: JobIssues,
@@ -240,6 +240,7 @@ impl JobSnapshot {
         destination: Option<PathBuf>,
         origin: AnyWindowHandle,
         cancellable: bool,
+        pausable: bool,
     ) -> Self {
         Self {
             id,
@@ -252,6 +253,7 @@ impl JobSnapshot {
             progress: JobProgress::default(),
             percent: None,
             cancellable,
+            pausable,
             unread_error: false,
             issue_count: 0,
             issues: JobIssues::default(),
@@ -269,6 +271,7 @@ impl JobSnapshot {
     pub(super) fn finish(&mut self, status: JobStatus, error: Option<String>) {
         self.status = status;
         self.cancellable = false;
+        self.pausable = false;
         if let Some(message) = error {
             self.add_issue(JobIssue {
                 item: None,
@@ -360,8 +363,14 @@ pub(crate) enum PermanentDeleteReason {
     RecycleUnavailable,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ConflictKind {
+    FileOverwrite,
+    DirectoryMerge,
+    TypeMismatch,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[allow(dead_code)] // Other prompt kinds are for later backends.
 pub(crate) enum PromptKind {
     ConfirmPermanentDelete {
         representative: PathBuf,
@@ -372,10 +381,15 @@ pub(crate) enum PromptKind {
     FileConflict {
         source: PathBuf,
         destination: PathBuf,
+        conflict: ConflictKind,
         allow_replace: bool,
         allow_apply_to_all: bool,
     },
     ItemError {
+        item: PathBuf,
+        message: String,
+    },
+    LinkBoundary {
         item: PathBuf,
         message: String,
     },
@@ -417,6 +431,7 @@ impl PromptKind {
             } => &[Skip, KeepBoth, Replace, Cancel],
             Self::FileConflict { .. } => &[Skip, KeepBoth, Cancel],
             Self::ItemError { .. } => &[Skip, Retry, Cancel],
+            Self::LinkBoundary { .. } => &[Skip, Cancel],
         }
     }
 

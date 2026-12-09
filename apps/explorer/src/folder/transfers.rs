@@ -613,7 +613,7 @@ impl FolderView {
             center.transfer(paths, destination, kind, window, cx)
         }) {
             Err(error) => self.notice = Some(error.to_string()),
-            Ok(receiver) => {
+            Ok((receiver, modified_directories)) => {
                 #[cfg(windows)]
                 if NATIVE_DRAG_ACTIVE.load(std::sync::atomic::Ordering::Acquire) {
                     // A native drag dropped back into Skylis. Its native result arrives
@@ -652,8 +652,14 @@ impl FolderView {
                                 Ok(TransferOutcome::Aborted) => "ファイル操作を中止しました。一部は完了している場合があります".into(),
                                 Err(error) => error,
                             });
+                    let mut directories = context.affected_directories(kind);
+                    directories.extend(std::mem::take(
+                        &mut *modified_directories
+                            .lock()
+                            .unwrap_or_else(|err| err.into_inner()),
+                    ));
                     let completion = FileTransferCompleted {
-                        directories: context.affected_directories(kind),
+                        directories,
                         possibly_removed: context.sources,
                         notice: Some(TransferNotice { initiator, origin: context.origin, listing: context.listing, text }),
                     };

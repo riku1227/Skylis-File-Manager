@@ -98,7 +98,9 @@ fn measuring(done: u64, total: TotalState) -> JobProgress {
 #[test]
 fn archive_updates_coalesce_at_100ms_with_one_pending_signal() {
     let (events, receiver) = bounded(1);
-    let worker = JobWorker::new(CancelToken::new(), events);
+    let cancel = CancelToken::new();
+    let control = explorer_core::transfer::control::ControlGate::new(cancel.core.clone());
+    let worker = JobWorker::new(cancel, control, events);
     let start = Instant::now();
     worker.report_at(measuring(1, TotalState::Known(200)), start);
     for done in 2..=99 {
@@ -143,7 +145,9 @@ fn resolved_transfer_kind_survives_progress_and_completion(cx: &mut gpui::TestAp
         ),
     ] {
         let (events, _) = bounded(1);
-        let worker = JobWorker::new(CancelToken::new(), events);
+        let cancel = CancelToken::new();
+        let control = explorer_core::transfer::control::ControlGate::new(cancel.core.clone());
+        let worker = JobWorker::new(cancel, control, events);
         worker.report_transfer_kind(kinds);
         let initial = worker.latest_progress().unwrap();
         worker.report(measuring(10, TotalState::Known(20)));
@@ -291,7 +295,8 @@ fn cancelling_a_prompt_wakes_the_worker_without_a_response() {
     let (events, receiver) = bounded(1);
     let cancel = CancelToken::new();
     let (done, result) = std::sync::mpsc::channel();
-    let mut worker = JobWorker::new(cancel.clone(), events);
+    let control = explorer_core::transfer::control::ControlGate::new(cancel.core.clone());
+    let worker = JobWorker::new(cancel.clone(), control, events);
     let thread = std::thread::spawn(move || {
         let response = worker.prompt(PromptKind::ItemError {
             item: PathBuf::from("test"),
@@ -944,4 +949,185 @@ fn failed_archive_send_releases_lease_and_wakes_queued_transfer(cx: &mut gpui::T
                 .any(|job| job.id == transfer_id && job.status == JobStatus::Completed)
         );
     });
+}
+
+#[test]
+fn transfer_and_delete_plans_respect_legacy_os_io_setting_and_keep_recycle_delegated() {
+    let default_transfer = crate::file_operations::transfer_plan(false);
+    assert_eq!(default_transfer.backend, JobBackend::Builtin);
+    assert!(default_transfer.cancellable);
+    assert!(default_transfer.pausable);
+
+    let legacy_transfer = crate::file_operations::transfer_plan(true);
+    if cfg!(any(windows, target_os = "macos")) {
+        assert_eq!(legacy_transfer.backend, JobBackend::OsDelegated);
+        assert!(!legacy_transfer.pausable);
+    } else {
+        assert_eq!(legacy_transfer.backend, JobBackend::Builtin);
+    }
+
+    // Recycle must always remain OsDelegated on Windows/macOS and unsupported on Linux.
+    for legacy in [false, true] {
+        let recycle = crate::file_operations::delete_plan(DeleteKind::Recycle, legacy);
+        if cfg!(any(windows, target_os = "macos")) {
+            let plan = recycle.expect("recycle supported on Windows/macOS");
+            assert_eq!(plan.backend, JobBackend::OsDelegated);
+            assert!(!plan.pausable);
+        } else {
+            assert!(recycle.is_none());
+        }
+    }
+
+    // Permanent delete uses Builtin by default on all OSes.
+    let perm_default = crate::file_operations::delete_plan(DeleteKind::Permanent, false)
+        .expect("builtin permanent delete supported everywhere");
+    assert_eq!(perm_default.backend, JobBackend::Builtin);
+    assert!(perm_default.cancellable);
+    assert!(perm_default.pausable);
+}
+
+#[gpui::test]
+fn pause_requested_during_prompt_is_preserved_after_respond(cx: &mut gpui::TestAppContext) {
+    cx.background_executor.allow_parking();
+    let window = cx.add_window(|_, _| gpui::Empty);
+    let center = cx.new(OperationCenter::new);
+    center.update(cx, |center, _| center.register_window(window.into()));
+
+    let (started_tx, started_rx) = bounded(1);
+    let (done_tx, done_rx) = bounded(1);
+    let plan = crate::file_operations::OperationPlan {
+        backend: JobBackend::Builtin,
+        cancellable: true,
+        pausable: true,
+    };
+    let (id, _result) = center
+        .update(cx, |center, cx| {
+            center.submit_transfer_with_plan(
+                JobKind::Copy,
+                plan,
+                PathLease::default(),
+                None,
+                window.into(),
+                move |worker| {
+                    let _ = started_tx.try_send(());
+                    let _ = worker.prompt(PromptKind::LinkBoundary {
+                        item: PathBuf::from("/tmp/link"),
+                        message: "boundary".into(),
+                    });
+                    let _ = done_tx.try_send(worker.control_gate().is_pause_requested());
+                    Ok(TransferOutcome::Completed)
+                },
+                cx,
+            )
+        })
+        .unwrap();
+
+    let _ = started_rx.recv_blocking();
+    let mut prompt = None;
+    for _ in 0..200 {
+        cx.run_until_parked();
+        prompt = center.read_with(cx, |center, _| center.prompt_for(window.into()));
+        if prompt.is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let prompt = prompt.expect("prompt should be active");
+    assert!(center.update(cx, |center, cx| center.pause(id, cx)));
+    assert!(center.update(cx, |center, cx| {
+        center.respond(
+            PromptResponse {
+                job: id,
+                prompt: prompt.id,
+                action: PromptAction::Skip,
+                apply_to_all: false,
+            },
+            cx,
+        )
+    }));
+    // After respond, status must be Paused rather than Running because pause was requested.
+    center.read_with(cx, |center, _| {
+        let job = center.snapshots().find(|j| j.id == id).unwrap();
+        assert_eq!(job.status, JobStatus::Paused);
+    });
+    assert!(done_rx.recv_blocking().unwrap());
+    assert!(center.update(cx, |center, cx| center.resume(id, cx)));
+    drain_workers(&center, cx);
+}
+
+#[gpui::test]
+fn prompt_arriving_while_paused_still_presents_and_returns_to_paused_after_respond(
+    cx: &mut gpui::TestAppContext,
+) {
+    cx.background_executor.allow_parking();
+    let window = cx.add_window(|_, _| gpui::Empty);
+    let center = cx.new(OperationCenter::new);
+    center.update(cx, |center, _| center.register_window(window.into()));
+
+    let (ready_tx, ready_rx) = bounded(1);
+    let (send_prompt_tx, send_prompt_rx) = bounded(1);
+    let (response_tx, response_rx) = bounded(1);
+    let plan = crate::file_operations::OperationPlan {
+        backend: JobBackend::Builtin,
+        cancellable: true,
+        pausable: true,
+    };
+    let (id, _result) = center
+        .update(cx, |center, cx| {
+            center.submit_transfer_with_plan(
+                JobKind::Copy,
+                plan,
+                PathLease::default(),
+                None,
+                window.into(),
+                move |worker| {
+                    let _ = ready_tx.try_send(());
+                    let _ = send_prompt_rx.recv_blocking();
+                    let resp = worker.prompt(PromptKind::LinkBoundary {
+                        item: PathBuf::from("/tmp/paused-link"),
+                        message: "boundary while paused".into(),
+                    });
+                    let _ = response_tx.try_send(resp.map(|r| r.action));
+                    Ok(TransferOutcome::Completed)
+                },
+                cx,
+            )
+        })
+        .unwrap();
+
+    let _ = ready_rx.recv_blocking();
+    assert!(center.update(cx, |center, cx| center.pause(id, cx)));
+    let _ = send_prompt_tx.try_send(());
+
+    let mut prompt = None;
+    for _ in 0..200 {
+        cx.run_until_parked();
+        prompt = center.read_with(cx, |center, _| center.prompt_for(window.into()));
+        if prompt.is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let prompt = prompt.expect("prompt arriving while Paused must not be dropped");
+    assert!(center.update(cx, |center, cx| {
+        center.respond(
+            PromptResponse {
+                job: id,
+                prompt: prompt.id,
+                action: PromptAction::Skip,
+                apply_to_all: false,
+            },
+            cx,
+        )
+    }));
+    assert_eq!(
+        response_rx.recv_blocking().unwrap(),
+        Some(PromptAction::Skip)
+    );
+    center.read_with(cx, |center, _| {
+        let job = center.snapshots().find(|j| j.id == id).unwrap();
+        assert_eq!(job.status, JobStatus::Paused);
+    });
+    assert!(center.update(cx, |center, cx| center.resume(id, cx)));
+    drain_workers(&center, cx);
 }

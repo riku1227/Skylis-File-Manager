@@ -592,6 +592,7 @@ fn ghost_sheet_ignores_apply_all_and_modal_blocks_duplicate_tab(cx: &mut TestApp
             PromptKind::FileConflict {
                 source: PathBuf::from("C:/a/file.txt"),
                 destination: PathBuf::from("C:/b/file.txt"),
+                conflict: crate::operation_center::ConflictKind::FileOverwrite,
                 allow_replace: true,
                 allow_apply_to_all: true,
             },

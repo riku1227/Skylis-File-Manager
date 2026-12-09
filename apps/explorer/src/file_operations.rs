@@ -1,5 +1,8 @@
 //! Native file operations. OperationCenter admits jobs and calls these adapters on workers.
-use crate::operation_center::JobWorker;
+use crate::operation_center::{
+    ConflictKind, JobBackend, JobIssue, JobProgress, JobWorker, ProgressMeasure, PromptAction,
+    PromptKind, TotalState,
+};
 use anyhow::Context as _;
 use std::path::{Path, PathBuf};
 
@@ -51,42 +54,114 @@ pub enum DeleteKind {
     Permanent,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct OperationPlan {
+    pub backend: JobBackend,
+    pub cancellable: bool,
+    pub pausable: bool,
+}
+
+/// Decides backend and runtime capabilities once at job admission.
+pub(crate) fn transfer_plan(use_legacy_os_io: bool) -> OperationPlan {
+    if use_legacy_os_io && cfg!(any(windows, target_os = "macos")) {
+        OperationPlan {
+            backend: JobBackend::OsDelegated,
+            cancellable: cfg!(windows),
+            pausable: false,
+        }
+    } else {
+        OperationPlan {
+            backend: JobBackend::Builtin,
+            cancellable: true,
+            pausable: true,
+        }
+    }
+}
+
+/// Decides deletion backend and runtime capabilities once at job admission.
+/// Recycle always uses OS delegation (Windows 3-layer IFileOperation / macOS NSFileManager).
+pub(crate) fn delete_plan(kind: DeleteKind, use_legacy_os_io: bool) -> Option<OperationPlan> {
+    match kind {
+        DeleteKind::Recycle => {
+            if cfg!(any(windows, target_os = "macos")) {
+                Some(OperationPlan {
+                    backend: JobBackend::OsDelegated,
+                    cancellable: true,
+                    pausable: false,
+                })
+            } else {
+                None
+            }
+        }
+        DeleteKind::Permanent => {
+            if use_legacy_os_io && cfg!(windows) {
+                Some(OperationPlan {
+                    backend: JobBackend::OsDelegated,
+                    cancellable: true,
+                    pausable: false,
+                })
+            } else if use_legacy_os_io && cfg!(target_os = "macos") {
+                None
+            } else {
+                Some(OperationPlan {
+                    backend: JobBackend::Builtin,
+                    cancellable: true,
+                    pausable: true,
+                })
+            }
+        }
+    }
+}
+
 pub fn supports_delete(kind: DeleteKind) -> bool {
-    cfg!(windows) || (cfg!(target_os = "macos") && kind == DeleteKind::Recycle)
+    match kind {
+        DeleteKind::Recycle => cfg!(any(windows, target_os = "macos")),
+        DeleteKind::Permanent => true,
+    }
 }
 
 pub(crate) fn delete(
     paths: &[PathBuf],
     kind: DeleteKind,
+    backend: JobBackend,
     worker: &mut JobWorker,
 ) -> TransferResult {
     (|| {
-        anyhow::ensure!(
-            supports_delete(kind),
-            "このOSでは指定した削除方法に対応していません"
-        );
         let paths = prepare_deletion(paths)?;
         if worker.is_cancelled() {
             return Ok(TransferOutcome::Aborted);
         }
-        #[cfg(windows)]
-        {
-            windows::delete(&paths, kind, worker)
-        }
-        #[cfg(target_os = "macos")]
-        {
-            macos_trash(&paths, worker)
-        }
-        #[cfg(not(any(windows, target_os = "macos")))]
-        {
-            let _ = paths;
-            anyhow::bail!("このOSの削除にはまだ対応していません")
+        match (kind, backend) {
+            (DeleteKind::Permanent, JobBackend::Builtin) => confirm_permanent_delete(
+                &paths,
+                crate::operation_center::PermanentDeleteReason::Explicit,
+                worker,
+                builtin_permanent_delete,
+            ),
+            (DeleteKind::Recycle, _) | (DeleteKind::Permanent, JobBackend::OsDelegated) => {
+                #[cfg(windows)]
+                {
+                    windows::delete(&paths, kind, worker)
+                }
+                #[cfg(target_os = "macos")]
+                {
+                    if kind == DeleteKind::Recycle {
+                        macos_trash(&paths, worker)
+                    } else {
+                        anyhow::bail!("旧来のOS標準方式ではmacOSの完全削除に対応していません")
+                    }
+                }
+                #[cfg(not(any(windows, target_os = "macos")))]
+                {
+                    let _ = paths;
+                    anyhow::bail!("このOSではゴミ箱への移動に対応していません")
+                }
+            }
         }
     })()
     .map_err(|error: anyhow::Error| format!("{error:#}"))
 }
 
-#[cfg(any(windows, test))]
 pub(crate) fn confirm_permanent_delete(
     paths: &[PathBuf],
     reason: crate::operation_center::PermanentDeleteReason,
@@ -301,12 +376,17 @@ pub(crate) fn transfer(
     paths: &[PathBuf],
     destination: &Path,
     kind: TransferKind,
+    backend: JobBackend,
     worker: &mut JobWorker,
 ) -> TransferResult {
     (|| {
-        let prepared = prepare(paths, destination)?;
+        let allow_same_location = backend == JobBackend::Builtin && kind == TransferKind::Copy;
+        let prepared = prepare_with_options(paths, destination, allow_same_location)?;
         if worker.is_cancelled() {
             return Ok(TransferOutcome::Aborted);
+        }
+        if backend == JobBackend::Builtin {
+            return builtin_transfer(&prepared, kind, worker);
         }
         #[cfg(windows)]
         {
@@ -357,13 +437,191 @@ pub(crate) fn transfer(
         #[cfg(not(any(windows, target_os = "macos")))]
         {
             let _ = (prepared, kind);
-            anyhow::bail!("このOSのファイル操作にはまだ対応していません")
+            anyhow::bail!("このOSでは旧来のOS標準ファイル操作に対応していません")
         }
     })()
     .map_err(|error: anyhow::Error| format!("{error:#}"))
 }
 
-#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
+struct WorkerTransferObserver<'a> {
+    worker: &'a JobWorker,
+}
+
+impl explorer_core::transfer::TransferObserver for WorkerTransferObserver<'_> {
+    fn on_progress(&mut self, snapshot: explorer_core::transfer::progress::ProgressSnapshot) {
+        let to_total = |bound: explorer_core::transfer::progress::TotalBound| match bound {
+            explorer_core::transfer::progress::TotalBound::Counting { lower_bound } => {
+                TotalState::Counting { lower_bound }
+            }
+            explorer_core::transfer::progress::TotalBound::Known(n) => TotalState::Known(n),
+            explorer_core::transfer::progress::TotalBound::Unknown => TotalState::Unknown,
+        };
+        self.worker.report(JobProgress {
+            measure: ProgressMeasure::Measured {
+                bytes_done: snapshot.bytes_done,
+                bytes_total: to_total(snapshot.bytes_total),
+                items_done: snapshot.items_done,
+                items_total: to_total(snapshot.items_total),
+                bytes_per_sec: snapshot.bytes_per_sec,
+                eta_seconds: snapshot.eta_seconds,
+            },
+            current_item: snapshot.current_item,
+            hydrating_cloud_likely: snapshot.hydrating_cloud_likely,
+            resolved_kind: None,
+        });
+    }
+
+    fn on_issue(&mut self, issue: explorer_core::transfer::TransferIssue) {
+        self.worker.issue(JobIssue {
+            item: issue.item.map(|p| p.to_string_lossy().into_owned()),
+            message: issue.message,
+        });
+    }
+
+    fn on_prompt(
+        &mut self,
+        prompt: explorer_core::transfer::conflict::TransferPrompt,
+    ) -> Option<explorer_core::transfer::conflict::PromptDecision> {
+        use explorer_core::transfer::conflict::{
+            PromptDecision, PromptDecisionAction, TransferPrompt,
+        };
+        let kind = match prompt {
+            TransferPrompt::FileConflict {
+                source,
+                destination,
+                scope,
+                allow_replace,
+                allow_apply_to_all,
+            } => PromptKind::FileConflict {
+                source,
+                destination,
+                conflict: match scope {
+                    explorer_core::transfer::conflict::ConflictScope::FileOverwrite => {
+                        ConflictKind::FileOverwrite
+                    }
+                    explorer_core::transfer::conflict::ConflictScope::DirectoryMerge => {
+                        ConflictKind::DirectoryMerge
+                    }
+                    explorer_core::transfer::conflict::ConflictScope::TypeMismatch => {
+                        ConflictKind::TypeMismatch
+                    }
+                },
+                allow_replace,
+                allow_apply_to_all,
+            },
+            TransferPrompt::ItemError { item, message } => PromptKind::ItemError { item, message },
+            TransferPrompt::LinkBoundary { item, message } => {
+                PromptKind::LinkBoundary { item, message }
+            }
+        };
+        let response = self.worker.prompt(kind)?;
+        let action = match response.action {
+            PromptAction::Cancel => PromptDecisionAction::Cancel,
+            PromptAction::Skip => PromptDecisionAction::Skip,
+            PromptAction::Replace | PromptAction::Confirm => PromptDecisionAction::Replace,
+            PromptAction::KeepBoth => PromptDecisionAction::KeepBoth,
+            PromptAction::Retry => PromptDecisionAction::Retry,
+        };
+        Some(PromptDecision {
+            action,
+            apply_to_all: response.apply_to_all,
+        })
+    }
+}
+
+fn map_transfer_status(status: explorer_core::transfer::TransferStatus) -> TransferOutcome {
+    match status {
+        explorer_core::transfer::TransferStatus::Completed => TransferOutcome::Completed,
+        explorer_core::transfer::TransferStatus::CompletedWithIssues => {
+            TransferOutcome::CompletedWithIssues
+        }
+        explorer_core::transfer::TransferStatus::Aborted => TransferOutcome::Aborted,
+    }
+}
+
+fn builtin_transfer(
+    prepared: &Prepared,
+    kind: TransferKind,
+    worker: &JobWorker,
+) -> anyhow::Result<TransferOutcome> {
+    use explorer_core::transfer::{TransferItem, TransferMode};
+    let mut resolver = volume::Resolver::new(kind, &prepared.destination);
+    let mut resolved_kinds = Vec::with_capacity(prepared.paths.len());
+    let mut items = Vec::with_capacity(prepared.paths.len());
+    for path in &prepared.paths {
+        let resolved = resolver.resolve(path);
+        resolved_kinds.push(resolved);
+        let mode = match resolved {
+            TransferKind::Copy => TransferMode::Copy,
+            TransferKind::Move => TransferMode::Move,
+            TransferKind::Automatic => TransferMode::Copy,
+        };
+        items.push(TransferItem {
+            source: path.clone(),
+            mode,
+        });
+    }
+    if kind == TransferKind::Automatic {
+        worker.report_transfer_kind(resolved_kinds);
+    }
+    let mut observer = WorkerTransferObserver { worker };
+    let summary = explorer_core::transfer::run_transfer(
+        &items,
+        &prepared.destination,
+        worker.control_gate(),
+        &mut observer,
+    )
+    .map_err(anyhow::Error::msg)?;
+    worker.record_modified_directories(
+        summary
+            .modified_destinations
+            .into_iter()
+            .map(strip_windows_verbatim_prefix),
+    );
+    Ok(map_transfer_status(summary.status))
+}
+
+fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        strip_windows_verbatim_prefix_impl(path)
+    }
+    #[cfg(not(windows))]
+    {
+        path
+    }
+}
+
+#[cfg(any(windows, test))]
+fn strip_windows_verbatim_prefix_impl(path: PathBuf) -> PathBuf {
+    let Some(raw) = path.to_str() else {
+        return path;
+    };
+    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{unc}"))
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        let bytes = rest.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            PathBuf::from(rest)
+        } else {
+            path
+        }
+    } else {
+        path
+    }
+}
+
+fn builtin_permanent_delete(
+    paths: &[PathBuf],
+    worker: &mut JobWorker,
+) -> anyhow::Result<TransferOutcome> {
+    let mut observer = WorkerTransferObserver { worker };
+    let summary =
+        explorer_core::transfer::run_permanent_delete(paths, worker.control_gate(), &mut observer)
+            .map_err(anyhow::Error::msg)?;
+    Ok(map_transfer_status(summary.status))
+}
+
 struct Prepared {
     paths: Vec<PathBuf>,
     destination: PathBuf,
@@ -382,7 +640,16 @@ pub(crate) fn validate_arguments(paths: &[PathBuf], destination: &Path) -> anyho
 }
 
 /// Filesystem resolution is intentionally performed only on the transfer worker.
+#[cfg(test)]
 fn prepare(paths: &[PathBuf], destination: &Path) -> anyhow::Result<Prepared> {
+    prepare_with_options(paths, destination, false)
+}
+
+fn prepare_with_options(
+    paths: &[PathBuf],
+    destination: &Path,
+    allow_same_location: bool,
+) -> anyhow::Result<Prepared> {
     validate_arguments(paths, destination)?;
     let target = destination
         .canonicalize()
@@ -414,21 +681,23 @@ fn prepare(paths: &[PathBuf], destination: &Path) -> anyhow::Result<Prepared> {
             "フォルダー自身やその内部へコピー・移動できません: {}",
             path.display()
         );
-        let existing_path = target.join(name);
-        if link {
-            if std::fs::symlink_metadata(&existing_path).is_ok() {
+        if !allow_same_location {
+            let existing_path = target.join(name);
+            if link {
+                if std::fs::symlink_metadata(&existing_path).is_ok() {
+                    anyhow::ensure!(
+                        existing_path != resolved,
+                        "同じ場所へコピー・移動することはできません: {}",
+                        path.display()
+                    );
+                }
+            } else if let Ok(existing) = existing_path.canonicalize() {
                 anyhow::ensure!(
-                    existing_path != resolved,
+                    existing != resolved,
                     "同じ場所へコピー・移動することはできません: {}",
                     path.display()
                 );
             }
-        } else if let Ok(existing) = existing_path.canonicalize() {
-            anyhow::ensure!(
-                existing != resolved,
-                "同じ場所へコピー・移動することはできません: {}",
-                path.display()
-            );
         }
         if seen.insert(path.as_path()) {
             sources.push((path.clone(), resolved, is_dir, link));
@@ -663,6 +932,26 @@ mod tests {
         assert_eq!(prepared, [parent, sibling.clone()]);
         assert_eq!(std::fs::read_to_string(&child).unwrap(), "unchanged");
         assert_eq!(std::fs::read_to_string(&sibling).unwrap(), "sibling");
+    }
+
+    #[test]
+    fn strip_windows_verbatim_prefix_normalizes_drive_and_unc_paths() {
+        assert_eq!(
+            strip_windows_verbatim_prefix_impl(PathBuf::from(r"\\?\C:\Users\demo\sub")),
+            PathBuf::from(r"C:\Users\demo\sub")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix_impl(PathBuf::from(r"\\?\UNC\server\share\dir")),
+            PathBuf::from(r"\\server\share\dir")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix_impl(PathBuf::from(r"\\?\Volume{1234}\dir")),
+            PathBuf::from(r"\\?\Volume{1234}\dir")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix_impl(PathBuf::from(r"C:\Users\demo\sub")),
+            PathBuf::from(r"C:\Users\demo\sub")
+        );
     }
 
     #[cfg(windows)]

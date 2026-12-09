@@ -9,6 +9,7 @@ pub mod listing;
 pub mod location;
 pub mod name_search;
 pub mod platform;
+pub mod transfer;
 pub mod wsl;
 
 pub use entry::{Entry, EntryKind, SortKey, SortOrder};
