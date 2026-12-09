@@ -70,6 +70,15 @@ impl InspectorState {
     }
 }
 
+/// Visual tone for an icon-only button in the pinned inspector dock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DockTone {
+    Neutral,
+    Primary,
+    Active,
+    Danger,
+}
+
 impl FolderView {
     #[allow(clippy::too_many_arguments)]
     fn sync_inspector_text(
@@ -89,58 +98,46 @@ impl FolderView {
         });
     }
 
-    fn inspector_badge(&self, label: &str, t: Theme, muted: bool) -> impl IntoElement {
-        div()
-            .text_size(px(11.))
-            .text_color(t.c(if muted { "text.muted" } else { "badge.fg" }))
-            .bg(t.c("badge.bg"))
-            .rounded(px(4.))
-            .px(px(6.))
-            .py(px(2.))
-            .child(label.to_string())
-    }
-
-    fn inspector_section_label(&self, label: &str, t: Theme) -> impl IntoElement {
-        div()
-            .text_size(px(11.))
-            .text_color(t.c("text.muted"))
-            .font_weight(FontWeight::MEDIUM)
-            .child(label.to_string())
-    }
-
     #[allow(clippy::too_many_arguments)]
-    fn inspector_action_button(
+    fn inspector_dock_button(
         &self,
         id: &'static str,
         icon: &'static str,
-        label: &'static str,
         tooltip: &'static str,
+        tone: DockTone,
         t: Theme,
-        danger: bool,
         cx: &mut Context<Self>,
         on_click: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
     ) -> gpui::Stateful<gpui::Div> {
-        div()
+        let mut button = div()
             .id(id)
             .debug_selector(move || id.into())
-            .flex_1()
-            .min_w_0()
-            .h(px(30.))
-            .px(px(8.))
-            .rounded(px(7.))
+            .w(px(27.))
+            .h(px(28.))
+            .flex_shrink_0()
+            .rounded(px(6.))
             .flex()
             .items_center()
-            .gap(px(6.))
-            .bg(t.c("button.bg"))
-            .border_1()
-            .border_color(t.c("button.border"))
-            .hover(|s| {
-                s.bg(t.c("button.hover.bg"))
-                    .border_color(t.c("button.hover.border"))
-            })
-            .text_size(px(12.))
-            .text_color(t.c("text.primary"))
-            .cursor_pointer()
+            .justify_center()
+            .cursor_pointer();
+        button = match tone {
+            DockTone::Neutral => button
+                .text_color(t.c("icon.default"))
+                .hover(|s| s.bg(t.c("state.hover")).text_color(t.c("text.primary"))),
+            DockTone::Primary => button
+                .text_color(t.c("accent.fg"))
+                .hover(|s| s.bg(t.c("accent.soft"))),
+            DockTone::Active => button
+                .bg(t.c("accent.soft"))
+                .text_color(t.c("accent.fg"))
+                .hover(|s| s.bg(t.c("accent.soft"))),
+            DockTone::Danger => button.text_color(t.c("icon.default")).hover(|s| {
+                s.bg(t.c("danger.fg").opacity(0.12))
+                    .text_color(t.c("danger.fg"))
+            }),
+        };
+        button
+            .child(svg().path(icon).size(px(14.)))
             .tooltip(move |_, cx| {
                 cx.new(|_| Tip {
                     text: tooltip.into(),
@@ -148,21 +145,6 @@ impl FolderView {
                 })
                 .into()
             })
-            .child(
-                svg()
-                    .path(icon)
-                    .size(px(13.))
-                    .flex_shrink_0()
-                    .text_color(t.c(if danger { "danger.fg" } else { "icon.default" })),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .when(danger, |d| d.text_color(t.c("danger.fg")))
-                    .child(label),
-            )
             .on_click(cx.listener(move |this, _, w, cx| {
                 // Return focus first so file actions guarded by
                 // `input_focused` are not silently dropped.
@@ -171,12 +153,37 @@ impl FolderView {
             }))
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn inspector_copy_button(
+    fn inspector_dock_divider(&self, t: Theme) -> impl IntoElement {
+        // 3px side margins keep the 8-button single-selection dock within the
+        // panel's 250px content width instead of overflowing by a few pixels.
+        div()
+            .w(px(1.))
+            .h(px(14.))
+            .mx(px(3.))
+            .flex_shrink_0()
+            .bg(t.c("border.subtle"))
+    }
+
+    fn inspector_dock_container(&self, t: Theme) -> gpui::Stateful<gpui::Div> {
+        div()
+            .id("inspector-dock")
+            .debug_selector(|| "inspector-dock".into())
+            .h(px(46.))
+            .flex_shrink_0()
+            .px(px(8.))
+            .flex()
+            .items_center()
+            .gap(px(2.))
+            .border_t_1()
+            .border_color(t.c("border.subtle"))
+            .bg(t.c("surface.chrome"))
+    }
+
+    fn inspector_micro_copy_button(
         &self,
         id: &'static str,
+        group_name: &'static str,
         tooltip: &'static str,
-        size: Pixels,
         t: Theme,
         cx: &mut Context<Self>,
         on_click: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
@@ -184,20 +191,18 @@ impl FolderView {
         div()
             .id(id)
             .debug_selector(move || id.into())
-            .size(size)
+            .size(px(22.))
             .flex_shrink_0()
+            .rounded(px(5.))
             .flex()
             .items_center()
             .justify_center()
-            .rounded(px(6.))
-            .bg(t.c("button.bg"))
-            .border_1()
-            .border_color(t.c("button.border"))
-            .hover(|s| {
-                s.bg(t.c("button.hover.bg"))
-                    .border_color(t.c("button.hover.border"))
-            })
             .cursor_pointer()
+            .text_color(t.c("icon.default"))
+            .opacity(0.)
+            .group_hover(group_name, |s| s.opacity(1.))
+            .hover(|s| s.bg(t.c("state.hover")).text_color(t.c("text.primary")))
+            .child(svg().path("icons/copy.svg").size(px(13.)))
             .tooltip(move |_, cx| {
                 cx.new(|_| Tip {
                     text: tooltip.into(),
@@ -205,42 +210,6 @@ impl FolderView {
                 })
                 .into()
             })
-            .child(
-                svg()
-                    .path("icons/copy.svg")
-                    .size(px(13.))
-                    .text_color(t.c("icon.default")),
-            )
-            .on_click(cx.listener(move |this, _, w, cx| {
-                w.focus(&this.focus, cx);
-                on_click(this, w, cx);
-            }))
-    }
-
-    fn inspector_primary_button(
-        &self,
-        id: &'static str,
-        label: &'static str,
-        t: Theme,
-        cx: &mut Context<Self>,
-        on_click: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
-    ) -> gpui::Stateful<gpui::Div> {
-        div()
-            .id(id)
-            .debug_selector(move || id.into())
-            .flex_1()
-            .min_w_0()
-            .h(px(32.))
-            .rounded(px(8.))
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(t.c("button.primary.bg"))
-            .hover(|s| s.bg(t.c("button.primary.hover.bg")))
-            .text_color(t.c("text.on-accent"))
-            .text_size(px(13.))
-            .cursor_pointer()
-            .child(label)
             .on_click(cx.listener(move |this, _, w, cx| {
                 w.focus(&this.focus, cx);
                 on_click(this, w, cx);
@@ -253,6 +222,7 @@ impl FolderView {
         t: Theme,
         cx: &mut Context<Self>,
         content: AnyElement,
+        dock: Option<AnyElement>,
     ) -> AnyElement {
         let body = div()
             .id("inspector-body")
@@ -260,10 +230,11 @@ impl FolderView {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
-            .p(px(16.))
+            .px(px(16.))
+            .pt(px(16.))
+            .pb(px(20.))
             .flex()
             .flex_col()
-            .gap(px(14.))
             .child(content);
         let mut panel = div()
             .id("inspector")
@@ -295,12 +266,16 @@ impl FolderView {
                     .px(px(16.))
                     .border_b_1()
                     .border_color(t.c("border.subtle"))
-                    .text_size(px(12.))
-                    .text_color(t.c("text.muted"))
-                    .child(title)
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.c("text.primary"))
+                            .child(title),
+                    )
                     .child(
                         icon_button("close-pane", "icons/x.svg", true, t)
-                            .size(px(22.))
+                            .size(px(24.))
                             .debug_selector(|| "close-pane".into())
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.request_pane(false, cx);
@@ -323,6 +298,9 @@ impl FolderView {
         } else {
             panel.child(body)
         };
+        if let Some(dock) = dock {
+            panel = panel.child(dock);
+        }
         panel.into_any_element()
     }
 
@@ -346,7 +324,7 @@ impl FolderView {
         t: Theme,
         window: &Window,
         cx: &mut Context<Self>,
-    ) -> AnyElement {
+    ) -> (AnyElement, AnyElement) {
         let archive = self.is_archive();
         let location = self.inspector_location_text(e);
         let folder_size = if e.is_dir_like() && !archive {
@@ -371,8 +349,8 @@ impl FolderView {
             &self.inspector.name_text,
             &e.name,
             t,
-            px(14.),
-            px(20.),
+            px(15.),
+            px(21.),
             FontWeight::SEMIBOLD,
             t.c("text.primary"),
             cx,
@@ -382,7 +360,7 @@ impl FolderView {
             &size_display,
             t,
             px(12.),
-            px(16.),
+            px(17.),
             FontWeight::NORMAL,
             t.c("text.primary"),
             cx,
@@ -394,7 +372,7 @@ impl FolderView {
                 .unwrap_or_else(|| "—".into()),
             t,
             px(12.),
-            px(16.),
+            px(17.),
             FontWeight::NORMAL,
             t.c("text.primary"),
             cx,
@@ -403,8 +381,8 @@ impl FolderView {
             &self.inspector.location_text,
             &location_display,
             t,
-            px(11.5),
-            px(16.),
+            px(12.),
+            px(18.),
             FontWeight::NORMAL,
             t.c("text.secondary"),
             cx,
@@ -412,364 +390,81 @@ impl FolderView {
 
         let name_copy = e.name.clone();
         let location_copy = location.clone();
+        let has_location = !location_copy.is_empty();
         let entry_path = e.path.clone();
-        let mut content = div().flex().flex_col().gap(px(14.)).child(
+
+        let mut content = div().flex().flex_col().child(
             div()
-                .h(px(144.))
+                .h(px(148.))
+                .w_full()
                 .flex_shrink_0()
                 .flex()
                 .items_center()
                 .justify_center()
-                .bg(t.c("surface.card"))
+                .bg(t.c("surface.field"))
                 .border_1()
                 .border_color(t.c("border.card"))
-                .rounded(px(12.))
+                .rounded(px(8.))
                 .overflow_hidden()
                 .child(self.inspector_picture(e, window, cx)),
         );
 
-        // Identity block.
-        let identity = if let Some(editor) = self.render_inspector_name_editor(&e.path, t, cx) {
-            div().flex().flex_col().gap(px(6.)).child(editor)
-        } else {
-            div().flex().flex_col().gap(px(6.)).child(
-                div()
-                    .flex()
-                    .items_start()
-                    .gap(px(6.))
-                    .child(
-                        div()
-                            .id("inspector-name-text")
-                            .debug_selector(|| "inspector-name-text".into())
-                            .flex_1()
-                            .min_w_0()
-                            .child(self.inspector.name_text.clone()),
-                    )
-                    .child(self.inspector_copy_button(
-                        "inspector-copy-name",
-                        "ファイル名をコピー",
-                        px(24.),
-                        t,
-                        cx,
-                        move |this, _, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(name_copy.clone()));
-                            this.notice = Some("ファイル名をコピーしました".into());
-                            cx.notify();
-                        },
-                    )),
-            )
-        };
-        let mut badge_row = div()
+        // Identity block: selectable filename (or the rename editor) over a
+        // quiet one-line subtitle describing the item kind.
+        let name_editor = self.render_inspector_name_editor(&e.path, t, cx);
+        let rename_active_in_inspector = name_editor.is_some();
+        let name_row = div()
+            .group("inspector-name-row")
             .flex()
-            .items_center()
-            .gap(px(6.))
-            .child(self.inspector_badge(&e.kind_label(), t, false));
-        if archive {
-            badge_row = badge_row.child(self.inspector_badge("書庫内 · 読み取り専用", t, true));
-        } else if e.hidden {
-            badge_row = badge_row.child(self.inspector_badge("隠し項目", t, true));
-        }
-        content = content.child(identity.child(badge_row));
-
-        // Primary row.
-        if archive {
-            let primary_row = if e.is_dir_like() {
+            .items_start()
+            .gap(px(4.))
+            .child(
                 div()
-                    .flex()
-                    .gap(px(6.))
-                    .child(self.inspector_primary_button(
-                        "open-inspector",
-                        "開く",
-                        t,
-                        cx,
-                        move |this, w, cx| {
-                            if let Some(ix) = this.selected {
-                                this.open_entry(ix, w, cx);
-                            }
-                        },
-                    ))
-                    .child(self.inspector_action_button(
-                        "inspector-extract-selected",
-                        "icons/folder-copy.svg",
-                        "選択を解凍…",
-                        "選択した項目を解凍します",
-                        t,
-                        false,
-                        cx,
-                        move |this, w, cx| this.begin_extract(true, w, cx),
-                    ))
-            } else {
-                div()
-                    .flex()
-                    .gap(px(6.))
-                    .child(self.inspector_primary_button(
-                        "inspector-extract-selected",
-                        "選択を解凍…",
-                        t,
-                        cx,
-                        move |this, w, cx| this.begin_extract(true, w, cx),
-                    ))
-                    .child(self.inspector_action_button(
-                        "inspector-extract-all",
-                        "icons/folder-move.svg",
-                        "すべて解凍…",
-                        "圧縮ファイル全体を解凍します",
-                        t,
-                        false,
-                        cx,
-                        move |this, w, cx| this.begin_extract(false, w, cx),
-                    ))
-            };
-            content = content.child(primary_row);
-            let mut archive_ops = div()
-                .flex()
-                .flex_col()
-                .gap(px(6.))
-                .child(self.inspector_section_label("ファイル操作", t));
-            if e.is_dir_like() {
-                archive_ops = archive_ops.child(div().flex().gap(px(6.)).child(
-                    self.inspector_action_button(
-                        "inspector-extract-all",
-                        "icons/folder-move.svg",
-                        "すべて解凍…",
-                        "圧縮ファイル全体を解凍します",
-                        t,
-                        false,
-                        cx,
-                        move |this, w, cx| this.begin_extract(false, w, cx),
-                    ),
-                ));
-            }
-            archive_ops =
-                archive_ops.child(div().flex().gap(px(6.)).child(self.inspector_action_button(
-                    "inspector-open-external",
-                    "icons/eye.svg",
-                    "既定のアプリで開く",
-                    "圧縮ファイルを既定のアプリで開きます",
-                    t,
-                    false,
-                    cx,
-                    move |this, _, cx| this.open_archive_external(cx),
-                )));
-            content = content.child(archive_ops);
-        } else {
-            let primary_row = if e.is_dir_like() {
-                let path = entry_path.clone();
-                div()
-                    .flex()
-                    .gap(px(6.))
-                    .child(self.inspector_primary_button(
-                        "open-inspector",
-                        "開く",
-                        t,
-                        cx,
-                        move |this, w, cx| {
-                            if let Some(ix) = this.selected {
-                                this.open_entry(ix, w, cx);
-                            }
-                        },
-                    ))
-                    .child(
-                        div()
-                            .id("inspector-new-tab")
-                            .debug_selector(|| "inspector-new-tab".into())
-                            .h(px(32.))
-                            .px(px(10.))
-                            .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .rounded(px(8.))
-                            .bg(t.c("button.bg"))
-                            .border_1()
-                            .border_color(t.c("button.border"))
-                            .hover(|s| {
-                                s.bg(t.c("button.hover.bg"))
-                                    .border_color(t.c("button.hover.border"))
-                            })
-                            .text_size(px(12.))
-                            .text_color(t.c("text.primary"))
-                            .cursor_pointer()
-                            .tooltip(move |_, cx| {
-                                cx.new(|_| Tip {
-                                    text: "新しいタブで開く".into(),
-                                    theme: t,
-                                })
-                                .into()
-                            })
-                            .child(
-                                svg()
-                                    .path("icons/plus.svg")
-                                    .size(px(13.))
-                                    .flex_shrink_0()
-                                    .text_color(t.c("icon.default")),
-                            )
-                            .child("新タブ")
-                            .on_click(cx.listener(move |this, _, w, cx| {
-                                w.focus(&this.focus, cx);
-                                cx.emit(FolderEvent::OpenInTab(Location::Folder(path.clone())));
-                            })),
-                    )
-            } else {
-                div()
-                    .flex()
-                    .gap(px(6.))
-                    .child(self.inspector_primary_button(
-                        "open-inspector",
-                        "開く",
-                        t,
-                        cx,
-                        move |this, w, cx| {
-                            if let Some(ix) = this.selected {
-                                this.open_entry(ix, w, cx);
-                            }
-                        },
-                    ))
-                    .child(
-                        div()
-                            .id("inspector-preview")
-                            .debug_selector(|| "inspector-preview".into())
-                            .h(px(32.))
-                            .px(px(10.))
-                            .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .rounded(px(8.))
-                            .bg(t.c("button.bg"))
-                            .border_1()
-                            .border_color(t.c("button.border"))
-                            .hover(|s| {
-                                s.bg(t.c("button.hover.bg"))
-                                    .border_color(t.c("button.hover.border"))
-                            })
-                            .text_size(px(12.))
-                            .text_color(t.c("text.primary"))
-                            .cursor_pointer()
-                            .tooltip(move |_, cx| {
-                                cx.new(|_| Tip {
-                                    text: "クイックプレビュー（Space）".into(),
-                                    theme: t,
-                                })
-                                .into()
-                            })
-                            .child(
-                                svg()
-                                    .path("icons/eye.svg")
-                                    .size(px(13.))
-                                    .flex_shrink_0()
-                                    .text_color(t.c("icon.default")),
-                            )
-                            .child("プレビュー")
-                            .on_click(cx.listener(move |this, _, w, cx| {
-                                w.focus(&this.focus, cx);
-                                this.toggle_preview(&QuickPreview, w, cx);
-                            })),
-                    )
-            };
-            content = content.child(primary_row);
-
-            let rename_path = entry_path.clone();
-            let copy_path = entry_path.clone();
-            let mut operations = div()
-                .flex()
-                .flex_col()
-                .gap(px(6.))
-                .child(self.inspector_section_label("ファイル操作", t))
-                .child(
-                    div()
-                        .flex()
-                        .gap(px(6.))
-                        .child(self.inspector_action_button(
-                            "inspector-rename",
-                            "icons/edit.svg",
-                            "名前の変更",
-                            "名前を変更（F2）",
-                            t,
-                            false,
-                            cx,
-                            move |this, w, cx| {
-                                this.begin_inspector_rename(rename_path.clone(), w, cx)
-                            },
-                        ))
-                        .child(self.inspector_action_button(
-                            "inspector-copy",
-                            "icons/copy.svg",
-                            "コピー",
-                            "ファイルをクリップボードにコピー",
-                            t,
-                            false,
-                            cx,
-                            move |this, w, cx| this.copy_files(&CopyFiles, w, cx),
-                        )),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .gap(px(6.))
-                        .child(self.inspector_action_button(
-                            "inspector-copy-to",
-                            "icons/folder-copy.svg",
-                            "コピー先…",
-                            "保存先フォルダーを選んでコピー",
-                            t,
-                            false,
-                            cx,
-                            move |this, w, cx| {
-                                this.prompt_transfer_destination(
-                                    crate::file_operations::TransferKind::Copy,
-                                    w,
-                                    cx,
-                                )
-                            },
-                        ))
-                        .child(self.inspector_action_button(
-                            "inspector-move-to",
-                            "icons/folder-move.svg",
-                            "移動…",
-                            "移動先フォルダーを選んで移動",
-                            t,
-                            false,
-                            cx,
-                            move |this, w, cx| {
-                                this.prompt_transfer_destination(
-                                    crate::file_operations::TransferKind::Move,
-                                    w,
-                                    cx,
-                                )
-                            },
-                        )),
-                );
-            let mut last_row = div().flex().gap(px(6.)).child(self.inspector_action_button(
-                "copy-path",
-                "icons/link.svg",
-                "パスをコピー",
-                "フルパスをコピー（Ctrl+Shift+C）",
+                    .id("inspector-name-text")
+                    .debug_selector(|| "inspector-name-text".into())
+                    .flex_1()
+                    .min_w_0()
+                    .child(self.inspector.name_text.clone()),
+            )
+            .child(self.inspector_micro_copy_button(
+                "inspector-copy-name",
+                "inspector-name-row",
+                "ファイル名をコピー",
                 t,
-                false,
                 cx,
                 move |this, _, cx| {
-                    this.copy_path_list(std::slice::from_ref(&copy_path), cx);
-                    this.notice = Some("パスをコピーしました".into());
+                    cx.write_to_clipboard(ClipboardItem::new_string(name_copy.clone()));
+                    this.notice = Some("ファイル名をコピーしました".into());
                     cx.notify();
                 },
             ));
-            if crate::file_operations::supports_delete(crate::file_operations::DeleteKind::Recycle)
-            {
-                last_row = last_row.child(self.inspector_action_button(
-                    "inspector-delete",
-                    "icons/trash.svg",
-                    "削除",
-                    "ごみ箱へ移動（Delete）",
-                    t,
-                    true,
-                    cx,
-                    move |this, w, cx| this.delete_selected(&DeleteFiles, w, cx),
-                ));
-            }
-            operations = operations.child(last_row);
-            content = content.child(operations);
-        }
+        let identity_name = if let Some(editor) = name_editor {
+            div().flex().flex_col().gap(px(4.)).child(editor)
+        } else {
+            div().flex().flex_col().gap(px(4.)).child(name_row)
+        };
+        let subtitle = if archive {
+            format!("{} · 書庫内（読み取り専用）", e.kind_label())
+        } else if e.hidden {
+            format!("{} · 隠し項目", e.kind_label())
+        } else {
+            e.kind_label()
+        };
+        let identity = div()
+            .mt(px(14.))
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .child(identity_name)
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(t.c("text.muted"))
+                    .child(subtitle),
+            );
+        content = content.child(identity);
 
-        // Metadata card.
+        // Facts: open rows between thin dividers, no nested card.
         let size_value: AnyElement = if e.is_dir_like() && !archive {
             match folder_size {
                 None => {
@@ -777,6 +472,7 @@ impl FolderView {
                     div()
                         .id("inspector-size-calculate")
                         .debug_selector(|| "inspector-size-calculate".into())
+                        .py(px(2.))
                         .text_size(px(12.))
                         .text_color(t.c("accent.fg"))
                         .cursor_pointer()
@@ -792,6 +488,7 @@ impl FolderView {
                     div()
                         .id("inspector-size-calculate")
                         .debug_selector(|| "inspector-size-calculate".into())
+                        .py(px(2.))
                         .text_size(px(12.))
                         .text_color(t.c("accent.fg"))
                         .cursor_pointer()
@@ -813,104 +510,302 @@ impl FolderView {
                 .child(self.inspector.size_text.clone())
                 .into_any_element()
         };
-        let location_label = if archive { "圧縮内" } else { "場所" };
-        content = content.child(
+        let fact_label = |label: &'static str, t: Theme| {
             div()
-                .flex()
-                .flex_col()
-                .gap(px(6.))
-                .child(self.inspector_section_label("情報", t))
-                .child(
-                    div()
-                        .bg(t.c("surface.card"))
-                        .border_1()
-                        .border_color(t.c("border.card"))
-                        .rounded(px(12.))
-                        .p(px(12.))
-                        .flex()
-                        .flex_col()
-                        .gap(px(10.))
-                        .child(
-                            div()
-                                .flex()
-                                .gap(px(10.))
-                                .text_size(px(12.))
-                                .child(
-                                    div()
-                                        .w(px(54.))
-                                        .flex_shrink_0()
-                                        .text_color(t.c("text.muted"))
-                                        .child("サイズ"),
-                                )
-                                .child(div().flex_1().min_w_0().child(size_value)),
+                .w(px(56.))
+                .flex_shrink_0()
+                .pt(px(2.))
+                .text_size(px(11.5))
+                .text_color(t.c("text.muted"))
+                .child(label)
+        };
+        let facts = div()
+            .mt(px(16.))
+            .py(px(12.))
+            .border_t_1()
+            .border_b_1()
+            .border_color(t.c("border.subtle"))
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(
+                div()
+                    .flex()
+                    .gap(px(10.))
+                    .child(fact_label("サイズ", t))
+                    .child(div().flex_1().min_w_0().child(size_value)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap(px(10.))
+                    .child(fact_label("更新日時", t))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .debug_selector(|| "inspector-modified-text".into())
+                            .child(self.inspector.modified_text.clone()),
+                    ),
+            );
+        content = content.child(facts);
+
+        // Location: same selectable-text interaction as the filename.
+        let location_label = if archive { "圧縮内" } else { "場所" };
+        let mut location_row = div()
+            .group("inspector-location-row")
+            .flex()
+            .items_start()
+            .gap(px(4.))
+            .child(
+                div()
+                    .id("inspector-location-text")
+                    .debug_selector(|| "inspector-location-text".into())
+                    .flex_1()
+                    .min_w_0()
+                    .child(self.inspector.location_text.clone()),
+            );
+        if has_location {
+            location_row = location_row.child(self.inspector_micro_copy_button(
+                "inspector-copy-location",
+                "inspector-location-row",
+                "場所をコピー",
+                t,
+                cx,
+                move |this, _, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(location_copy.clone()));
+                    this.notice = Some("場所をコピーしました".into());
+                    cx.notify();
+                },
+            ));
+        }
+        let location_section = div()
+            .mt(px(14.))
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(t.c("text.muted"))
+                    .child(location_label),
+            )
+            .child(location_row);
+        content = content.child(location_section);
+
+        // Pinned bottom dock (icon-only, three groups).
+        let dock: AnyElement = if archive {
+            let dock = self.inspector_dock_container(t);
+            if e.is_dir_like() {
+                let dock = dock
+                    .child(self.inspector_dock_button(
+                        "open-inspector",
+                        "icons/open.svg",
+                        "開く（Enter）",
+                        DockTone::Primary,
+                        t,
+                        cx,
+                        move |this, w, cx| {
+                            if let Some(ix) = this.selected {
+                                this.open_entry(ix, w, cx);
+                            }
+                        },
+                    ))
+                    .child(self.inspector_dock_button(
+                        "inspector-extract-selected",
+                        "icons/archive-extract.svg",
+                        "選択した項目を解凍…",
+                        DockTone::Neutral,
+                        t,
+                        cx,
+                        move |this, w, cx| this.begin_extract(true, w, cx),
+                    ))
+                    .child(self.inspector_dock_button(
+                        "inspector-extract-all",
+                        "icons/folder-move.svg",
+                        "すべて解凍…",
+                        DockTone::Neutral,
+                        t,
+                        cx,
+                        move |this, w, cx| this.begin_extract(false, w, cx),
+                    ));
+                let dock =
+                    dock.child(self.inspector_dock_divider(t))
+                        .child(self.inspector_dock_button(
+                            "inspector-open-external",
+                            "icons/open.svg",
+                            "圧縮ファイルを既定のアプリで開く",
+                            DockTone::Neutral,
+                            t,
+                            cx,
+                            move |this, _, cx| this.open_archive_external(cx),
+                        ));
+                dock.into_any_element()
+            } else {
+                let dock = dock
+                    .child(self.inspector_dock_button(
+                        "inspector-extract-selected",
+                        "icons/archive-extract.svg",
+                        "選択した項目を解凍…",
+                        DockTone::Primary,
+                        t,
+                        cx,
+                        move |this, w, cx| this.begin_extract(true, w, cx),
+                    ))
+                    .child(self.inspector_dock_button(
+                        "inspector-extract-all",
+                        "icons/folder-move.svg",
+                        "すべて解凍…",
+                        DockTone::Neutral,
+                        t,
+                        cx,
+                        move |this, w, cx| this.begin_extract(false, w, cx),
+                    ))
+                    .child(self.inspector_dock_divider(t))
+                    .child(self.inspector_dock_button(
+                        "inspector-open-external",
+                        "icons/open.svg",
+                        "圧縮ファイルを既定のアプリで開く",
+                        DockTone::Neutral,
+                        t,
+                        cx,
+                        move |this, _, cx| this.open_archive_external(cx),
+                    ));
+                dock.into_any_element()
+            }
+        } else {
+            let mut dock = self.inspector_dock_container(t);
+            dock = dock.child(self.inspector_dock_button(
+                "open-inspector",
+                "icons/open.svg",
+                "開く（Enter）",
+                DockTone::Primary,
+                t,
+                cx,
+                move |this, w, cx| {
+                    if let Some(ix) = this.selected {
+                        this.open_entry(ix, w, cx);
+                    }
+                },
+            ));
+            if e.is_dir_like() {
+                let path = entry_path.clone();
+                dock = dock.child(self.inspector_dock_button(
+                    "inspector-new-tab",
+                    "icons/plus.svg",
+                    "新しいタブで開く",
+                    DockTone::Neutral,
+                    t,
+                    cx,
+                    move |_this, _w, cx| {
+                        cx.emit(FolderEvent::OpenInTab(Location::Folder(path.clone())));
+                    },
+                ));
+            } else {
+                dock = dock.child(self.inspector_dock_button(
+                    "inspector-preview",
+                    "icons/eye.svg",
+                    "クイックプレビュー（Space）",
+                    DockTone::Neutral,
+                    t,
+                    cx,
+                    move |this, w, cx| {
+                        this.toggle_preview(&QuickPreview, w, cx);
+                    },
+                ));
+            }
+            dock = dock.child(self.inspector_dock_divider(t));
+            let rename_path = entry_path.clone();
+            let rename_tone = if rename_active_in_inspector {
+                DockTone::Active
+            } else {
+                DockTone::Neutral
+            };
+            dock = dock
+                .child(self.inspector_dock_button(
+                    "inspector-rename",
+                    "icons/edit.svg",
+                    "名前を変更（F2）",
+                    rename_tone,
+                    t,
+                    cx,
+                    move |this, w, cx| this.begin_inspector_rename(rename_path.clone(), w, cx),
+                ))
+                .child(self.inspector_dock_button(
+                    "inspector-copy",
+                    "icons/copy.svg",
+                    if cfg!(target_os = "macos") {
+                        "ファイルをコピー（⌘C）"
+                    } else {
+                        "ファイルをコピー（Ctrl+C）"
+                    },
+                    DockTone::Neutral,
+                    t,
+                    cx,
+                    move |this, w, cx| this.copy_files(&CopyFiles, w, cx),
+                ))
+                .child(self.inspector_dock_button(
+                    "inspector-copy-to",
+                    "icons/folder-copy.svg",
+                    "コピー先を選択…",
+                    DockTone::Neutral,
+                    t,
+                    cx,
+                    move |this, w, cx| {
+                        this.prompt_transfer_destination(
+                            crate::file_operations::TransferKind::Copy,
+                            w,
+                            cx,
                         )
-                        .child(
-                            div()
-                                .flex()
-                                .gap(px(10.))
-                                .text_size(px(12.))
-                                .child(
-                                    div()
-                                        .w(px(54.))
-                                        .flex_shrink_0()
-                                        .text_color(t.c("text.muted"))
-                                        .child("更新日時"),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .debug_selector(|| "inspector-modified-text".into())
-                                        .child(self.inspector.modified_text.clone()),
-                                ),
+                    },
+                ))
+                .child(self.inspector_dock_button(
+                    "inspector-move-to",
+                    "icons/folder-move.svg",
+                    "移動先を選択…",
+                    DockTone::Neutral,
+                    t,
+                    cx,
+                    move |this, w, cx| {
+                        this.prompt_transfer_destination(
+                            crate::file_operations::TransferKind::Move,
+                            w,
+                            cx,
                         )
-                        .child(div().h(px(1.)).bg(t.c("border.subtle")))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(6.))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(6.))
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .text_size(px(11.5))
-                                                .text_color(t.c("text.muted"))
-                                                .child(location_label),
-                                        )
-                                        .when(!location_copy.is_empty(), |d| {
-                                            d.child(self.inspector_copy_button(
-                                                "inspector-copy-location",
-                                                "場所のパスをコピー",
-                                                px(22.),
-                                                t,
-                                                cx,
-                                                move |this, _, cx| {
-                                                    cx.write_to_clipboard(
-                                                        ClipboardItem::new_string(
-                                                            location_copy.clone(),
-                                                        ),
-                                                    );
-                                                    this.notice =
-                                                        Some("場所をコピーしました".into());
-                                                    cx.notify();
-                                                },
-                                            ))
-                                        }),
-                                )
-                                .child(
-                                    div()
-                                        .debug_selector(|| "inspector-location-text".into())
-                                        .child(self.inspector.location_text.clone()),
-                                ),
-                        ),
-                ),
-        );
-        content.into_any_element()
+                    },
+                ));
+            let copy_path = entry_path.clone();
+            dock = dock.child(self.inspector_dock_button(
+                "copy-path",
+                "icons/link.svg",
+                "フルパスをコピー（Ctrl+Shift+C）",
+                DockTone::Neutral,
+                t,
+                cx,
+                move |this, _, cx| {
+                    this.copy_path_list(std::slice::from_ref(&copy_path), cx);
+                    this.notice = Some("パスをコピーしました".into());
+                    cx.notify();
+                },
+            ));
+            dock = dock.child(div().flex_1());
+            if crate::file_operations::supports_delete(crate::file_operations::DeleteKind::Recycle)
+            {
+                dock =
+                    dock.child(self.inspector_dock_divider(t))
+                        .child(self.inspector_dock_button(
+                            "inspector-delete",
+                            "icons/trash.svg",
+                            "ごみ箱へ移動（Delete）",
+                            DockTone::Danger,
+                            t,
+                            cx,
+                            move |this, w, cx| this.delete_selected(&DeleteFiles, w, cx),
+                        ));
+            }
+            dock.into_any_element()
+        };
+        (content.into_any_element(), dock)
     }
 
     fn visible_selection_summary(&self) -> (usize, usize, u64, bool) {
@@ -944,197 +839,229 @@ impl FolderView {
         any_size: bool,
         t: Theme,
         cx: &mut Context<Self>,
-    ) -> AnyElement {
+    ) -> (AnyElement, AnyElement) {
         let archive = self.is_archive();
         let count = files + folders;
-        let breakdown = match (files, folders) {
+        let mut breakdown = match (files, folders) {
             (f, 0) => format!("ファイル {f}"),
             (0, d) => format!("フォルダー {d}"),
             (f, d) => format!("ファイル {f} · フォルダー {d}"),
         };
-        let mut summary = div()
-            .flex()
-            .flex_col()
-            .gap(px(6.))
+        if archive {
+            breakdown.push_str(" · 書庫内（読み取り専用）");
+        }
+        if any_size {
+            let size_label = if folders > 0 {
+                format!("{}（フォルダー除く）", format::size(total))
+            } else {
+                format::size(total)
+            };
+            self.sync_inspector_text(
+                &self.inspector.size_text,
+                &size_label,
+                t,
+                px(12.),
+                px(17.),
+                FontWeight::NORMAL,
+                t.c("text.primary"),
+                cx,
+            );
+        }
+        let mut content = div().flex().flex_col().child(
+            div()
+                .h(px(96.))
+                .w_full()
+                .flex_shrink_0()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(6.))
+                .bg(t.c("surface.field"))
+                .border_1()
+                .border_color(t.c("border.card"))
+                .rounded(px(8.))
+                .child(
+                    svg()
+                        .path("icons/copy.svg")
+                        .size(px(24.))
+                        .text_color(t.c("icon.default")),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(t.c("text.secondary"))
+                        .child(format!("{count} 件")),
+                ),
+        );
+        content = content
             .child(
                 div()
+                    .mt(px(14.))
+                    .text_size(px(15.))
+                    .line_height(px(21.))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_size(px(14.))
+                    .text_color(t.c("text.primary"))
                     .child(format!("{count} 個の項目を選択中")),
             )
             .child(
                 div()
+                    .mt(px(4.))
                     .text_size(px(12.))
-                    .text_color(t.c("text.secondary"))
+                    .text_color(t.c("text.muted"))
                     .child(breakdown),
             );
         if any_size {
-            let total_label = if folders > 0 {
-                format!("ファイル合計 {}（フォルダー除く）", format::size(total))
-            } else {
-                format!("ファイル合計 {}", format::size(total))
-            };
-            summary = summary.child(
-                div()
-                    .text_size(px(12.))
-                    .text_color(t.c("text.muted"))
-                    .child(total_label),
-            );
-        }
-        let mut content = div().flex().flex_col().gap(px(14.)).child(
-            div()
-                .bg(t.c("surface.card"))
-                .border_1()
-                .border_color(t.c("border.card"))
-                .rounded(px(12.))
-                .p(px(14.))
-                .child(summary),
-        );
-
-        if archive {
             content = content.child(
                 div()
+                    .mt(px(16.))
+                    .py(px(12.))
+                    .border_t_1()
+                    .border_b_1()
+                    .border_color(t.c("border.subtle"))
                     .flex()
-                    .flex_col()
-                    .gap(px(6.))
-                    .child(self.inspector_section_label("ファイル操作", t))
+                    .gap(px(10.))
                     .child(
                         div()
-                            .flex()
-                            .gap(px(6.))
-                            .child(self.inspector_primary_button(
-                                "inspector-extract-selected",
-                                "選択を解凍…",
-                                t,
-                                cx,
-                                move |this, w, cx| this.begin_extract(true, w, cx),
-                            ))
-                            .child(self.inspector_action_button(
-                                "inspector-extract-all",
-                                "icons/folder-move.svg",
-                                "すべて解凍…",
-                                "圧縮ファイル全体を解凍します",
-                                t,
-                                false,
-                                cx,
-                                move |this, w, cx| this.begin_extract(false, w, cx),
-                            )),
+                            .w(px(68.))
+                            .flex_shrink_0()
+                            .pt(px(2.))
+                            .text_size(px(11.5))
+                            .text_color(t.c("text.muted"))
+                            .child("合計サイズ"),
                     )
-                    .child(div().flex().gap(px(6.)).child(self.inspector_action_button(
-                        "inspector-open-external",
-                        "icons/eye.svg",
-                        "既定のアプリで開く",
-                        "圧縮ファイルを既定のアプリで開きます",
-                        t,
-                        false,
-                        cx,
-                        move |this, _, cx| this.open_archive_external(cx),
-                    ))),
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .debug_selector(|| "inspector-size-text".into())
+                            .child(self.inspector.size_text.clone()),
+                    ),
             );
+        }
+
+        let dock: AnyElement = if archive {
+            self.inspector_dock_container(t)
+                .child(self.inspector_dock_button(
+                    "inspector-extract-selected",
+                    "icons/archive-extract.svg",
+                    "選択した項目を解凍…",
+                    DockTone::Primary,
+                    t,
+                    cx,
+                    move |this, w, cx| this.begin_extract(true, w, cx),
+                ))
+                .child(self.inspector_dock_button(
+                    "inspector-extract-all",
+                    "icons/folder-move.svg",
+                    "すべて解凍…",
+                    DockTone::Neutral,
+                    t,
+                    cx,
+                    move |this, w, cx| this.begin_extract(false, w, cx),
+                ))
+                .child(self.inspector_dock_divider(t))
+                .child(self.inspector_dock_button(
+                    "inspector-open-external",
+                    "icons/open.svg",
+                    "圧縮ファイルを既定のアプリで開く",
+                    DockTone::Neutral,
+                    t,
+                    cx,
+                    move |this, _, cx| this.open_archive_external(cx),
+                ))
+                .into_any_element()
         } else {
-            let mut operations = div()
-                .flex()
-                .flex_col()
-                .gap(px(6.))
-                .child(self.inspector_section_label("ファイル操作", t))
-                .child(
-                    div()
-                        .flex()
-                        .gap(px(6.))
-                        .child(self.inspector_action_button(
-                            "inspector-copy",
-                            "icons/copy.svg",
-                            "コピー",
-                            "ファイルをクリップボードにコピー",
-                            t,
-                            false,
+            let mut dock = self.inspector_dock_container(t);
+            dock = dock
+                .child(self.inspector_dock_button(
+                    "inspector-copy",
+                    "icons/copy.svg",
+                    if cfg!(target_os = "macos") {
+                        "ファイルをコピー（⌘C）"
+                    } else {
+                        "ファイルをコピー（Ctrl+C）"
+                    },
+                    DockTone::Neutral,
+                    t,
+                    cx,
+                    move |this, w, cx| this.copy_files(&CopyFiles, w, cx),
+                ))
+                .child(self.inspector_dock_button(
+                    "inspector-copy-to",
+                    "icons/folder-copy.svg",
+                    "コピー先を選択…",
+                    DockTone::Neutral,
+                    t,
+                    cx,
+                    move |this, w, cx| {
+                        this.prompt_transfer_destination(
+                            crate::file_operations::TransferKind::Copy,
+                            w,
                             cx,
-                            move |this, w, cx| this.copy_files(&CopyFiles, w, cx),
-                        ))
-                        .child(self.inspector_action_button(
-                            "inspector-copy-to",
-                            "icons/folder-copy.svg",
-                            "コピー先…",
-                            "保存先フォルダーを選んでコピー",
-                            t,
-                            false,
+                        )
+                    },
+                ))
+                .child(self.inspector_dock_button(
+                    "inspector-move-to",
+                    "icons/folder-move.svg",
+                    "移動先を選択…",
+                    DockTone::Neutral,
+                    t,
+                    cx,
+                    move |this, w, cx| {
+                        this.prompt_transfer_destination(
+                            crate::file_operations::TransferKind::Move,
+                            w,
                             cx,
-                            move |this, w, cx| {
-                                this.prompt_transfer_destination(
-                                    crate::file_operations::TransferKind::Copy,
-                                    w,
-                                    cx,
-                                )
-                            },
-                        )),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .gap(px(6.))
-                        .child(self.inspector_action_button(
-                            "inspector-move-to",
-                            "icons/folder-move.svg",
-                            "移動…",
-                            "移動先フォルダーを選んで移動",
-                            t,
-                            false,
-                            cx,
-                            move |this, w, cx| {
-                                this.prompt_transfer_destination(
-                                    crate::file_operations::TransferKind::Move,
-                                    w,
-                                    cx,
-                                )
-                            },
-                        ))
-                        .child(self.inspector_action_button(
-                            "copy-path",
-                            "icons/link.svg",
-                            "パスをコピー",
-                            "フルパスをコピー（Ctrl+Shift+C）",
-                            t,
-                            false,
-                            cx,
-                            move |this, _, cx| {
-                                let paths = this.selected_paths();
-                                if !paths.is_empty() {
-                                    this.copy_path_list(&paths, cx);
-                                    this.notice = Some("パスをコピーしました".into());
-                                    cx.notify();
-                                }
-                            },
-                        )),
-                );
-            let mut last_row = div().flex().gap(px(6.)).child(self.inspector_action_button(
-                "inspector-compress-zip",
-                "icons/folder-copy.svg",
-                "ZIP圧縮…",
-                "選択した項目をZIPに圧縮します",
-                t,
-                false,
-                cx,
-                move |this, w, cx| {
-                    this.begin_compress(explorer_core::archive::ArchiveFormat::Zip, w, cx)
-                },
-            ));
+                        )
+                    },
+                ))
+                .child(self.inspector_dock_button(
+                    "copy-path",
+                    "icons/link.svg",
+                    "フルパスをコピー（Ctrl+Shift+C）",
+                    DockTone::Neutral,
+                    t,
+                    cx,
+                    move |this, _, cx| {
+                        let paths = this.selected_paths();
+                        if !paths.is_empty() {
+                            this.copy_path_list(&paths, cx);
+                            this.notice = Some("パスをコピーしました".into());
+                            cx.notify();
+                        }
+                    },
+                ))
+                .child(self.inspector_dock_button(
+                    "inspector-compress-zip",
+                    "icons/folder-copy.svg",
+                    "ZIPに圧縮…",
+                    DockTone::Neutral,
+                    t,
+                    cx,
+                    move |this, w, cx| {
+                        this.begin_compress(explorer_core::archive::ArchiveFormat::Zip, w, cx)
+                    },
+                ))
+                .child(div().flex_1());
             if crate::file_operations::supports_delete(crate::file_operations::DeleteKind::Recycle)
             {
-                last_row = last_row.child(self.inspector_action_button(
-                    "inspector-delete",
-                    "icons/trash.svg",
-                    "削除",
-                    "ごみ箱へ移動（Delete）",
-                    t,
-                    true,
-                    cx,
-                    move |this, w, cx| this.delete_selected(&DeleteFiles, w, cx),
-                ));
+                dock =
+                    dock.child(self.inspector_dock_divider(t))
+                        .child(self.inspector_dock_button(
+                            "inspector-delete",
+                            "icons/trash.svg",
+                            "ごみ箱へ移動（Delete）",
+                            DockTone::Danger,
+                            t,
+                            cx,
+                            move |this, w, cx| this.delete_selected(&DeleteFiles, w, cx),
+                        ));
             }
-            operations = operations.child(last_row);
-            content = content.child(operations);
-        }
-        content.into_any_element()
+            dock.into_any_element()
+        };
+        (content.into_any_element(), dock)
     }
 
     pub(super) fn render_descendant_inspector_shell(
@@ -1150,8 +1077,8 @@ impl FolderView {
             &self.inspector.name_text,
             &hit.name,
             t,
-            px(14.),
-            px(20.),
+            px(15.),
+            px(21.),
             FontWeight::SEMIBOLD,
             t.c("text.primary"),
             cx,
@@ -1161,8 +1088,8 @@ impl FolderView {
             &self.inspector.location_text,
             &location,
             t,
-            px(11.5),
-            px(16.),
+            px(12.),
+            px(18.),
             FontWeight::NORMAL,
             t.c("text.secondary"),
             cx,
@@ -1171,152 +1098,134 @@ impl FolderView {
         let location_copy = location.clone();
         let hit_path = hit.path.clone();
         let is_dir = hit.kind == EntryKind::Dir;
-        let mut content =
+
+        let name_row = div()
+            .group("inspector-name-row")
+            .flex()
+            .items_start()
+            .gap(px(4.))
+            .child(
+                div()
+                    .id("inspector-name-text")
+                    .debug_selector(|| "inspector-name-text".into())
+                    .flex_1()
+                    .min_w_0()
+                    .child(self.inspector.name_text.clone()),
+            )
+            .child(self.inspector_micro_copy_button(
+                "inspector-copy-name",
+                "inspector-name-row",
+                "ファイル名をコピー",
+                t,
+                cx,
+                move |this, _, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(name_copy.clone()));
+                    this.notice = Some("ファイル名をコピーしました".into());
+                    cx.notify();
+                },
+            ));
+        let identity = div().flex().flex_col().gap(px(4.)).child(name_row).child(
             div()
-                .flex()
-                .flex_col()
-                .gap(px(14.))
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(6.))
-                        .child(
-                            div()
-                                .flex()
-                                .items_start()
-                                .gap(px(6.))
-                                .child(
-                                    div()
-                                        .id("inspector-name-text")
-                                        .debug_selector(|| "inspector-name-text".into())
-                                        .flex_1()
-                                        .min_w_0()
-                                        .child(self.inspector.name_text.clone()),
-                                )
-                                .child(self.inspector_copy_button(
-                                    "inspector-copy-name",
-                                    "ファイル名をコピー",
-                                    px(24.),
-                                    t,
-                                    cx,
-                                    move |this, _, cx| {
-                                        cx.write_to_clipboard(ClipboardItem::new_string(
-                                            name_copy.clone(),
-                                        ));
-                                        this.notice = Some("ファイル名をコピーしました".into());
-                                        cx.notify();
-                                    },
-                                )),
-                        )
-                        .child(div().flex().items_center().gap(px(6.)).child(
-                            self.inspector_badge("配下の検索結果 · スナップショット", t, false),
-                        )),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .gap(px(6.))
-                        .child(self.inspector_primary_button(
-                            "hit-open",
-                            "開く",
-                            t,
-                            cx,
-                            move |this, w, cx| this.open_descendant(w, cx),
-                        ))
-                        .child(self.inspector_action_button(
-                            "hit-parent",
-                            "icons/folder.svg",
-                            "親で表示",
-                            "親フォルダーで表示します",
-                            t,
-                            false,
-                            cx,
-                            move |this, w, cx| this.reveal_descendant(w, cx),
-                        )),
-                );
-        let mut secondary = div().flex().gap(px(6.));
+                .text_size(px(12.))
+                .text_color(t.c("text.muted"))
+                .child("配下の検索結果 · スナップショット"),
+        );
+        let location_row = div()
+            .group("inspector-location-row")
+            .flex()
+            .items_start()
+            .gap(px(4.))
+            .child(
+                div()
+                    .id("inspector-location-text")
+                    .debug_selector(|| "inspector-location-text".into())
+                    .flex_1()
+                    .min_w_0()
+                    .child(self.inspector.location_text.clone()),
+            )
+            .child(self.inspector_micro_copy_button(
+                "inspector-copy-location",
+                "inspector-location-row",
+                "場所をコピー",
+                t,
+                cx,
+                move |this, _, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(location_copy.clone()));
+                    this.notice = Some("場所をコピーしました".into());
+                    cx.notify();
+                },
+            ));
+        let place = div()
+            .mt(px(16.))
+            .pt(px(12.))
+            .border_t_1()
+            .border_color(t.c("border.subtle"))
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(t.c("text.muted"))
+                    .child("場所"),
+            )
+            .child(location_row);
+        let content = div()
+            .flex()
+            .flex_col()
+            .child(identity)
+            .child(place)
+            .into_any_element();
+
+        let mut dock = self.inspector_dock_container(t);
+        dock = dock.child(self.inspector_dock_button(
+            "hit-open",
+            "icons/open.svg",
+            "開く（Enter）",
+            DockTone::Primary,
+            t,
+            cx,
+            move |this, w, cx| this.open_descendant(w, cx),
+        ));
         if is_dir {
             let path = hit_path.clone();
-            secondary = secondary.child(self.inspector_action_button(
+            dock = dock.child(self.inspector_dock_button(
                 "hit-tab",
                 "icons/plus.svg",
-                "新タブ",
                 "新しいタブで開く",
+                DockTone::Neutral,
                 t,
-                false,
                 cx,
-                move |this, w, cx| {
-                    w.focus(&this.focus, cx);
+                move |_this, _w, cx| {
                     cx.emit(FolderEvent::OpenInTab(Location::Folder(path.clone())));
                 },
             ));
         }
-        secondary = secondary.child(self.inspector_action_button(
-            "hit-copy-path",
-            "icons/link.svg",
-            "パスをコピー",
-            "フルパスをコピー（Ctrl+Shift+C）",
-            t,
-            false,
-            cx,
-            move |this, _, cx| {
-                this.copy_path_list(std::slice::from_ref(&hit_path), cx);
-                this.notice = Some("パスをコピーしました".into());
-                cx.notify();
-            },
-        ));
-        content = content.child(secondary).child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(6.))
-                .child(self.inspector_section_label("情報", t))
-                .child(
-                    div()
-                        .bg(t.c("surface.card"))
-                        .border_1()
-                        .border_color(t.c("border.card"))
-                        .rounded(px(12.))
-                        .p(px(12.))
-                        .flex()
-                        .flex_col()
-                        .gap(px(10.))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(6.))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .text_size(px(11.5))
-                                        .text_color(t.c("text.muted"))
-                                        .child("場所"),
-                                )
-                                .child(self.inspector_copy_button(
-                                    "inspector-copy-location",
-                                    "場所のパスをコピー",
-                                    px(22.),
-                                    t,
-                                    cx,
-                                    move |this, _, cx| {
-                                        cx.write_to_clipboard(ClipboardItem::new_string(
-                                            location_copy.clone(),
-                                        ));
-                                        this.notice = Some("場所をコピーしました".into());
-                                        cx.notify();
-                                    },
-                                )),
-                        )
-                        .child(
-                            div()
-                                .debug_selector(|| "inspector-location-text".into())
-                                .child(self.inspector.location_text.clone()),
-                        ),
-                ),
-        );
-        self.inspector_shell("詳細".into(), t, cx, content.into_any_element())
+        dock = dock
+            .child(self.inspector_dock_divider(t))
+            .child(self.inspector_dock_button(
+                "hit-parent",
+                "icons/folder-outline.svg",
+                "親フォルダーで表示",
+                DockTone::Neutral,
+                t,
+                cx,
+                move |this, w, cx| this.reveal_descendant(w, cx),
+            ))
+            .child(self.inspector_dock_button(
+                "hit-copy-path",
+                "icons/link.svg",
+                "フルパスをコピー（Ctrl+Shift+C）",
+                DockTone::Neutral,
+                t,
+                cx,
+                move |this, _, cx| {
+                    this.copy_path_list(std::slice::from_ref(&hit_path), cx);
+                    this.notice = Some("パスをコピーしました".into());
+                    cx.notify();
+                },
+            ));
+        self.inspector_shell("詳細".into(), t, cx, content, Some(dock.into_any_element()))
     }
 
     pub(super) fn render_inspector(
@@ -1330,13 +1239,14 @@ impl FolderView {
             let visible_count = files + folders;
             if visible_count > 1 {
                 let title = format!("詳細 · {visible_count} 件選択");
-                let content = self.render_inspector_multi(files, folders, total, any_size, t, cx);
-                return self.inspector_shell(title, t, cx, content);
+                let (content, dock) =
+                    self.render_inspector_multi(files, folders, total, any_size, t, cx);
+                return self.inspector_shell(title, t, cx, content, Some(dock));
             }
         }
         if let Some(e) = self.selected_entry() {
-            let content = self.render_inspector_single(e, t, window, cx);
-            return self.inspector_shell("詳細".into(), t, cx, content);
+            let (content, dock) = self.render_inspector_single(e, t, window, cx);
+            return self.inspector_shell("詳細".into(), t, cx, content, Some(dock));
         }
         let content = div()
             .mt(px(52.))
@@ -1344,7 +1254,7 @@ impl FolderView {
             .text_color(t.c("text.muted"))
             .child("項目を選択すると詳細を表示します")
             .into_any_element();
-        self.inspector_shell("詳細".into(), t, cx, content)
+        self.inspector_shell("詳細".into(), t, cx, content, None)
     }
 }
 
@@ -1428,6 +1338,24 @@ mod tests {
         window.update(|w, cx| w.draw(cx).clear(cx));
     }
 
+    /// The pinned dock must sit below the scrollable body (not inside it), so
+    /// it stays fixed while the body scrolls.
+    fn assert_dock_pinned_below_body(visual: &mut gpui::VisualTestContext) {
+        let body = visual
+            .debug_bounds("inspector-body")
+            .expect("inspector-body");
+        let dock = visual
+            .debug_bounds("inspector-dock")
+            .expect("inspector-dock");
+        assert_eq!(dock.size.height, px(46.));
+        assert!(
+            dock.origin.y >= body.origin.y + body.size.height - px(1.),
+            "dock top {:?} is not below body bottom {:?}",
+            dock.origin.y,
+            body.origin.y + body.size.height,
+        );
+    }
+
     #[gpui::test]
     fn single_selection_renders_selectable_fields_and_all_actions(cx: &mut gpui::TestAppContext) {
         let window = inspector_window(cx, false);
@@ -1454,10 +1382,16 @@ mod tests {
             );
         }
         if crate::file_operations::supports_delete(crate::file_operations::DeleteKind::Recycle) {
-            assert!(visual.debug_bounds("inspector-delete").is_some());
+            let shell = visual.debug_bounds("inspector").unwrap();
+            let delete = visual.debug_bounds("inspector-delete").unwrap();
+            assert!(
+                delete.origin.x + delete.size.width <= shell.origin.x + shell.size.width - px(1.),
+                "delete button {delete:?} overflows inspector {shell:?}"
+            );
         }
         // The file (not directory) secondary action is Preview, not New Tab.
         assert!(visual.debug_bounds("inspector-new-tab").is_none());
+        assert_dock_pinned_below_body(&mut visual);
 
         // Copy-name writes the plain filename and sets the notice.
         let button = visual.debug_bounds("inspector-copy-name").unwrap().center();
@@ -1585,6 +1519,7 @@ mod tests {
         assert!(visual.debug_bounds("inspector-compress-zip").is_some());
         assert!(visual.debug_bounds("open-inspector").is_none());
         assert!(visual.debug_bounds("inspector-rename").is_none());
+        assert_dock_pinned_below_body(&mut visual);
     }
 
     #[gpui::test]
@@ -1606,6 +1541,7 @@ mod tests {
         ] {
             assert!(visual.debug_bounds(selector).is_none(), "{selector}");
         }
+        assert_dock_pinned_below_body(&mut visual);
     }
 
     #[gpui::test]
@@ -1639,6 +1575,77 @@ mod tests {
         assert!(visual.debug_bounds("inspector-location-text").is_some());
         // File hits have no New Tab action.
         assert!(visual.debug_bounds("hit-tab").is_none());
+        assert_dock_pinned_below_body(&mut visual);
+    }
+
+    #[gpui::test]
+    fn focused_location_text_can_be_selected_and_copied(cx: &mut gpui::TestAppContext) {
+        let window = inspector_window(cx, false);
+        let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+        draw(&mut visual);
+        let directory = window
+            .read_with(&visual, |view, _| view.path().unwrap().to_path_buf())
+            .unwrap();
+        let location = visual.debug_bounds("inspector-location-text").unwrap();
+        let point = location.origin + gpui::point(px(6.), px(6.));
+        visual.simulate_mouse_down(point, MouseButton::Left, gpui::Modifiers::none());
+        visual.simulate_mouse_up(point, MouseButton::Left, gpui::Modifiers::none());
+        window
+            .update(cx, |view, window, cx| {
+                assert!(view.input_focused(window, cx));
+                assert!(
+                    view.inspector
+                        .location_text
+                        .read(cx)
+                        .focus_handle(cx)
+                        .is_focused(window)
+                );
+            })
+            .unwrap();
+        // Select all text, then Ctrl+C copies the parent path like the filename.
+        visual.simulate_keystrokes("ctrl-a");
+        visual.simulate_keystrokes("ctrl-c");
+        let copied = cx
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .unwrap_or_default();
+        assert_eq!(copied, directory.display().to_string());
+
+        // The hover-revealed micro copy button copies the path and notices.
+        draw(&mut visual);
+        let button = visual
+            .debug_bounds("inspector-copy-location")
+            .unwrap()
+            .center();
+        visual.simulate_click(button, gpui::Modifiers::none());
+        let copied = cx
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .unwrap_or_default();
+        assert_eq!(copied, directory.display().to_string());
+        window
+            .read_with(&visual, |view, _| {
+                assert_eq!(view.notice.as_deref(), Some("場所をコピーしました"));
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn empty_selection_omits_pinned_dock(cx: &mut gpui::TestAppContext) {
+        let window = inspector_window(cx, false);
+        window
+            .update(cx, |view, _, cx| {
+                view.selected = None;
+                view.multi_selection.clear();
+                cx.notify();
+            })
+            .unwrap();
+        let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+        draw(&mut visual);
+        assert!(visual.debug_bounds("inspector").is_some());
+        assert!(visual.debug_bounds("inspector-body").is_some());
+        assert!(visual.debug_bounds("inspector-dock").is_none());
+        assert!(visual.debug_bounds("inspector-name-text").is_none());
     }
 
     #[gpui::test]

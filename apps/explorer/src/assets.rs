@@ -50,6 +50,8 @@ icons!(
     "folder-copy",
     "folder-move",
     "trash",
+    "open",
+    "archive-extract",
 );
 
 pub struct Assets;

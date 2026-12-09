@@ -525,7 +525,7 @@ impl gpui::Render for SelectableText {
             } else {
                 gpui::transparent_black().into()
             })
-            .hover(|s| s.bg(theme.c("surface.field")))
+            .hover(|s| s.bg(theme.c("state.hover")))
             .text_size(self.text_size)
             .line_height(self.line_height_value)
             .font_weight(self.weight)
