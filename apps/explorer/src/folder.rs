@@ -88,6 +88,7 @@ pub struct FolderView {
     media_scope: MediaScope,
     preview_scope: MediaScope,
     inspector_scope: MediaScope,
+    inspector: inspector::InspectorState,
     inspector_image: std::cell::RefCell<Option<(Entry, std::sync::Arc<gpui::RenderImage>)>>,
     preview_open: bool,
     #[cfg(target_os = "macos")]
@@ -371,6 +372,7 @@ impl FolderView {
             this.sync_volumes(&volumes, cx);
         })
         .detach();
+        let inspector_state = inspector::InspectorState::new(cx);
         let mut this = Self {
             descendants: name_search::SearchState::new(!deferred),
             pending_select_path: None,
@@ -389,6 +391,7 @@ impl FolderView {
             media_scope: MediaScope::new(),
             preview_scope: MediaScope::new(),
             inspector_scope: MediaScope::new(),
+            inspector: inspector_state,
             inspector_image: Default::default(),
             preview_open: false,
             #[cfg(target_os = "macos")]
@@ -855,6 +858,8 @@ impl FolderView {
         self.launch_selection = false;
         self.launch_reveal = None;
         self.name_editor = None;
+        self.inspector.clear_selections(cx);
+        self.inspector.cancel_picker();
         self.cancel_scroll_motion();
         self.cancel_address(cx);
         self.cancel_sizes(cx);
@@ -1601,6 +1606,7 @@ impl FolderView {
             || (self.place_context_menu_open() && self.menu_focus.is_focused(window))
             || self.name_editor.is_some()
             || self.archive_dialog.is_some()
+            || self.inspector.any_focused(window, cx)
             || self.search.focus_handle(cx).is_focused(window)
             || self.search_filter_focus(window, cx)
             || self.address.focus_handle(cx).is_focused(window)
@@ -1625,6 +1631,8 @@ impl FolderView {
         }
         self.close_preview(cx);
         self.inspector_scope.cancel();
+        self.inspector.clear_selections(cx);
+        self.inspector.cancel_picker();
         self.close_display_settings(cx);
         self.close_search_filters(cx);
         self.context_menu = None;
@@ -2662,7 +2670,7 @@ impl Render for FolderView {
                     )
                     .when(self.pane && !self.is_home(), |d| {
                         d.child(if self.descendants.selected.is_some() {
-                            self.render_descendant_inspector(t, cx)
+                            self.render_descendant_inspector(t, window, cx)
                         } else {
                             self.render_inspector(t, window, cx).into_any_element()
                         })
@@ -2692,21 +2700,26 @@ impl Render for FolderView {
             .when(self.is_archive(), |d| {
                 d.child(self.render_archive_bar(t, cx))
             })
-            .when(self.inline_name_target().is_some(), |d| {
-                d.when_some(
-                    self.name_editor.as_ref().and_then(|e| e.error.clone()),
-                    |d, error| {
-                        d.child(
-                            div()
-                                .px(px(16.))
-                                .py(px(4.))
-                                .text_size(px(12.))
-                                .text_color(t.c("danger.fg"))
-                                .child(error),
-                        )
-                    },
-                )
-            })
+            .when(
+                self.name_editor
+                    .as_ref()
+                    .is_some_and(|e| e.placement == name_editor::RenamePlacement::List),
+                |d| {
+                    d.when_some(
+                        self.name_editor.as_ref().and_then(|e| e.error.clone()),
+                        |d, error| {
+                            d.child(
+                                div()
+                                    .px(px(16.))
+                                    .py(px(4.))
+                                    .text_size(px(12.))
+                                    .text_color(t.c("danger.fg"))
+                                    .child(error),
+                            )
+                        },
+                    )
+                },
+            )
             .child(self.render_status(t, cx))
             .when(self.menu_presence.mounted(), |d| {
                 d.child(self.render_context_menu(t, cx))

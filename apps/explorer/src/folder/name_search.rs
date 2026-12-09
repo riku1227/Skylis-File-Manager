@@ -847,7 +847,7 @@ impl FolderView {
         };
         self.open_filesystem_target(hit.path.clone(), hit.kind, window, cx);
     }
-    fn reveal_descendant(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn reveal_descendant(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(hit) = self.descendant().cloned() else {
             return;
         };
@@ -1076,64 +1076,9 @@ impl FolderView {
     pub(super) fn render_descendant_inspector(
         &self,
         t: Theme,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let hit = self.descendant().unwrap();
-        div()
-            .w(px(280.))
-            .h_full()
-            .flex_shrink_0()
-            .p(px(16.))
-            .flex()
-            .flex_col()
-            .gap(px(12.))
-            .text_size(px(12.))
-            .text_color(t.c("text.primary"))
-            .child(hit.name.clone())
-            .child(
-                div()
-                    .text_color(t.c("text.muted"))
-                    .child(hit.path.display().to_string()),
-            )
-            .child("配下の検索結果 · スナップショット")
-            .child(
-                div()
-                    .id("hit-open")
-                    .cursor_pointer()
-                    .child("開く")
-                    .on_click(cx.listener(|v, _, w, cx| v.open_descendant(w, cx))),
-            )
-            .when(hit.kind == EntryKind::Dir, |d| {
-                d.child(
-                    div()
-                        .id("hit-tab")
-                        .cursor_pointer()
-                        .child("新しいタブで開く")
-                        .on_click(cx.listener(|v, _, _, cx| {
-                            if let Some(h) = v.descendant() {
-                                cx.emit(FolderEvent::OpenInTab(Location::Folder(h.path.clone())));
-                            }
-                        })),
-                )
-            })
-            .child(
-                div()
-                    .id("hit-parent")
-                    .cursor_pointer()
-                    .child("親フォルダーで表示")
-                    .on_click(cx.listener(|v, _, w, cx| v.reveal_descendant(w, cx))),
-            )
-            .child(
-                div()
-                    .id("hit-copy-path")
-                    .cursor_pointer()
-                    .child("パスをコピー")
-                    .on_click(cx.listener(|v, _, _, cx| {
-                        if let Some(h) = v.descendant() {
-                            v.copy_path_list(&[h.path.clone()], cx);
-                        }
-                    })),
-            )
-            .into_any_element()
+        self.render_descendant_inspector_shell(t, window, cx)
     }
 }

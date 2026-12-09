@@ -20,6 +20,7 @@ mod name_search;
 mod native_shell;
 mod operation_center;
 mod search;
+mod selectable_text;
 mod session;
 mod session_data;
 mod settings;
@@ -200,6 +201,7 @@ fn main() {
                 KeyBinding::new("cmd-v", PasteFiles, ctx),
             ]);
             search::bind_keys(cx);
+            selectable_text::bind_keys(cx);
             folder::keyboard::bind_keys(cx);
             explorer::bind_workflow_keys(cx);
             explorer::activity::bind_trigger_keys(cx);

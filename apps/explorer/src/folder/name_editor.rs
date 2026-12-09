@@ -1,6 +1,13 @@
 use super::name_operations::{self, NewItem};
 use super::*;
 
+/// Where an inline rename is hosted: the file list row, or the inspector.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RenamePlacement {
+    List,
+    Inspector,
+}
+
 /// Inline filename editor. New folders and text documents are created first with a
 /// default name and then land here, so every name edit is a rename of an existing item.
 pub(super) struct NameEditor {
@@ -8,7 +15,8 @@ pub(super) struct NameEditor {
     target: PathBuf,
     origin: Location,
     pub(super) error: Option<String>,
-    pending: bool,
+    pub(super) pending: bool,
+    pub(super) placement: RenamePlacement,
     _blur: Option<gpui::Subscription>,
 }
 
@@ -327,6 +335,9 @@ impl FolderView {
             return None;
         }
         let editor = self.name_editor.as_ref()?;
+        if editor.placement != RenamePlacement::List {
+            return None;
+        }
         editor.input.update(cx, |input, _| input.theme = t);
         Some(
             div()
@@ -375,6 +386,134 @@ impl FolderView {
         )
     }
 
+    pub(super) fn render_inspector_name_editor(
+        &self,
+        path: &Path,
+        t: Theme,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let editor = self.name_editor.as_ref()?;
+        if editor.placement != RenamePlacement::Inspector || editor.target != path {
+            return None;
+        }
+        editor.input.update(cx, |input, _| input.theme = t);
+        let error = editor.error.clone();
+        let pending = editor.pending;
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .when(pending, |d| d.opacity(0.65))
+                .child(
+                    div()
+                        .id("inspector-rename-editor")
+                        .debug_selector(|| "inspector-rename-editor".into())
+                        .bg(t.c("surface.field-focus"))
+                        .border_1()
+                        .border_color(t.c(if error.is_some() {
+                            "danger.fg"
+                        } else {
+                            "accent.fg"
+                        }))
+                        .rounded(px(6.))
+                        .px(px(8.))
+                        .py(px(4.))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|_, _, _, cx| cx.stop_propagation()),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(|_, _, _, cx| cx.stop_propagation()),
+                        )
+                        .on_click(cx.listener(|_, _, _, cx| cx.stop_propagation()))
+                        .on_action(cx.listener(|this, _: &OpenSelected, w, cx| {
+                            this.submit_name(w, cx);
+                            cx.stop_propagation();
+                        }))
+                        .on_action(cx.listener(|this, _: &ClearSearch, w, cx| {
+                            this.cancel_name_edit(w, cx);
+                            cx.stop_propagation();
+                        }))
+                        .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, w, cx| {
+                            match event.keystroke.key.as_str() {
+                                "enter" => this.submit_name(w, cx),
+                                "escape" => this.cancel_name_edit(w, cx),
+                                _ => return,
+                            }
+                            cx.stop_propagation();
+                        }))
+                        .child(editor.input.clone()),
+                )
+                .when_some(error, |d, error| {
+                    d.child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(t.c("danger.fg"))
+                            .child(error),
+                    )
+                })
+                .child(
+                    div()
+                        .flex()
+                        .gap(px(6.))
+                        .justify_end()
+                        .child(
+                            div()
+                                .id("inspector-rename-cancel")
+                                .debug_selector(|| "inspector-rename-cancel".into())
+                                .h(px(24.))
+                                .px(px(8.))
+                                .flex()
+                                .items_center()
+                                .rounded(px(6.))
+                                .bg(t.c("button.bg"))
+                                .border_1()
+                                .border_color(t.c("button.border"))
+                                .text_size(px(11.))
+                                .text_color(t.c("text.primary"))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(t.c("button.hover.bg")))
+                                .child("キャンセル")
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, w, cx| {
+                                        cx.stop_propagation();
+                                        this.cancel_name_edit(w, cx);
+                                    }),
+                                )
+                                .on_click(cx.listener(|_, _, _, cx| cx.stop_propagation())),
+                        )
+                        .child(
+                            div()
+                                .id("inspector-rename-save")
+                                .debug_selector(|| "inspector-rename-save".into())
+                                .h(px(24.))
+                                .px(px(8.))
+                                .flex()
+                                .items_center()
+                                .rounded(px(6.))
+                                .bg(t.c("button.primary.bg"))
+                                .text_size(px(11.))
+                                .text_color(t.c("text.on-accent"))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(t.c("button.primary.hover.bg")))
+                                .child("保存")
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, w, cx| {
+                                        cx.stop_propagation();
+                                        this.submit_name(w, cx);
+                                    }),
+                                )
+                                .on_click(cx.listener(|_, _, _, cx| cx.stop_propagation())),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
     fn cancel_name_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self
             .name_editor
@@ -391,6 +530,25 @@ impl FolderView {
     pub(super) fn begin_rename(
         &mut self,
         target: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.begin_rename_with_placement(target, RenamePlacement::List, window, cx);
+    }
+
+    pub(super) fn begin_inspector_rename(
+        &mut self,
+        target: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.begin_rename_with_placement(target, RenamePlacement::Inspector, window, cx);
+    }
+
+    fn begin_rename_with_placement(
+        &mut self,
+        target: PathBuf,
+        placement: RenamePlacement,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -419,7 +577,9 @@ impl FolderView {
         self.cancel_scroll_motion();
         self.context_menu = None;
         self.select(ix, cx);
-        self.scroll_to_entry(ix, ScrollStrategy::Center);
+        if placement == RenamePlacement::List {
+            self.scroll_to_entry(ix, ScrollStrategy::Center);
+        }
         let input = cx.new(TextInput::new);
         input.update(cx, |input, cx| input.set_text(name, true, window, cx));
         if !self.entries[self.visible[ix]].is_dir_like() {
@@ -432,6 +592,7 @@ impl FolderView {
             origin: self.history.current().clone(),
             error: None,
             pending: false,
+            placement,
             _blur: None,
         });
         self.attach_name_editor_window(window, cx);
