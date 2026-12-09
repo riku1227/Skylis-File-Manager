@@ -111,6 +111,7 @@ impl FolderView {
     ) -> gpui::Stateful<gpui::Div> {
         let mut button = div()
             .id(id)
+            .group(id)
             .debug_selector(move || id.into())
             .w(px(27.))
             .h(px(28.))
@@ -120,24 +121,27 @@ impl FolderView {
             .items_center()
             .justify_center()
             .cursor_pointer();
+        let icon_color = match tone {
+            DockTone::Primary | DockTone::Active => t.c("accent.fg"),
+            DockTone::Neutral | DockTone::Danger => t.c("icon.default"),
+        };
+        // GPUI's SVG painter reads the SVG element's own text color.
+        let icon = svg().path(icon).size(px(14.)).text_color(icon_color);
+        let icon = match tone {
+            DockTone::Neutral => icon.group_hover(id, |s| s.text_color(t.c("text.primary"))),
+            DockTone::Danger => icon.group_hover(id, |s| s.text_color(t.c("danger.fg"))),
+            DockTone::Primary | DockTone::Active => icon,
+        };
         button = match tone {
-            DockTone::Neutral => button
-                .text_color(t.c("icon.default"))
-                .hover(|s| s.bg(t.c("state.hover")).text_color(t.c("text.primary"))),
-            DockTone::Primary => button
-                .text_color(t.c("accent.fg"))
-                .hover(|s| s.bg(t.c("accent.soft"))),
+            DockTone::Neutral => button.hover(|s| s.bg(t.c("state.hover"))),
+            DockTone::Primary => button.hover(|s| s.bg(t.c("accent.soft"))),
             DockTone::Active => button
                 .bg(t.c("accent.soft"))
-                .text_color(t.c("accent.fg"))
                 .hover(|s| s.bg(t.c("accent.soft"))),
-            DockTone::Danger => button.text_color(t.c("icon.default")).hover(|s| {
-                s.bg(t.c("danger.fg").opacity(0.12))
-                    .text_color(t.c("danger.fg"))
-            }),
+            DockTone::Danger => button.hover(|s| s.bg(t.c("danger.fg").opacity(0.12))),
         };
         button
-            .child(svg().path(icon).size(px(14.)))
+            .child(icon)
             .tooltip(move |_, cx| {
                 cx.new(|_| Tip {
                     text: tooltip.into(),
@@ -190,6 +194,7 @@ impl FolderView {
     ) -> gpui::Stateful<gpui::Div> {
         div()
             .id(id)
+            .group(id)
             .debug_selector(move || id.into())
             .size(px(22.))
             .flex_shrink_0()
@@ -198,11 +203,16 @@ impl FolderView {
             .items_center()
             .justify_center()
             .cursor_pointer()
-            .text_color(t.c("icon.default"))
             .opacity(0.)
             .group_hover(group_name, |s| s.opacity(1.))
-            .hover(|s| s.bg(t.c("state.hover")).text_color(t.c("text.primary")))
-            .child(svg().path("icons/copy.svg").size(px(13.)))
+            .hover(|s| s.bg(t.c("state.hover")))
+            .child(
+                svg()
+                    .path("icons/copy.svg")
+                    .size(px(13.))
+                    .text_color(t.c("icon.default"))
+                    .group_hover(id, |s| s.text_color(t.c("text.primary"))),
+            )
             .tooltip(move |_, cx| {
                 cx.new(|_| Tip {
                     text: tooltip.into(),
