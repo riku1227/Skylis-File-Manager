@@ -95,13 +95,32 @@ fn init_at(initial: (Session, Option<String>), save_path: PathBuf, allow_save: b
             cx.global_mut::<Store>().last.windows = windows;
         }
         let restore = restore_enabled(cx);
-        let store = cx.global::<Store>();
-        let mut value = store.last.clone();
-        if !restore {
-            value.without_tabs();
-        }
-        let writer = store.writer.clone();
-        let writable = store.writable;
+        let (value, writer, writable, evicted_done) = {
+            let store = cx.global_mut::<Store>();
+            let mut value = store.last.clone();
+            if !restore {
+                value.without_tabs();
+            }
+            // The quit snapshot supersedes any queued close save. Discard it
+            // (as closing does) so this request is queued immediately instead
+            // of waiting for a slot and then spending the quit window writing
+            // the stale snapshot first. A request the writer already dequeued
+            // cannot be recalled and still writes first, but the quit request
+            // is queued behind it right away.
+            let evicted_done = store.writable.then(|| {
+                store
+                    .pending
+                    .try_recv()
+                    .ok()
+                    .and_then(|request| request.done)
+            });
+            (
+                value,
+                store.writer.clone(),
+                store.writable,
+                evicted_done.flatten(),
+            )
+        };
         async move {
             if writable {
                 let (done, received) = async_channel::bounded(1);
@@ -114,6 +133,9 @@ fn init_at(initial: (Session, Option<String>), save_path: PathBuf, allow_save: b
                     .is_ok()
                 {
                     let _ = received.recv().await;
+                }
+                if let Some(done) = evicted_done {
+                    let _ = done.try_send(());
                 }
             }
         }
@@ -329,19 +351,42 @@ mod tests {
             })
             .unwrap();
         cx.update(|cx| cx.shutdown());
-        assert_eq!(
-            Session::decode(&std::fs::read_to_string(file).unwrap())
-                .unwrap()
-                .windows[0]
-                .tabs,
-            vec![None]
-        );
+        assert_eq!(wait_for_saved_session(&file, 1).windows[0].tabs, vec![None]);
+    }
+
+    /// Wait for the real writer thread to land a save.
+    ///
+    /// GPUI test shutdown waits at most `SHUTDOWN_TIMEOUT` (200 ms wall
+    /// clock) for quit handlers, which bounds how long the handler can wait
+    /// for the writer's acknowledgement. On a loaded Windows runner a
+    /// `sync_all` + `MoveFileExW` write can exceed that (especially when an
+    /// already-dequeued close save writes first), so shutdown may return
+    /// while the queued quit save is still in flight. The request is already
+    /// queued by then, and this test process keeps the detached writer
+    /// thread alive, so poll for its result instead of reading immediately.
+    fn wait_for_saved_session(path: &Path, windows: usize) -> Session {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if let Ok(text) = std::fs::read_to_string(path)
+                && let Ok(saved) = Session::decode(&text)
+                && saved.windows.len() == windows
+            {
+                return saved;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "session save with {windows} windows did not land in {}",
+                path.display()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
     }
 
     fn setup(cx: &mut gpui::TestAppContext, path: PathBuf, restore: bool) {
         cx.background_executor.allow_parking();
-        // Shutdown's timeout is scheduler ticks in GPUI tests, not wall-clock time.
-        // Give the real I/O thread time to acknowledge before that synthetic timeout.
+        // Shutdown gives quit handlers a bounded number of scheduler ticks;
+        // allow many so parking (below) gets a chance to run the handler
+        // until the real I/O thread acknowledges within the wall-clock cap.
         cx.background_executor
             .set_block_on_ticks(1_000_000..=1_000_000);
         cx.update(|cx| {
@@ -408,7 +453,7 @@ mod tests {
             })
             .unwrap();
         cx.update(|cx| cx.shutdown());
-        let saved = Session::decode(&std::fs::read_to_string(file).unwrap()).unwrap();
+        let saved = wait_for_saved_session(&file, 2);
         assert_eq!(saved.windows.len(), 2);
         assert!(
             saved
@@ -442,7 +487,7 @@ mod tests {
             )
         });
         cx.update(|cx| cx.shutdown());
-        let saved = Session::decode(&std::fs::read_to_string(file).unwrap()).unwrap();
+        let saved = wait_for_saved_session(&file, 1);
         assert_eq!(saved.windows[0].tabs, vec![None]);
         assert_eq!(saved.windows[0].active, 0);
         assert!(saved.windows[0].rect[2] > 0.);
