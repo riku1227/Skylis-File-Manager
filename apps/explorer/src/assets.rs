@@ -45,6 +45,13 @@ icons!(
     "activity",
     "folder-outline",
     "code",
+    "copy",
+    "edit",
+    "folder-copy",
+    "folder-move",
+    "trash",
+    "open",
+    "archive-extract",
 );
 
 pub struct Assets;

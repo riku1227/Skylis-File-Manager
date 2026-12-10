@@ -588,7 +588,93 @@ impl FolderView {
         .detach();
     }
 
-    fn start_transfer(
+    pub(super) fn prompt_transfer_destination(
+        &mut self,
+        kind: TransferKind,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_home()
+            || self.is_archive()
+            || self.descendants.selected.is_some()
+            || self.path().is_none()
+        {
+            return;
+        }
+        let mut paths = self.selected_paths();
+        if paths.is_empty() {
+            paths = self
+                .selected_entry()
+                .map(|entry| vec![entry.path.clone()])
+                .unwrap_or_default();
+        }
+        if paths.is_empty() {
+            return;
+        }
+        let origin = self.history.current().clone();
+        let listing = self.cancel.clone();
+        self.inspector.picker_generation = self.inspector.picker_generation.wrapping_add(1);
+        let generation = self.inspector.picker_generation;
+        let prompt: &'static str = match kind {
+            TransferKind::Move => "移動先のフォルダーを選択",
+            _ => "コピー先のフォルダーを選択",
+        };
+        let receiver = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some(prompt.into()),
+        });
+        self.inspector._transfer_picker = Some(cx.spawn(async move |view, cx| {
+            let result: Result<Option<Vec<PathBuf>>, String> = match receiver.await {
+                Ok(result) => result.map_err(|error| error.to_string()),
+                Err(error) => Err(error.to_string()),
+            };
+            let _ = Self::with_owner(&view, cx, |view, window, cx| {
+                if view.inspector.picker_generation != generation
+                    || listing.is_cancelled()
+                    || *view.history.current() != origin
+                {
+                    return;
+                }
+                view.inspector._transfer_picker = None;
+                match result {
+                    Err(error) => {
+                        view.notice = Some(format!("フォルダーを選択できませんでした: {error}"));
+                    }
+                    Ok(None) => {}
+                    Ok(Some(mut destinations)) => {
+                        let Some(destination) = destinations.drain(..).next() else {
+                            return;
+                        };
+                        if kind == TransferKind::Move
+                            && paths
+                                .iter()
+                                .all(|path| path.parent() == Some(destination.as_path()))
+                        {
+                            view.notice = Some("移動先が現在のフォルダーと同じです".into());
+                            cx.notify();
+                            return;
+                        }
+                        if paths
+                            .iter()
+                            .any(|path| destination == *path || destination.starts_with(path))
+                        {
+                            view.notice =
+                                Some("自分自身または配下のフォルダーには転送できません".into());
+                            cx.notify();
+                            return;
+                        }
+                        view.start_transfer(paths, destination, kind, None, window, cx);
+                    }
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    pub(super) fn start_transfer(
         &mut self,
         paths: Vec<PathBuf>,
         destination: PathBuf,

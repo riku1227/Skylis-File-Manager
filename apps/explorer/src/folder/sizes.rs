@@ -153,6 +153,23 @@ impl FolderView {
         cx.notify();
     }
 
+    /// Inspector size display. `None` means no result exists yet (the panel
+    /// offers an explicit calculation); the bool marks a clickable label.
+    /// This never starts a scan by itself.
+    pub(super) fn inspector_folder_size(&self, path: &Path) -> Option<(String, bool)> {
+        match self.sizes.results.get(path) {
+            None | Some(SizeStatus::Update(SizeUpdateKind::ManualOnly)) => None,
+            Some(SizeStatus::Queued) => Some(("待機中…".into(), false)),
+            Some(SizeStatus::Update(SizeUpdateKind::Progress(progress))) => {
+                Some((size_label(*progress, false), false))
+            }
+            Some(SizeStatus::Update(SizeUpdateKind::Complete(progress))) => {
+                Some((size_label(*progress, true), false))
+            }
+            Some(SizeStatus::Update(SizeUpdateKind::Failed(_))) => Some(("再計算".into(), true)),
+        }
+    }
+
     /// Call for directory rows only; it submits automatic work for visible rows.
     pub(super) fn size_cell(
         &mut self,

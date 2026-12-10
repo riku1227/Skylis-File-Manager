@@ -93,6 +93,20 @@ impl FolderView {
     }
 
     pub(super) fn request_pane(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if !enabled
+            && self.name_editor.as_ref().is_some_and(|editor| {
+                editor.placement == super::name_editor::RenamePlacement::Inspector
+                    && !editor.pending
+            })
+        {
+            // The editor would be unmounted with the pane; never leave it
+            // stuck holding focus.
+            self.name_editor = None;
+        }
+        if !enabled {
+            self.inspector.clear_selections(cx);
+            self.inspector.cancel_picker();
+        }
         if enabled && !self.pane {
             self.pane_generation = self.pane_generation.wrapping_add(1);
             self.pane_revealed_at = Some(cx.background_executor().now());
