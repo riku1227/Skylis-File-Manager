@@ -92,13 +92,26 @@ impl FolderView {
         cx.notify();
     }
 
-    pub(super) fn request_pane(&mut self, enabled: bool, cx: &mut Context<Self>) {
-        if !enabled
+    pub(super) fn request_pane(
+        &mut self,
+        enabled: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let closes_inspector_editor = !enabled
             && self.name_editor.as_ref().is_some_and(|editor| {
                 editor.placement == super::name_editor::RenamePlacement::Inspector
                     && !editor.pending
-            })
-        {
+            });
+        let editor_focused = closes_inspector_editor
+            && self
+                .name_editor
+                .as_ref()
+                .is_some_and(|editor| editor.input.focus_handle(cx).is_focused(window));
+        // Capture before unmounting: a focused field or editor would
+        // otherwise keep the window focus and block file shortcuts.
+        let inspector_focused = self.inspector.any_focused(window, cx);
+        if closes_inspector_editor {
             // The editor would be unmounted with the pane; never leave it
             // stuck holding focus.
             self.name_editor = None;
@@ -113,6 +126,9 @@ impl FolderView {
         }
         self.pane = enabled;
         cx.emit(FolderEvent::SetPane(enabled));
+        if !enabled && (inspector_focused || editor_focused) {
+            window.focus(&self.focus, cx);
+        }
         cx.notify();
     }
 
@@ -274,7 +290,7 @@ impl FolderView {
                             );
                         }
                     }
-                    3 => self.request_pane(if activate { !self.pane } else { last }, cx),
+                    3 => self.request_pane(if activate { !self.pane } else { last }, w, cx),
                     4 => {
                         let enabled = if activate { !self.show_hidden } else { last };
                         if enabled != self.show_hidden {
@@ -462,7 +478,7 @@ impl FolderView {
                 this.display_settings.active_row = row;
                 w.focus(&this.display_settings.focus, cx);
                 if row == 3 {
-                    this.request_pane(!this.pane, cx);
+                    this.request_pane(!this.pane, w, cx);
                 } else {
                     this.toggle_hidden(&ToggleHidden, w, cx);
                 }

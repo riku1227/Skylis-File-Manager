@@ -1,6 +1,6 @@
 use super::*;
 use crate::file_operations::{self, TransferKind, TransferOutcome};
-use std::{cell::OnceCell, collections::BTreeSet, rc::Rc};
+use std::{cell::OnceCell, collections::BTreeSet, path::Component, rc::Rc};
 
 /// 弱参照だけを保持し、終了したドラッグの選択や画像を残さない。
 struct DragFeedback {
@@ -27,6 +27,41 @@ fn valid_drop_paths(paths: &[PathBuf], destination: &Path) -> bool {
                 && !destination.starts_with(path)
                 && path.parent() != Some(destination)
         })
+}
+
+/// Whether two paths name the same location. On Windows and macOS the
+/// component comparison ignores case, matching those filesystems, so a
+/// picker returning a differently-cased spelling is still recognised;
+/// elsewhere the comparison stays exact.
+fn paths_equal(left: &Path, right: &Path) -> bool {
+    left.components().count() == right.components().count()
+        && left
+            .components()
+            .zip(right.components())
+            .all(|(a, b)| path_components_equal(a, b))
+}
+
+fn path_starts_with(path: &Path, base: &Path) -> bool {
+    // Every base component must have a counterpart in `path`; zipping the
+    // two iterators would stop at the shorter one and wrongly accept an
+    // ancestor of `base`.
+    let mut path_components = path.components();
+    base.components().all(|b| {
+        path_components
+            .next()
+            .is_some_and(|a| path_components_equal(a, b))
+    })
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+fn path_components_equal(left: Component<'_>, right: Component<'_>) -> bool {
+    left.as_os_str().to_string_lossy().to_lowercase()
+        == right.as_os_str().to_string_lossy().to_lowercase()
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn path_components_equal(left: Component<'_>, right: Component<'_>) -> bool {
+    left == right
 }
 
 fn external_drop_kind(same_process: bool, control: bool, shift: bool) -> TransferKind {
@@ -648,18 +683,20 @@ impl FolderView {
                             return;
                         };
                         if kind == TransferKind::Move
-                            && paths
-                                .iter()
-                                .all(|path| path.parent() == Some(destination.as_path()))
+                            && paths.iter().all(|path| {
+                                path.parent().is_some_and(|parent| {
+                                    paths_equal(parent, destination.as_path())
+                                })
+                            })
                         {
                             view.notice = Some("移動先が現在のフォルダーと同じです".into());
                             cx.notify();
                             return;
                         }
-                        if paths
-                            .iter()
-                            .any(|path| destination == *path || destination.starts_with(path))
-                        {
+                        if paths.iter().any(|path| {
+                            paths_equal(destination.as_path(), path)
+                                || path_starts_with(destination.as_path(), path)
+                        }) {
                             view.notice =
                                 Some("自分自身または配下のフォルダーには転送できません".into());
                             cx.notify();
@@ -1024,6 +1061,26 @@ mod tests {
                 })
                 .unwrap();
         }
+    }
+
+    #[test]
+    fn transfer_destination_path_checks_match_case_insensitive_platforms() {
+        let source = Path::new("/tmp/foo");
+        #[cfg(any(windows, target_os = "macos"))]
+        {
+            assert!(paths_equal(Path::new("/TMP/FOO"), source));
+            assert!(path_starts_with(Path::new("/Tmp/Foo/child"), source));
+            assert!(!path_starts_with(Path::new("/tmp/foobar"), source));
+            assert!(!paths_equal(Path::new("/tmp/foobar"), source));
+        }
+        #[cfg(not(any(windows, target_os = "macos")))]
+        assert!(!paths_equal(Path::new("/TMP/FOO"), source));
+        assert!(paths_equal(source, Path::new("/tmp/foo")));
+        assert!(path_starts_with(Path::new("/tmp/foo/child"), source));
+        // A shorter ancestor path must not be treated as starting with a
+        // longer base path.
+        assert!(!path_starts_with(Path::new("/tmp"), source));
+        assert!(!path_starts_with(Path::new("/"), source));
     }
 
     #[test]

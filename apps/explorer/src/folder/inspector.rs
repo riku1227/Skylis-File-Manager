@@ -80,6 +80,60 @@ enum DockTone {
 }
 
 impl FolderView {
+    /// Selectable fields actually mounted in the current inspector state.
+    /// An unmounted field can keep a stale focus handle after the pane,
+    /// selection, or location changes, so `input_focused` must only count
+    /// fields that are on screen now. Mirrors the render branches in
+    /// `render_inspector`, `render_inspector_single`, and
+    /// `render_descendant_inspector_shell`.
+    pub(super) fn mounted_inspector_texts(&self) -> Vec<&Entity<SelectableText>> {
+        if !self.pane || self.is_home() {
+            return Vec::new();
+        }
+        if self.descendants.selected.is_some() {
+            return if self.descendant().is_some() {
+                vec![&self.inspector.name_text, &self.inspector.location_text]
+            } else {
+                Vec::new()
+            };
+        }
+        if self.multi_selection.len() > 1 {
+            let (files, folders, _, any_size) = self.visible_selection_summary();
+            if files + folders > 1 {
+                return if any_size {
+                    vec![&self.inspector.size_text]
+                } else {
+                    Vec::new()
+                };
+            }
+        }
+        let Some(entry) = self.selected_entry() else {
+            return Vec::new();
+        };
+        let rename_active = self.name_editor.as_ref().is_some_and(|editor| {
+            editor.placement == super::name_editor::RenamePlacement::Inspector
+        }) && self.inline_name_target() == Some(entry.path.as_path());
+        let size_mounted = !entry.is_dir_like()
+            || self.is_archive()
+            || matches!(self.inspector_folder_size(&entry.path), Some((_, false)));
+        let mut mounted = Vec::with_capacity(4);
+        if !rename_active {
+            mounted.push(&self.inspector.name_text);
+        }
+        if size_mounted {
+            mounted.push(&self.inspector.size_text);
+        }
+        mounted.push(&self.inspector.modified_text);
+        mounted.push(&self.inspector.location_text);
+        mounted
+    }
+
+    pub(super) fn inspector_mounted_focused(&self, window: &Window, cx: &App) -> bool {
+        self.mounted_inspector_texts()
+            .iter()
+            .any(|entity| entity.read(cx).focus_handle(cx).is_focused(window))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn sync_inspector_text(
         &self,
@@ -287,8 +341,8 @@ impl FolderView {
                         icon_button("close-pane", "icons/x.svg", true, t)
                             .size(px(24.))
                             .debug_selector(|| "close-pane".into())
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.request_pane(false, cx);
+                            .on_click(cx.listener(|this, _, w, cx| {
+                                this.request_pane(false, w, cx);
                             })),
                     ),
             );
@@ -1281,6 +1335,7 @@ mod tests {
             crate::selectable_text::bind_keys(cx);
             cx.bind_keys([
                 gpui::KeyBinding::new("delete", DeleteFiles, Some("Explorer")),
+                gpui::KeyBinding::new("shift-delete", DeletePermanently, Some("Explorer")),
                 gpui::KeyBinding::new("escape", ClearSearch, Some("Explorer")),
                 gpui::KeyBinding::new("ctrl-c", CopyFiles, Some("Explorer")),
                 gpui::KeyBinding::new("f2", RenameSelected, Some("Explorer")),
@@ -1459,6 +1514,7 @@ mod tests {
         // Select all text, then Delete must not delete the file.
         visual.simulate_keystrokes("ctrl-a");
         visual.simulate_keystrokes("delete");
+        visual.simulate_keystrokes("shift-delete");
         window
             .read_with(&visual, |view, _| {
                 assert_eq!(view.selected_entry().unwrap().name, "report_2026.pdf");
@@ -1471,6 +1527,129 @@ mod tests {
             .update(cx, |view, w, cx| {
                 assert!(view.focus.is_focused(w));
                 assert!(!view.input_focused(w, cx));
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn closing_pane_with_focused_name_text_returns_focus_to_list(cx: &mut gpui::TestAppContext) {
+        let window = inspector_window(cx, false);
+        let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+        draw(&mut visual);
+        let name = visual.debug_bounds("inspector-name-text").unwrap();
+        let point = name.origin + gpui::point(px(6.), px(6.));
+        visual.simulate_mouse_down(point, MouseButton::Left, gpui::Modifiers::none());
+        visual.simulate_mouse_up(point, MouseButton::Left, gpui::Modifiers::none());
+        window
+            .update(cx, |view, w, cx| assert!(view.input_focused(w, cx)))
+            .unwrap();
+        draw(&mut visual);
+        let close = visual.debug_bounds("close-pane").unwrap().center();
+        visual.simulate_click(close, gpui::Modifiers::none());
+        window
+            .update(cx, |view, w, cx| {
+                assert!(!view.pane);
+                assert!(view.focus.is_focused(w));
+                assert!(!view.input_focused(w, cx));
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn focused_location_text_stops_blocking_after_selection_switch(cx: &mut gpui::TestAppContext) {
+        let window = inspector_window(cx, false);
+        let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+        draw(&mut visual);
+        let location = visual.debug_bounds("inspector-location-text").unwrap();
+        let point = location.origin + gpui::point(px(6.), px(6.));
+        visual.simulate_mouse_down(point, MouseButton::Left, gpui::Modifiers::none());
+        visual.simulate_mouse_up(point, MouseButton::Left, gpui::Modifiers::none());
+        window
+            .update(cx, |view, w, cx| assert!(view.input_focused(w, cx)))
+            .unwrap();
+
+        // Multi-selection mounts no location field, so the stranded focus
+        // must no longer block file shortcuts.
+        window
+            .update(cx, |view, _, cx| {
+                view.multi_selection = view
+                    .visible
+                    .iter()
+                    .take(2)
+                    .map(|&i| view.entries[i].path.clone())
+                    .collect();
+                view.selected = Some(0);
+                cx.notify();
+            })
+            .unwrap();
+        draw(&mut visual);
+        assert!(visual.debug_bounds("inspector-location-text").is_none());
+        window
+            .update(cx, |view, w, cx| assert!(!view.input_focused(w, cx)))
+            .unwrap();
+
+        // Back to a single selection (the location field remounts), then an
+        // empty selection unmounts it again.
+        window.update(cx, |view, _, cx| view.select(0, cx)).unwrap();
+        draw(&mut visual);
+        let location = visual.debug_bounds("inspector-location-text").unwrap();
+        let point = location.origin + gpui::point(px(6.), px(6.));
+        visual.simulate_mouse_down(point, MouseButton::Left, gpui::Modifiers::none());
+        visual.simulate_mouse_up(point, MouseButton::Left, gpui::Modifiers::none());
+        window
+            .update(cx, |view, w, cx| assert!(view.input_focused(w, cx)))
+            .unwrap();
+        window
+            .update(cx, |view, _, cx| {
+                view.selected = None;
+                view.multi_selection.clear();
+                cx.notify();
+            })
+            .unwrap();
+        draw(&mut visual);
+        assert!(visual.debug_bounds("inspector-location-text").is_none());
+        window
+            .update(cx, |view, w, cx| assert!(!view.input_focused(w, cx)))
+            .unwrap();
+
+        // Home mounts no inspector at all.
+        window
+            .update(cx, |view, w, cx| {
+                view.select(0, cx);
+                assert!(view.input_focused(w, cx));
+                view.history = History::new(Location::Home);
+                assert!(!view.input_focused(w, cx));
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn deactivate_for_switch_clears_inspector_rename_editor(cx: &mut gpui::TestAppContext) {
+        let window = inspector_window(cx, false);
+        let path = window
+            .read_with(cx, |view, _| view.selected_entry().unwrap().path.clone())
+            .unwrap();
+        window
+            .update(cx, |view, w, cx| {
+                view.begin_inspector_rename(path.clone(), w, cx);
+                assert!(
+                    view.name_editor
+                        .as_ref()
+                        .is_some_and(|editor| editor.placement
+                            == super::super::name_editor::RenamePlacement::Inspector)
+                );
+                view.deactivate_for_switch(true, cx);
+                assert!(view.name_editor.is_none());
+                // List editors are left to their blur-commit behaviour.
+                view.begin_rename(path, w, cx);
+                assert!(
+                    view.name_editor
+                        .as_ref()
+                        .is_some_and(|editor| editor.placement
+                            == super::super::name_editor::RenamePlacement::List)
+                );
+                view.deactivate_for_switch(true, cx);
+                assert!(view.name_editor.is_some());
             })
             .unwrap();
     }
@@ -1712,7 +1891,7 @@ mod tests {
             .update(cx, |view, w, cx| {
                 view.notice = None;
                 view.prompt_transfer_destination(crate::file_operations::TransferKind::Move, w, cx);
-                view.request_pane(false, cx);
+                view.request_pane(false, w, cx);
             })
             .unwrap();
         let same_parent = directory.clone();

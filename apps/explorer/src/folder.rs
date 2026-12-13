@@ -1606,7 +1606,7 @@ impl FolderView {
             || (self.place_context_menu_open() && self.menu_focus.is_focused(window))
             || self.name_editor.is_some()
             || self.archive_dialog.is_some()
-            || self.inspector.any_focused(window, cx)
+            || self.inspector_mounted_focused(window, cx)
             || self.search.focus_handle(cx).is_focused(window)
             || self.search_filter_focus(window, cx)
             || self.address.focus_handle(cx).is_focused(window)
@@ -1631,6 +1631,14 @@ impl FolderView {
         }
         self.close_preview(cx);
         self.inspector_scope.cancel();
+        // An inspector rename editor is unmounted with the inactive tab;
+        // drop it instead of letting it linger. List editors keep their
+        // existing blur-commit behaviour.
+        if self.name_editor.as_ref().is_some_and(|editor| {
+            editor.placement == name_editor::RenamePlacement::Inspector && !editor.pending
+        }) {
+            self.name_editor = None;
+        }
         self.inspector.clear_selections(cx);
         self.inspector.cancel_picker();
         self.close_display_settings(cx);

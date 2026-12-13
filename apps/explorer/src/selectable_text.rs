@@ -555,6 +555,7 @@ pub fn bind_keys(cx: &mut App) {
         [
             "backspace",
             "delete",
+            "shift-delete",
             "space",
             "enter",
             "f2",
