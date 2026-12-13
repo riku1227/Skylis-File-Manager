@@ -1,19 +1,66 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0"><dict>
-<key>CFBundleIdentifier</key><string>dev.skylis.file-manager</string>
-<key>CFBundleName</key><string>Skylis</string>
-<key>CFBundleDisplayName</key><string>Skylis</string>
-<key>CFBundleExecutable</key><string>Skylis</string>
-<key>CFBundleIconFile</key><string>skylis.icns</string>
-<key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>0.1.0</string>
-<key>CFBundleVersion</key><string>1</string>
-<key>LSMinimumSystemVersion</key><string>11.0</string>
-<key>NSHighResolutionCapable</key><true/>
-<key>NSDesktopFolderUsageDescription</key><string>Skylis displays and manages files in folders you open.</string>
-<key>NSDocumentsFolderUsageDescription</key><string>Skylis displays and manages documents you open.</string>
-<key>NSDownloadsFolderUsageDescription</key><string>Skylis displays and manages downloaded files you open.</string>
-<key>NSNetworkVolumesUsageDescription</key><string>Skylis displays and manages files on network volumes you open.</string>
-<key>NSRemovableVolumesUsageDescription</key><string>Skylis displays and manages files on removable volumes you open.</string>
-</dict></plist>
+<plist version="1.0">
+<dict>
+<key>CFBundleIdentifier</key>
+<string>dev.skylis.file-manager</string>
+<key>CFBundleName</key>
+<string>Skylis</string>
+<key>CFBundleDisplayName</key>
+<string>Skylis</string>
+<key>CFBundleExecutable</key>
+<string>Skylis</string>
+<key>CFBundleIconFile</key>
+<string>skylis.icns</string>
+<key>CFBundlePackageType</key>
+<string>APPL</string>
+<key>CFBundleShortVersionString</key>
+<string>0.1.0</string>
+<key>CFBundleVersion</key>
+<string>1</string>
+<key>LSMinimumSystemVersion</key>
+<string>11.0</string>
+<key>NSHighResolutionCapable</key>
+<true/>
+<key>CFBundleURLTypes</key>
+<array>
+<dict>
+<key>CFBundleTypeRole</key>
+<string>Viewer</string>
+<key>CFBundleURLName</key>
+<string>dev.skylis.file-manager.url</string>
+<key>CFBundleURLSchemes</key>
+<array>
+<string>skylis</string>
+</array>
+</dict>
+</array>
+<key>CFBundleDocumentTypes</key>
+<array>
+<dict>
+<key>CFBundleTypeName</key>
+<string>Folder</string>
+<key>CFBundleTypeRole</key>
+<string>Viewer</string>
+<key>LSHandlerRank</key>
+<string>Alternate</string>
+<key>LSItemContentTypes</key>
+<array>
+<string>public.folder</string>
+</array>
+</dict>
+</array>
+<key>NSAppleEventsUsageDescription</key>
+<string>Skylis checks and closes the active Finder tab after opening the folder in Skylis.</string>
+<key>NSDesktopFolderUsageDescription</key>
+<string>Skylis displays and manages files in folders you open.</string>
+<key>NSDocumentsFolderUsageDescription</key>
+<string>Skylis displays and manages documents you open.</string>
+<key>NSDownloadsFolderUsageDescription</key>
+<string>Skylis displays and manages downloaded files you open.</string>
+<key>NSNetworkVolumesUsageDescription</key>
+<string>Skylis displays and manages files on network volumes you open.</string>
+<key>NSRemovableVolumesUsageDescription</key>
+<string>Skylis displays and manages files on removable volumes you open.</string>
+</dict>
+</plist>

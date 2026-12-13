@@ -214,6 +214,44 @@ impl Explorer {
             .insert(tab.entity_id(), vec![meta, events]);
     }
 
+    pub(crate) fn open_external_request(
+        &mut self,
+        request: crate::url_launch::ExternalOpenRequest,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let close_finder = self.preferences.read(cx).value.macos_close_finder_on_switch;
+        let handoff = super::macos_finder_handoff(&request, close_finder);
+        let location = Location::Folder(request.path);
+        let replace_pristine_home =
+            self.tabs.len() == 1 && matches!(self.tabs[0].read(cx).tab_location(), Location::Home);
+
+        let tab = cx.new(|cx| FolderView::new(location, self.mode, self.icons.clone(), window, cx));
+        tab.update(cx, |tab, cx| {
+            tab.compact = self.compact;
+            tab.configure_launch(request.selected_name, handoff, None, cx);
+        });
+        self.tab_menu = None;
+        self.dragging_tab = None;
+        self.watch_tab(&tab, window, cx);
+        if replace_pristine_home {
+            let old_id = self.tabs[0].entity_id();
+            self.tab_motion.remove(old_id);
+            self.tab_subscriptions.remove(&old_id);
+            self.tabs[0] = tab;
+            self.active = 0;
+            self.settings_open = false;
+            self.switch(0, window, cx);
+        } else {
+            self.tab_motion
+                .open(self.tabs.len(), tab.entity_id(), cx.reduce_motion());
+            self.tabs.push(tab);
+            self.settings_open = false;
+            self.switch(self.tabs.len() - 1, window, cx);
+        }
+        window.activate_window();
+    }
+
     pub(super) fn open_tab_at(
         &mut self,
         location: Location,
@@ -1236,5 +1274,54 @@ mod tests {
             .unwrap();
         assert_eq!(target.read_with(cx, |view, _| view.tabs.len()).unwrap(), 3);
         assert_eq!(source.read_with(cx, |view, _| view.tabs.len()).unwrap(), 1);
+    }
+
+    #[gpui::test]
+    fn open_external_request_replaces_pristine_home_then_adds_new_tab(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir1 = tempfile::tempdir().unwrap();
+        let dir2 = tempfile::tempdir().unwrap();
+        let window = test_window(cx);
+        window
+            .update(cx, |explorer, window, cx| {
+                assert_eq!(explorer.tabs.len(), 1);
+                assert!(matches!(
+                    explorer.tabs[0].read(cx).tab_location(),
+                    Location::Home
+                ));
+                explorer.open_external_request(
+                    crate::url_launch::ExternalOpenRequest {
+                        path: dir1.path().to_path_buf(),
+                        selected_name: None,
+                        from_finder_switch: false,
+                        finder_window: None,
+                    },
+                    window,
+                    cx,
+                );
+                assert_eq!(explorer.tabs.len(), 1);
+                assert_eq!(
+                    explorer.tabs[0].read(cx).tab_location(),
+                    &Location::Folder(dir1.path().to_path_buf())
+                );
+                explorer.open_external_request(
+                    crate::url_launch::ExternalOpenRequest {
+                        path: dir2.path().to_path_buf(),
+                        selected_name: None,
+                        from_finder_switch: false,
+                        finder_window: None,
+                    },
+                    window,
+                    cx,
+                );
+                assert_eq!(explorer.tabs.len(), 2);
+                assert_eq!(explorer.active, 1);
+                assert_eq!(
+                    explorer.tabs[1].read(cx).tab_location(),
+                    &Location::Folder(dir2.path().to_path_buf())
+                );
+            })
+            .unwrap();
     }
 }

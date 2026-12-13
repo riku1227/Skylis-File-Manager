@@ -23,6 +23,7 @@ pub struct Settings {
     pub smooth_scroll: bool,
     pub performance_overlay: bool,
     pub use_legacy_os_io: bool,
+    pub macos_close_finder_on_switch: bool,
     pub pinned_folders: Vec<PathBuf>,
 }
 impl Default for Settings {
@@ -39,6 +40,7 @@ impl Default for Settings {
             smooth_scroll: true,
             performance_overlay: false,
             use_legacy_os_io: false,
+            macos_close_finder_on_switch: true,
             pinned_folders: Vec::new(),
         }
     }
@@ -78,6 +80,9 @@ impl Settings {
                 "smooth_scroll" => settings.smooth_scroll = boolean()?,
                 "performance_overlay" => settings.performance_overlay = boolean()?,
                 "use_legacy_os_io" => settings.use_legacy_os_io = boolean()?,
+                "macos_close_finder_on_switch" => {
+                    settings.macos_close_finder_on_switch = boolean()?
+                }
                 // Version 1 files may contain the retired progress presentation options.
                 "file_transfer_engine" | "activity_display" => (),
                 "pin" => {
@@ -115,6 +120,10 @@ impl Settings {
         );
         text.push_str(&format!("restore_tabs={}\n", self.restore_tabs));
         text.push_str(&format!("use_legacy_os_io={}\n", self.use_legacy_os_io));
+        text.push_str(&format!(
+            "macos_close_finder_on_switch={}\n",
+            self.macos_close_finder_on_switch
+        ));
         text.push_str(&format!("show_hidden={}\n", self.show_hidden));
         for path in &self.pinned_folders {
             text.push_str("pin=");
@@ -322,5 +331,22 @@ mod tests {
             Settings::decode("version=1\nfuture_key=value").unwrap(),
             Settings::default()
         );
+    }
+}
+
+#[cfg(test)]
+mod macos_finder_settings_tests {
+    use super::*;
+
+    #[test]
+    fn macos_close_finder_on_switch_defaults_true_and_roundtrips() {
+        let legacy = Settings::decode("version=1\nrestore_tabs=true\n").unwrap();
+        assert!(legacy.macos_close_finder_on_switch);
+
+        let mut custom = Settings::default();
+        custom.macos_close_finder_on_switch = false;
+        let encoded = custom.encode();
+        let decoded = Settings::decode(&encoded).unwrap();
+        assert!(!decoded.macos_close_finder_on_switch);
     }
 }

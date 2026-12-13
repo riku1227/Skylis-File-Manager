@@ -9,6 +9,7 @@ pub(super) enum SettingsCategory {
     Motion,
     Developer,
     WindowsIntegration,
+    MacFinderIntegration,
     MacPermissions,
     Startup,
 }
@@ -36,6 +37,7 @@ fn categories() -> Vec<(
     }
     if cfg!(target_os = "macos") {
         pages.push((MacPermissions, "macOSアクセス権限", "icons/link.svg", 8..8));
+        pages.push((MacFinderIntegration, "Finder連携", "icons/link.svg", 8..8));
     }
     pages.push((Startup, "起動", "icons/desktop.svg", 8..9));
     pages
@@ -51,10 +53,23 @@ impl SettingsCategory {
 }
 
 impl Explorer {
-    pub(super) fn select_settings_category(&mut self, category: usize) {
+    pub(super) fn select_settings_category(&mut self, category: usize, cx: &mut Context<Self>) {
         if self.settings_category != category {
             self.settings_category = category;
             self.settings_content_generation = self.settings_content_generation.wrapping_add(1);
+            if cfg!(target_os = "macos")
+                && categories()
+                    .get(category)
+                    .is_some_and(|(cat, ..)| *cat == SettingsCategory::MacFinderIntegration)
+            {
+                self.preferences.update(cx, |p, cx| {
+                    if p.macos_finder_extension_state
+                        == crate::macos_finder_integration::ExtensionState::Unknown
+                    {
+                        p.refresh_macos_finder_extension(cx);
+                    }
+                });
+            }
         }
     }
     pub(super) fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -233,7 +248,7 @@ impl Explorer {
                     .child(*title)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
-                        this.select_settings_category(index);
+                        this.select_settings_category(index, cx);
                         this.settings_scroll.set_offset(gpui::point(px(0.), px(0.)));
                         cx.notify();
                     })),
@@ -420,6 +435,252 @@ impl Explorer {
                                 ),
                         )
                         .child(buttons),
+                );
+            }
+        }
+        if *category == SettingsCategory::MacFinderIntegration {
+            use crate::macos_finder_integration::ExtensionState;
+            let state = p.macos_finder_extension_state;
+            let finder_busy = p.macos_finder_busy;
+            let close_on_switch = value.macos_close_finder_on_switch;
+            let (badge_label, badge_active) = if finder_busy {
+                ("確認・変更中…", false)
+            } else {
+                match state {
+                    ExtensionState::Enabled => ("有効", true),
+                    ExtensionState::Disabled => ("無効", false),
+                    ExtensionState::NotInstalled => ("未登録", false),
+                    ExtensionState::Unknown => ("未確認", false),
+                }
+            };
+            let enable_action = !matches!(state, ExtensionState::Enabled);
+            let toggle_ext_label = if enable_action {
+                "Finder拡張を有効化"
+            } else {
+                "Finder拡張を無効化"
+            };
+            body = body
+                .child(
+                    div()
+                        .mt(px(4.))
+                        .p(px(12.))
+                        .rounded(px(8.))
+                        .bg(t.c("surface.card"))
+                        .border_1()
+                        .border_color(t.c("border.card"))
+                        .child(
+                            div()
+                                .flex()
+                                .items_start()
+                                .gap(px(10.))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .child(
+                                            div()
+                                                .text_size(px(13.))
+                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                .child("Finder拡張機能（Skylisで開く）"),
+                                        )
+                                        .child(
+                                            div()
+                                                .mt(px(5.))
+                                                .text_size(px(11.5))
+                                                .text_color(t.c("text.secondary"))
+                                                .child("Finderの右クリックメニュー（背景・フォルダー・ファイル）およびFinderツールバーからSkylisで開けます。初回は有効化が必要です。iCloud Drive内ではFinderの仕様上ツールバーボタンを利用してください。"),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(5.))
+                                        .px(px(7.))
+                                        .py(px(3.))
+                                        .rounded(px(10.))
+                                        .text_size(px(12.))
+                                        .bg(t.c(if badge_active {
+                                            "accent.soft"
+                                        } else {
+                                            "surface.field"
+                                        }))
+                                        .text_color(t.c(if badge_active {
+                                            "accent.fg"
+                                        } else {
+                                            "text.secondary"
+                                        }))
+                                        .when(badge_active, |d| {
+                                            d.child(
+                                                div()
+                                                    .size(px(5.))
+                                                    .rounded_full()
+                                                    .bg(t.c("accent.fg")),
+                                            )
+                                        })
+                                        .child(badge_label),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .mt(px(10.))
+                                .flex()
+                                .flex_wrap()
+                                .gap(px(8.))
+                                .child(
+                                    div()
+                                        .id("macos-finder-toggle-ext")
+                                        .px(px(12.))
+                                        .py(px(7.))
+                                        .rounded(px(6.))
+                                        .bg(t.c("button.bg"))
+                                        .border_1()
+                                        .border_color(t.c("button.border"))
+                                        .hover(|style| style.bg(t.c("button.hover.bg")))
+                                        .opacity(if finder_busy { 0.45 } else { 1. })
+                                        .cursor_pointer()
+                                        .text_size(px(12.))
+                                        .child(toggle_ext_label)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.preferences.update(cx, |p, cx| {
+                                                p.set_macos_finder_extension(enable_action, cx)
+                                            });
+                                        })),
+                                )
+                                .child(
+                                    div()
+                                        .id("macos-finder-refresh-ext")
+                                        .px(px(12.))
+                                        .py(px(7.))
+                                        .rounded(px(6.))
+                                        .bg(t.c("button.bg"))
+                                        .border_1()
+                                        .border_color(t.c("button.border"))
+                                        .hover(|style| style.bg(t.c("button.hover.bg")))
+                                        .opacity(if finder_busy { 0.45 } else { 1. })
+                                        .cursor_pointer()
+                                        .text_size(px(12.))
+                                        .child("状態を再確認")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.preferences.update(cx, |p, cx| {
+                                                p.refresh_macos_finder_extension(cx)
+                                            });
+                                        })),
+                                )
+                                .child(
+                                    div()
+                                        .id("macos-finder-open-login-items")
+                                        .px(px(12.))
+                                        .py(px(7.))
+                                        .rounded(px(6.))
+                                        .bg(t.c("button.bg"))
+                                        .border_1()
+                                        .border_color(t.c("button.border"))
+                                        .hover(|style| style.bg(t.c("button.hover.bg")))
+                                        .opacity(if finder_busy { 0.45 } else { 1. })
+                                        .cursor_pointer()
+                                        .text_size(px(12.))
+                                        .child("ログイン項目と機能拡張を開く")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.preferences.update(cx, |p, cx| {
+                                                p.open_macos_finder_settings(false, cx)
+                                            });
+                                        })),
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .mt(px(12.))
+                        .p(px(12.))
+                        .rounded(px(8.))
+                        .bg(t.c("surface.card"))
+                        .border_1()
+                        .border_color(t.c("border.card"))
+                        .child(
+                            div()
+                                .flex()
+                                .items_start()
+                                .gap(px(10.))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .child(
+                                            div()
+                                                .text_size(px(13.))
+                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                .child("切り替え時に元のFinderタブを閉じる"),
+                                        )
+                                        .child(
+                                            div()
+                                                .mt(px(5.))
+                                                .text_size(px(11.5))
+                                                .text_color(t.c("text.secondary"))
+                                                .child("Skylisでフォルダーの読み込みに成功した後、元のFinderのアクティブなタブだけを閉じます（複数タブ時は他のタブを残します）。初回はオートメーション権限の許可が必要です。"),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id("macos-finder-close-on-switch")
+                                        .flex_shrink_0()
+                                        .px(px(10.))
+                                        .py(px(4.))
+                                        .rounded(px(10.))
+                                        .text_size(px(12.))
+                                        .cursor_pointer()
+                                        .bg(t.c(if close_on_switch {
+                                            "accent.soft"
+                                        } else {
+                                            "surface.field"
+                                        }))
+                                        .text_color(t.c(if close_on_switch {
+                                            "accent.fg"
+                                        } else {
+                                            "text.secondary"
+                                        }))
+                                        .child(if close_on_switch { "オン" } else { "オフ" })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.preferences.update(cx, |p, cx| {
+                                                p.toggle_macos_close_finder_on_switch(cx)
+                                            });
+                                        })),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .mt(px(10.))
+                                .flex()
+                                .child(
+                                    div()
+                                        .id("macos-finder-open-automation")
+                                        .px(px(12.))
+                                        .py(px(7.))
+                                        .rounded(px(6.))
+                                        .bg(t.c("button.bg"))
+                                        .border_1()
+                                        .border_color(t.c("button.border"))
+                                        .hover(|style| style.bg(t.c("button.hover.bg")))
+                                        .opacity(if finder_busy { 0.45 } else { 1. })
+                                        .cursor_pointer()
+                                        .text_size(px(12.))
+                                        .child("オートメーション設定を開く")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.preferences.update(cx, |p, cx| {
+                                                p.open_macos_finder_settings(true, cx)
+                                            });
+                                        })),
+                                ),
+                        ),
+                );
+            if let Some(message) = &p.macos_finder_message {
+                body = body.child(
+                    div()
+                        .mt(px(10.))
+                        .text_size(px(12.))
+                        .text_color(t.c("text.secondary"))
+                        .child(message.clone()),
                 );
             }
         }
@@ -739,7 +1000,7 @@ impl Explorer {
                     if event.keystroke.key == "escape" {
                         this.close_settings(w, cx); cx.stop_propagation();
                     } else if matches!(event.keystroke.key.as_str(), "up" | "down") {
-                        this.select_settings_category((this.settings_category + if event.keystroke.key == "down" { 1 } else { category_count - 1 }) % category_count);
+                        this.select_settings_category((this.settings_category + if event.keystroke.key == "down" { 1 } else { category_count - 1 }) % category_count, cx);
                         this.settings_scroll.set_offset(gpui::point(px(0.), px(0.)));
                         cx.notify(); cx.stop_propagation();
                     } else if let Ok(number) = event.keystroke.key.parse::<usize>() && (1..=setting_count).contains(&number) {
@@ -774,7 +1035,7 @@ impl Explorer {
             8 => (Startup, 8),
             _ => return,
         };
-        self.select_settings_category(category.index());
+        self.select_settings_category(category.index(), cx);
         let session_error = crate::session::error(cx).is_some();
         let error_row = usize::from(self.preferences.read(cx).error.is_some() || session_error);
         self.settings_scroll

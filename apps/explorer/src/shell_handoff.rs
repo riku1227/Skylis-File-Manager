@@ -1,14 +1,37 @@
-//! Explicit Explorer context-command handoff. There is no resident window watcher.
-//! Native source identity stays in a short-lived COM server; the UI holds only event handles.
+//! Explicit Explorer/Finder context-command handoff. There is no resident window watcher.
+//! Native source identity stays in a short-lived COM server (Windows) or path-verified AppleScript (macOS).
+#[cfg(any(target_os = "macos", test))]
+pub(crate) mod macos;
+
+#[cfg(target_os = "macos")]
+use std::{
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 pub const RETAINED_NOTICE: &str = "Skylisで開きました。元のExplorerを安全に特定できないか、複数のタブがあるため、そのまま残しています。";
 #[cfg(windows)]
 const UNCERTAIN_NOTICE: &str = "Skylisで開きました。元のExplorerが閉じたか確認できませんでした。終了要求の処理が続いている可能性があります。";
+#[cfg(target_os = "macos")]
+const MACOS_CLOSED_NOTICE: &str = "Skylisへ切り替え、元のFinderタブを閉じました。";
+#[cfg(target_os = "macos")]
+const MACOS_RETAINED_NOTICE: &str =
+    "Skylisで開きました。元のFinderタブを安全に特定できなかったため、そのまま残しています。";
+#[cfg(target_os = "macos")]
+const MACOS_PERMISSION_NOTICE: &str = "Skylisで開きました。元のFinderタブを閉じるには、システム設定の「オートメーション」でFinderの制御を許可してください。";
+#[cfg(target_os = "macos")]
+const MACOS_UNCERTAIN_NOTICE: &str =
+    "Skylisで開きました。元のFinderタブが閉じたか確認できませんでした。";
 
 pub struct PendingHandoff {
     started: bool,
     #[cfg(windows)]
     handle: Option<NativeHandle>,
+    #[cfg(target_os = "macos")]
+    macos_target: Option<(PathBuf, Arc<AtomicBool>)>,
 }
 
 #[cfg(windows)]
@@ -21,6 +44,15 @@ impl Drop for NativeHandle {
     fn drop(&mut self) {
         unsafe {
             skylis_handoff_cancel(self.0);
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for PendingHandoff {
+    fn drop(&mut self) {
+        if let Some((_, cancel)) = &self.macos_target {
+            cancel.store(true, Ordering::Release);
         }
     }
 }
@@ -42,6 +74,14 @@ impl PendingHandoff {
         #[cfg(not(windows))]
         {
             None
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn for_macos_finder(target: PathBuf) -> Self {
+        Self {
+            started: false,
+            macos_target: Some((target, Arc::new(AtomicBool::new(false)))),
         }
     }
 
@@ -79,7 +119,25 @@ impl PendingHandoff {
                 let _ = fallback.try_send(RETAINED_NOTICE.into());
             }
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "macos")]
+        if let Some((target, cancel)) = self.macos_target.clone() {
+            let fallback = sender.clone();
+            let spawned = std::thread::Builder::new()
+                .name("finder-handoff".into())
+                .spawn(move || {
+                    let notice = match macos::close_matching_finder_tab(&target, &cancel) {
+                        macos::CloseOutcome::Closed => MACOS_CLOSED_NOTICE,
+                        macos::CloseOutcome::Retained => MACOS_RETAINED_NOTICE,
+                        macos::CloseOutcome::PermissionDenied => MACOS_PERMISSION_NOTICE,
+                        macos::CloseOutcome::Uncertain => MACOS_UNCERTAIN_NOTICE,
+                    };
+                    let _ = sender.send_blocking(notice.into());
+                });
+            if spawned.is_err() {
+                let _ = fallback.try_send(MACOS_RETAINED_NOTICE.into());
+            }
+        }
+        #[cfg(not(any(windows, target_os = "macos")))]
         {
             let _ = sender.try_send(RETAINED_NOTICE.into());
         }

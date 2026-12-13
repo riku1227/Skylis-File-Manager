@@ -213,6 +213,31 @@ impl Explorer {
         Self::with_tabs(vec![folder], icons, mode, compact, window, cx)
     }
 
+    pub(crate) fn new_with_external_request(
+        request: crate::url_launch::ExternalOpenRequest,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let preferences = cx.global::<crate::settings::SharedPreferences>().0.clone();
+        let (mode, compact, close_finder) = {
+            let prefs = preferences.read(cx);
+            (
+                ThemeMode::from(prefs.value.theme),
+                prefs.value.compact,
+                prefs.value.macos_close_finder_on_switch,
+            )
+        };
+        let icons = cx.new(ShellIcons::new);
+        let handoff = macos_finder_handoff(&request, close_finder);
+        let start = Location::Folder(request.path);
+        let folder = cx.new(|cx| FolderView::new(start, mode, icons.clone(), window, cx));
+        folder.update(cx, |folder, cx| {
+            folder.compact = compact;
+            folder.configure_launch(request.selected_name, handoff, None, cx);
+        });
+        Self::with_tabs(vec![folder], icons, mode, compact, window, cx)
+    }
+
     fn with_tabs(
         tabs: Vec<Entity<FolderView>>,
         icons: Entity<ShellIcons>,
@@ -387,7 +412,7 @@ impl Explorer {
             return;
         }
         if let Some(category) = category {
-            self.select_settings_category(category);
+            self.select_settings_category(category, cx);
             self.settings_scroll.set_offset(gpui::point(px(0.), px(0.)));
         }
         self.settings_open = true;
@@ -1857,4 +1882,27 @@ pub(crate) fn window_controls(maximized: bool, minimizable: bool, t: Theme) -> i
             "icons/x.svg",
             gpui::WindowControlArea::Close,
         ))
+}
+
+pub(super) fn macos_finder_handoff(
+    request: &crate::url_launch::ExternalOpenRequest,
+    close_finder: bool,
+) -> Option<crate::shell_handoff::PendingHandoff> {
+    #[cfg(target_os = "macos")]
+    {
+        if request.from_finder_switch && close_finder {
+            let finder_target = request
+                .finder_window
+                .clone()
+                .unwrap_or_else(|| request.path.clone());
+            return Some(crate::shell_handoff::PendingHandoff::for_macos_finder(
+                finder_target,
+            ));
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (request, close_finder);
+    }
+    None
 }
