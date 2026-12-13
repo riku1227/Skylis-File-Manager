@@ -1,6 +1,7 @@
 //! Parsing, validation, and Finder Sync ticket verification for external open-URL events (`skylis://` and `file://`).
 use serde::Deserialize;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const MAX_URLS_PER_BATCH: usize = 8;
@@ -11,6 +12,8 @@ const FINDER_TICKET_TTL_MS: u64 = 15_000;
 const FINDER_TICKET_FUTURE_SKEW_MS: u64 = 5_000;
 const FINDER_TICKET_MAX_BYTES: u64 = 64 * 1024;
 
+static CLAIM_SEQ: AtomicU64 = AtomicU64::new(1);
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExternalOpenRequest {
     pub path: PathBuf,
@@ -18,7 +21,6 @@ pub struct ExternalOpenRequest {
     pub from_finder_switch: bool,
     pub handoff_token: Option<String>,
     pub finder_window: Option<PathBuf>,
-    pub handoff_created_at_ms: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -45,12 +47,30 @@ pub fn parse_open_url(raw: &str) -> Result<ExternalOpenRequest, String> {
     }
 }
 
+/// Returns the sandboxed container `tmp` directory where `SkylisFinderSync.appex`
+/// writes `FileManager.default.temporaryDirectory` tickets.
+pub(crate) fn finder_sync_ticket_dir() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    Some(
+        PathBuf::from(home)
+            .join("Library")
+            .join("Containers")
+            .join(crate::macos_finder_integration::FINDER_SYNC_BUNDLE_ID)
+            .join("Data")
+            .join("tmp"),
+    )
+}
+
 /// Verifies and atomically consumes a single-use Finder Sync handoff ticket.
 /// Only requests backed by a valid, fresh ticket written by `SkylisFinderSync.appex`
 /// are allowed to trigger Finder tab closing (`from_finder_switch = true`).
-pub fn verify_and_consume_finder_ticket(request: ExternalOpenRequest) -> ExternalOpenRequest {
-    let ticket_dir =
-        std::env::temp_dir().join(crate::macos_finder_integration::FINDER_SYNC_BUNDLE_ID);
+pub fn verify_and_consume_finder_ticket(mut request: ExternalOpenRequest) -> ExternalOpenRequest {
+    let Some(ticket_dir) = finder_sync_ticket_dir() else {
+        request.from_finder_switch = false;
+        request.handoff_token = None;
+        request.finder_window = None;
+        return request;
+    };
     verify_finder_ticket_in_dir(request, &ticket_dir, current_unix_ms())
 }
 
@@ -61,7 +81,6 @@ pub(crate) fn verify_finder_ticket_in_dir(
 ) -> ExternalOpenRequest {
     request.from_finder_switch = false;
     request.finder_window = None;
-    request.handoff_created_at_ms = None;
 
     let Some(token) = request.handoff_token.take() else {
         return request;
@@ -80,9 +99,23 @@ pub(crate) fn verify_finder_ticket_in_dir(
         let _ = std::fs::remove_file(&ticket_path);
         return request;
     }
-    let raw = std::fs::read_to_string(&ticket_path);
-    // Single-use: always delete immediately upon read attempt so replay is impossible.
-    let _ = std::fs::remove_file(&ticket_path);
+
+    // Atomically claim exclusive ownership via rename before reading so concurrent
+    // deliveries or replays cannot both consume the same ticket.
+    let seq = CLAIM_SEQ.fetch_add(1, Ordering::Relaxed);
+    let claimed_path = ticket_dir.join(format!(
+        "{FINDER_TICKET_PREFIX}{token}.claimed-{}-{seq}",
+        std::process::id()
+    ));
+    if std::fs::rename(&ticket_path, &claimed_path).is_err() {
+        return request;
+    }
+
+    let raw = std::fs::read_to_string(&claimed_path);
+    let removed = std::fs::remove_file(&claimed_path).is_ok();
+    if !removed {
+        return request;
+    }
     let Ok(raw) = raw else {
         return request;
     };
@@ -116,7 +149,6 @@ pub(crate) fn verify_finder_ticket_in_dir(
 
     request.from_finder_switch = true;
     request.finder_window = Some(PathBuf::from(ticket.finder_window));
-    request.handoff_created_at_ms = Some(ticket.created_at_ms);
     request
 }
 
@@ -239,7 +271,6 @@ fn parse_skylis_url(rest: &str) -> Result<ExternalOpenRequest, String> {
         from_finder_switch: false,
         handoff_token: token_value,
         finder_window: None,
-        handoff_created_at_ms: None,
     })
 }
 
@@ -269,7 +300,6 @@ fn parse_file_url(rest: &str) -> Result<ExternalOpenRequest, String> {
         from_finder_switch: false,
         handoff_token: None,
         finder_window: None,
-        handoff_created_at_ms: None,
     })
 }
 
@@ -363,12 +393,17 @@ mod tests {
     const SAMPLE_TOKEN: &str = "0123456789abcdef0123456789abcdef";
 
     #[test]
+    fn resolves_finder_sync_container_tmp_directory() {
+        let dir = finder_sync_ticket_dir().unwrap();
+        assert!(dir.ends_with("Library/Containers/dev.skylis.file-manager.finder-sync/Data/tmp"));
+    }
+
+    #[test]
     fn parses_skylis_switch_and_open_without_trusting_url_finder_window() {
         let req = parse_open_url(&format!(
             "skylis://switch?path=%2FUsers%2Friku%2F%E8%B3%87%E6%96%99+2026%2Fmy%20folder&select=%E8%A6%8B%E7%A9%8D%E3%82%8A%20(1)+final.pdf&finder_window=%2FUsers%2Friku%2FDesktop&token={SAMPLE_TOKEN}"
         ))
         .unwrap();
-        // Never trusts URL alone for Finder close; requires ticket verification.
         assert!(!req.from_finder_switch);
         assert_eq!(req.handoff_token.as_deref(), Some(SAMPLE_TOKEN));
         assert_eq!(req.path, PathBuf::from("/Users/riku/資料+2026/my folder"));
@@ -387,12 +422,13 @@ mod tests {
     }
 
     #[test]
-    fn verifies_single_use_finder_ticket_and_rejects_replay_expiry_or_decoupled_window() {
+    fn verifies_single_use_finder_ticket_atomically_and_rejects_replay_expiry_or_decoupled_window()
+    {
         let dir = tempfile::tempdir().unwrap();
         let ticket_path = dir.path().join(format!("handoff-{SAMPLE_TOKEN}.json"));
         let now_ms = 1_700_000_000_000u64;
 
-        // 1. Valid ticket (selected subfolder inside finder_window) -> verified & consumed.
+        // 1. Valid ticket (selected subfolder inside finder_window) -> verified & atomically consumed.
         std::fs::write(
             &ticket_path,
             format!(
@@ -411,15 +447,40 @@ mod tests {
             verified.finder_window,
             Some(PathBuf::from("/Users/riku/Downloads"))
         );
-        assert_eq!(verified.handoff_created_at_ms, Some(now_ms - 500));
         assert!(!ticket_path.exists());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
 
         // 2. Replay of the same URL fails to enable Finder close.
         let replayed = verify_finder_ticket_in_dir(req, dir.path(), now_ms);
         assert!(!replayed.from_finder_switch);
         assert_eq!(replayed.finder_window, None);
 
-        // 3. Expired ticket fails.
+        // 3. Concurrent deliveries of the same ticket allow at most one winner.
+        std::fs::write(
+            &ticket_path,
+            format!(
+                r#"{{"version":1,"path":"/Users/riku/Downloads","finder_window":"/Users/riku/Downloads","created_at_ms":{}}}"#,
+                now_ms - 100
+            ),
+        )
+        .unwrap();
+        let req_a = parse_open_url(&format!(
+            "skylis://switch?path=%2FUsers%2Friku%2FDownloads&token={SAMPLE_TOKEN}"
+        ))
+        .unwrap();
+        let req_b = req_a.clone();
+        let dir_a = dir.path().to_path_buf();
+        let dir_b = dir.path().to_path_buf();
+        let h_a = std::thread::spawn(move || verify_finder_ticket_in_dir(req_a, &dir_a, now_ms));
+        let h_b = std::thread::spawn(move || verify_finder_ticket_in_dir(req_b, &dir_b, now_ms));
+        let res_a = h_a.join().unwrap();
+        let res_b = h_b.join().unwrap();
+        assert_eq!(
+            usize::from(res_a.from_finder_switch) + usize::from(res_b.from_finder_switch),
+            1
+        );
+
+        // 4. Expired ticket fails.
         std::fs::write(
             &ticket_path,
             format!(
@@ -436,7 +497,7 @@ mod tests {
         assert!(!expired.from_finder_switch);
         assert!(!ticket_path.exists());
 
-        // 4. Decoupled finder_window (not ancestor of path) fails.
+        // 5. Decoupled finder_window (not ancestor of path) fails.
         std::fs::write(
             &ticket_path,
             format!(
@@ -453,7 +514,7 @@ mod tests {
         assert!(!decoupled.from_finder_switch);
         assert_eq!(decoupled.finder_window, None);
 
-        // 5. External skylis://switch without token opens path without closing Finder.
+        // 6. External skylis://switch without token opens path without closing Finder.
         let external = parse_open_url("skylis://switch?path=%2Ftmp%2Fwork").unwrap();
         let external = verify_finder_ticket_in_dir(external, dir.path(), now_ms);
         assert!(!external.from_finder_switch);
@@ -503,7 +564,6 @@ mod tests {
             from_finder_switch: false,
             handoff_token: None,
             finder_window: None,
-            handoff_created_at_ms: None,
         });
         assert_eq!(resolved_file.path, dir.path());
         assert_eq!(resolved_file.selected_name.as_deref(), Some("note.txt"));
@@ -514,7 +574,6 @@ mod tests {
             from_finder_switch: true,
             handoff_token: None,
             finder_window: Some(dir.path().to_path_buf()),
-            handoff_created_at_ms: Some(1_700_000_000_000),
         });
         assert_eq!(resolved_app.path, dir.path());
         assert_eq!(resolved_app.selected_name.as_deref(), Some("Demo.app"));
@@ -525,7 +584,6 @@ mod tests {
             from_finder_switch: false,
             handoff_token: None,
             finder_window: None,
-            handoff_created_at_ms: None,
         });
         assert_eq!(resolved_dir.path, dir.path());
         assert_eq!(resolved_dir.selected_name, None);

@@ -7,13 +7,8 @@ use std::{
     io::Read,
     process::{Command, Stdio},
     sync::atomic::{AtomicBool, Ordering},
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
-
-/// Maximum elapsed time from Finder Sync ticket creation to window-ID capture
-/// where `front Finder window` is still trusted when multiple Finder windows
-/// display the exact same folder.
-const AMBIGUOUS_MULTI_WINDOW_MAX_AGE_MS: u64 = 1_500;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CloseOutcome {
@@ -95,24 +90,14 @@ pub(crate) fn classify_capture_result(
     }
 }
 
-pub(crate) fn resolve_captured_window(
-    capture: CaptureOutcome,
-    ticket_created_at_ms: Option<u64>,
-    captured_at_ms: u64,
-) -> Result<i64, CloseOutcome> {
+pub(crate) fn resolve_captured_window(capture: CaptureOutcome) -> Result<i64, CloseOutcome> {
     match capture {
         CaptureOutcome::Identified {
             window_id,
             match_count,
         } => {
-            if match_count > 1 {
-                let Some(created_at_ms) = ticket_created_at_ms else {
-                    return Err(CloseOutcome::Retained);
-                };
-                if captured_at_ms.saturating_sub(created_at_ms) > AMBIGUOUS_MULTI_WINDOW_MAX_AGE_MS
-                {
-                    return Err(CloseOutcome::Retained);
-                }
+            if match_count != 1 {
+                return Err(CloseOutcome::Retained);
             }
             Ok(window_id)
         }
@@ -288,24 +273,19 @@ fn run_osascript(
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) fn capture_finder_window(target: &Path, cancel: &AtomicBool) -> (CaptureOutcome, u64) {
+pub(crate) fn capture_finder_window(target: &Path, cancel: &AtomicBool) -> CaptureOutcome {
     let expected1 = normalize_posix_path(target);
     let expected2 = std::fs::canonicalize(target)
         .map(|p| normalize_posix_path(&p))
         .unwrap_or_else(|_| expected1.clone());
-    let outcome = match run_osascript(
+    match run_osascript(
         CAPTURE_FINDER_WINDOW_SCRIPT,
         &[&expected1, &expected2],
         cancel,
     ) {
         Some((ok, stdout, stderr)) => classify_capture_result(ok, &stdout, &stderr),
         None => CaptureOutcome::Retained,
-    };
-    let captured_at_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0);
-    (outcome, captured_at_ms)
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -406,52 +386,33 @@ mod tests {
             CaptureOutcome::PermissionDenied
         );
 
-        let created = 1_700_000_000_000u64;
-        // Unique match is always accepted regardless of startup latency.
+        // Unique match is accepted.
         assert_eq!(
-            resolve_captured_window(
-                CaptureOutcome::Identified {
-                    window_id: 42,
-                    match_count: 1
-                },
-                Some(created),
-                created + 5_000
-            ),
+            resolve_captured_window(CaptureOutcome::Identified {
+                window_id: 42,
+                match_count: 1
+            }),
             Ok(42)
         );
-        // Multiple windows showing same folder: accepted on prompt capture, retained if stale.
+        // Multiple windows showing the same folder are always retained regardless of timing.
         assert_eq!(
-            resolve_captured_window(
-                CaptureOutcome::Identified {
-                    window_id: 99,
-                    match_count: 2
-                },
-                Some(created),
-                created + 200
-            ),
-            Ok(99)
-        );
-        assert_eq!(
-            resolve_captured_window(
-                CaptureOutcome::Identified {
-                    window_id: 99,
-                    match_count: 2
-                },
-                Some(created),
-                created + AMBIGUOUS_MULTI_WINDOW_MAX_AGE_MS + 1
-            ),
+            resolve_captured_window(CaptureOutcome::Identified {
+                window_id: 99,
+                match_count: 2
+            }),
             Err(CloseOutcome::Retained)
         );
         assert_eq!(
-            resolve_captured_window(
-                CaptureOutcome::Identified {
-                    window_id: 99,
-                    match_count: 2
-                },
-                None,
-                created + 100
-            ),
+            resolve_captured_window(CaptureOutcome::Retained),
             Err(CloseOutcome::Retained)
+        );
+        assert_eq!(
+            resolve_captured_window(CaptureOutcome::PermissionDenied),
+            Err(CloseOutcome::PermissionDenied)
+        );
+        assert_eq!(
+            resolve_captured_window(CaptureOutcome::Uncertain),
+            Err(CloseOutcome::Uncertain)
         );
     }
 

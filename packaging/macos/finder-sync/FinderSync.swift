@@ -7,6 +7,14 @@ final class FinderSync: FIFinderSync {
     private static let ticketPrefix = "handoff-"
     private static let ticketSuffix = ".json"
     private static let staleTicketAgeSeconds: TimeInterval = 60
+    private static let pruneCooldownSeconds: TimeInterval = 30
+    private static let maxPruneEntriesPerPass = 64
+
+    private let ticketQueue = DispatchQueue(
+        label: "dev.skylis.file-manager.finder-sync.ticket",
+        qos: .userInitiated
+    )
+    private var lastPruneDate: Date = .distantPast
 
     override init() {
         super.init()
@@ -70,28 +78,32 @@ final class FinderSync: FIFinderSync {
             return
         }
         let windowPath = (finderWindow?.isEmpty == false) ? finderWindow! : path
-        let token = writeHandoffTicket(path: path, finderWindow: windowPath)
 
-        var components = URLComponents()
-        components.scheme = "skylis"
-        components.host = "switch"
-        var items = [URLQueryItem(name: "path", value: path)]
-        if let token = token {
-            items.append(URLQueryItem(name: "token", value: token))
+        ticketQueue.async { [weak self] in
+            guard let self = self else { return }
+            let token = self.writeHandoffTicket(path: path, finderWindow: windowPath)
+
+            var components = URLComponents()
+            components.scheme = "skylis"
+            components.host = "switch"
+            var items = [URLQueryItem(name: "path", value: path)]
+            if let token = token {
+                items.append(URLQueryItem(name: "token", value: token))
+            }
+            components.queryItems = items
+            if let encoded = components.percentEncodedQuery {
+                components.percentEncodedQuery = encoded.replacingOccurrences(of: "+", with: "%2B")
+            }
+            guard let url = components.url else {
+                return
+            }
+            NSWorkspace.shared.open(url)
         }
-        components.queryItems = items
-        if let encoded = components.percentEncodedQuery {
-            components.percentEncodedQuery = encoded.replacingOccurrences(of: "+", with: "%2B")
-        }
-        guard let url = components.url else {
-            return
-        }
-        NSWorkspace.shared.open(url)
     }
 
     private func writeHandoffTicket(path: String, finderWindow: String) -> String? {
         let tempDir = FileManager.default.temporaryDirectory
-        pruneStaleTickets(in: tempDir)
+        pruneStaleTicketsIfNeeded(in: tempDir)
 
         let token = generateToken()
         let nowMs = UInt64(Date().timeIntervalSince1970 * 1000)
@@ -121,19 +133,30 @@ final class FinderSync: FIFinderSync {
         return UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
     }
 
-    private func pruneStaleTickets(in directory: URL) {
+    private func pruneStaleTicketsIfNeeded(in directory: URL) {
+        let now = Date()
+        guard now.timeIntervalSince(lastPruneDate) >= Self.pruneCooldownSeconds else {
+            return
+        }
+        lastPruneDate = now
+
         let fm = FileManager.default
-        guard let entries = try? fm.contentsOfDirectory(
+        guard let enumerator = fm.enumerator(
             at: directory,
             includingPropertiesForKeys: [.contentModificationDateKey],
-            options: [.skipsHiddenFiles]
+            options: [.skipsSubdirectoryDescendants, .skipsHiddenFiles]
         ) else {
             return
         }
-        let cutoff = Date().addingTimeInterval(-Self.staleTicketAgeSeconds)
-        for url in entries {
+        let cutoff = now.addingTimeInterval(-Self.staleTicketAgeSeconds)
+        var inspected = 0
+        for case let url as URL in enumerator {
+            inspected += 1
+            if inspected > Self.maxPruneEntriesPerPass {
+                break
+            }
             let name = url.lastPathComponent
-            guard name.hasPrefix(Self.ticketPrefix), name.hasSuffix(Self.ticketSuffix) else {
+            guard name.hasPrefix(Self.ticketPrefix) else {
                 continue
             }
             if let values = try? url.resourceValues(forKeys: [.contentModificationDateKey]),

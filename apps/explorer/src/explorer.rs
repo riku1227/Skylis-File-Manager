@@ -1902,7 +1902,6 @@ pub(super) fn macos_finder_handoff(
             };
             return Some(crate::shell_handoff::PendingHandoff::for_macos_finder(
                 finder_target,
-                request.handoff_created_at_ms,
             ));
         }
     }
