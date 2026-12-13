@@ -1,8 +1,13 @@
 import Cocoa
 import FinderSync
+import Security
 
 @objc(SkylisFinderSync)
 final class FinderSync: FIFinderSync {
+    private static let ticketPrefix = "handoff-"
+    private static let ticketSuffix = ".json"
+    private static let staleTicketAgeSeconds: TimeInterval = 60
+
     override init() {
         super.init()
         // Monitor root filesystem only by default to avoid macOS 15.2+/26.1+
@@ -64,12 +69,15 @@ final class FinderSync: FIFinderSync {
         guard let path = path, !path.isEmpty else {
             return
         }
+        let windowPath = (finderWindow?.isEmpty == false) ? finderWindow! : path
+        let token = writeHandoffTicket(path: path, finderWindow: windowPath)
+
         var components = URLComponents()
         components.scheme = "skylis"
         components.host = "switch"
         var items = [URLQueryItem(name: "path", value: path)]
-        if let windowPath = finderWindow, !windowPath.isEmpty {
-            items.append(URLQueryItem(name: "finder_window", value: windowPath))
+        if let token = token {
+            items.append(URLQueryItem(name: "token", value: token))
         }
         components.queryItems = items
         if let encoded = components.percentEncodedQuery {
@@ -79,5 +87,60 @@ final class FinderSync: FIFinderSync {
             return
         }
         NSWorkspace.shared.open(url)
+    }
+
+    private func writeHandoffTicket(path: String, finderWindow: String) -> String? {
+        let tempDir = FileManager.default.temporaryDirectory
+        pruneStaleTickets(in: tempDir)
+
+        let token = generateToken()
+        let nowMs = UInt64(Date().timeIntervalSince1970 * 1000)
+        let payload: [String: Any] = [
+            "version": 1,
+            "path": path,
+            "finder_window": finderWindow,
+            "created_at_ms": nowMs,
+        ]
+        guard let data = try? JSONSerialization.data(withJSONObject: payload, options: []) else {
+            return nil
+        }
+        let fileURL = tempDir.appendingPathComponent("\(Self.ticketPrefix)\(token)\(Self.ticketSuffix)")
+        do {
+            try data.write(to: fileURL, options: .atomic)
+            return token
+        } catch {
+            return nil
+        }
+    }
+
+    private func generateToken() -> String {
+        var bytes = [UInt8](repeating: 0, count: 16)
+        if SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes) == errSecSuccess {
+            return bytes.map { String(format: "%02x", $0) }.joined()
+        }
+        return UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+    }
+
+    private func pruneStaleTickets(in directory: URL) {
+        let fm = FileManager.default
+        guard let entries = try? fm.contentsOfDirectory(
+            at: directory,
+            includingPropertiesForKeys: [.contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return
+        }
+        let cutoff = Date().addingTimeInterval(-Self.staleTicketAgeSeconds)
+        for url in entries {
+            let name = url.lastPathComponent
+            guard name.hasPrefix(Self.ticketPrefix), name.hasSuffix(Self.ticketSuffix) else {
+                continue
+            }
+            if let values = try? url.resourceValues(forKeys: [.contentModificationDateKey]),
+               let modified = values.contentModificationDate,
+               modified < cutoff {
+                try? fm.removeItem(at: url)
+            }
+        }
     }
 }

@@ -1,15 +1,32 @@
-//! Parsing and validation for external open-URL events (`skylis://` and `file://`).
+//! Parsing, validation, and Finder Sync ticket verification for external open-URL events (`skylis://` and `file://`).
+use serde::Deserialize;
 use std::path::{Component, Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const MAX_URLS_PER_BATCH: usize = 8;
 const MAX_URL_BYTES: usize = 32 * 1024;
+const FINDER_TICKET_PREFIX: &str = "handoff-";
+const FINDER_TICKET_SUFFIX: &str = ".json";
+const FINDER_TICKET_TTL_MS: u64 = 15_000;
+const FINDER_TICKET_FUTURE_SKEW_MS: u64 = 5_000;
+const FINDER_TICKET_MAX_BYTES: u64 = 64 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExternalOpenRequest {
     pub path: PathBuf,
     pub selected_name: Option<String>,
     pub from_finder_switch: bool,
+    pub handoff_token: Option<String>,
     pub finder_window: Option<PathBuf>,
+    pub handoff_created_at_ms: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct FinderHandoffTicket {
+    version: u32,
+    path: String,
+    finder_window: String,
+    created_at_ms: u64,
 }
 
 pub fn parse_open_url(raw: &str) -> Result<ExternalOpenRequest, String> {
@@ -26,6 +43,81 @@ pub fn parse_open_url(raw: &str) -> Result<ExternalOpenRequest, String> {
     } else {
         Err(format!("未対応のURLスキームです: {scheme}"))
     }
+}
+
+/// Verifies and atomically consumes a single-use Finder Sync handoff ticket.
+/// Only requests backed by a valid, fresh ticket written by `SkylisFinderSync.appex`
+/// are allowed to trigger Finder tab closing (`from_finder_switch = true`).
+pub fn verify_and_consume_finder_ticket(request: ExternalOpenRequest) -> ExternalOpenRequest {
+    let ticket_dir =
+        std::env::temp_dir().join(crate::macos_finder_integration::FINDER_SYNC_BUNDLE_ID);
+    verify_finder_ticket_in_dir(request, &ticket_dir, current_unix_ms())
+}
+
+pub(crate) fn verify_finder_ticket_in_dir(
+    mut request: ExternalOpenRequest,
+    ticket_dir: &Path,
+    now_ms: u64,
+) -> ExternalOpenRequest {
+    request.from_finder_switch = false;
+    request.finder_window = None;
+    request.handoff_created_at_ms = None;
+
+    let Some(token) = request.handoff_token.take() else {
+        return request;
+    };
+    if !is_valid_handoff_token(&token) {
+        return request;
+    }
+
+    let ticket_path = ticket_dir.join(format!(
+        "{FINDER_TICKET_PREFIX}{token}{FINDER_TICKET_SUFFIX}"
+    ));
+    let Ok(meta) = std::fs::symlink_metadata(&ticket_path) else {
+        return request;
+    };
+    if !meta.file_type().is_file() || meta.len() > FINDER_TICKET_MAX_BYTES {
+        let _ = std::fs::remove_file(&ticket_path);
+        return request;
+    }
+    let raw = std::fs::read_to_string(&ticket_path);
+    // Single-use: always delete immediately upon read attempt so replay is impossible.
+    let _ = std::fs::remove_file(&ticket_path);
+    let Ok(raw) = raw else {
+        return request;
+    };
+    let Ok(ticket) = serde_json::from_str::<FinderHandoffTicket>(&raw) else {
+        return request;
+    };
+    if ticket.version != 1 {
+        return request;
+    }
+    if now_ms.saturating_sub(ticket.created_at_ms) > FINDER_TICKET_TTL_MS
+        || ticket.created_at_ms > now_ms.saturating_add(FINDER_TICKET_FUTURE_SKEW_MS)
+    {
+        return request;
+    }
+    if validate_posix_absolute_path(&ticket.path).is_err()
+        || validate_posix_absolute_path(&ticket.finder_window).is_err()
+    {
+        return request;
+    }
+
+    let req_norm = normalize_posix_path(&request.path);
+    let ticket_path_norm = normalize_posix_path(Path::new(&ticket.path));
+    if req_norm != ticket_path_norm {
+        return request;
+    }
+
+    let window_norm = normalize_posix_path(Path::new(&ticket.finder_window));
+    if !Path::new(&req_norm).starts_with(Path::new(&window_norm)) {
+        return request;
+    }
+
+    request.from_finder_switch = true;
+    request.finder_window = Some(PathBuf::from(ticket.finder_window));
+    request.handoff_created_at_ms = Some(ticket.created_at_ms);
+    request
 }
 
 /// Resolves files, non-directory symlinks, and macOS bundle packages into `(parent, selected_name)`.
@@ -95,7 +187,7 @@ fn parse_skylis_url(rest: &str) -> Result<ExternalOpenRequest, String> {
         .split_once('/')
         .map_or(authority_and_path, |(h, _)| h);
 
-    let from_finder_switch = if host.eq_ignore_ascii_case("switch") {
+    let is_switch = if host.eq_ignore_ascii_case("switch") {
         true
     } else if host.eq_ignore_ascii_case("open") {
         false
@@ -105,7 +197,7 @@ fn parse_skylis_url(rest: &str) -> Result<ExternalOpenRequest, String> {
 
     let mut path_value: Option<String> = None;
     let mut select_value: Option<String> = None;
-    let mut finder_window_value: Option<String> = None;
+    let mut token_value: Option<String> = None;
     for pair in query.split('&').filter(|p| !p.is_empty()) {
         let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
         if key == "path" {
@@ -122,14 +214,16 @@ fn parse_skylis_url(rest: &str) -> Result<ExternalOpenRequest, String> {
                 validate_select_name(&decoded)?;
                 select_value = Some(decoded);
             }
-        } else if key == "finder_window" {
-            if finder_window_value.is_some() {
-                return Err("Skylis URLのfinder_windowパラメーターが重複しています".into());
+        } else if key == "token" && is_switch {
+            if token_value.is_some() {
+                return Err("Skylis URLのtokenパラメーターが重複しています".into());
             }
             let decoded = percent_decode(value)?;
             if !decoded.is_empty() {
-                validate_posix_absolute_path(&decoded)?;
-                finder_window_value = Some(decoded);
+                if !is_valid_handoff_token(&decoded) {
+                    return Err("Skylis URLのtokenパラメーターが不正です".into());
+                }
+                token_value = Some(decoded);
             }
         }
     }
@@ -137,11 +231,15 @@ fn parse_skylis_url(rest: &str) -> Result<ExternalOpenRequest, String> {
     let raw_path = path_value.ok_or("Skylis URLにpathパラメーターがありません")?;
     validate_posix_absolute_path(&raw_path)?;
 
+    // `from_finder_switch` stays false until `verify_and_consume_finder_ticket`
+    // confirms a single-use ticket written by `SkylisFinderSync.appex`.
     Ok(ExternalOpenRequest {
         path: PathBuf::from(raw_path),
         selected_name: select_value,
-        from_finder_switch,
-        finder_window: finder_window_value.map(PathBuf::from),
+        from_finder_switch: false,
+        handoff_token: token_value,
+        finder_window: None,
+        handoff_created_at_ms: None,
     })
 }
 
@@ -169,8 +267,34 @@ fn parse_file_url(rest: &str) -> Result<ExternalOpenRequest, String> {
         path: PathBuf::from(decoded),
         selected_name: None,
         from_finder_switch: false,
+        handoff_token: None,
         finder_window: None,
+        handoff_created_at_ms: None,
     })
+}
+
+fn is_valid_handoff_token(token: &str) -> bool {
+    token.len() == 32
+        && token
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn normalize_posix_path(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let trimmed = raw.trim_end_matches('/');
+    if trimmed.is_empty() && raw.starts_with('/') {
+        "/".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn current_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 fn validate_posix_absolute_path(path: &str) -> Result<(), String> {
@@ -236,25 +360,104 @@ fn hex_value(byte: u8) -> Option<u8> {
 mod tests {
     use super::*;
 
+    const SAMPLE_TOKEN: &str = "0123456789abcdef0123456789abcdef";
+
     #[test]
-    fn parses_skylis_switch_and_open_with_unicode_spaces_and_literal_plus() {
-        let req = parse_open_url(
-            "skylis://switch?path=%2FUsers%2Friku%2F%E8%B3%87%E6%96%99+2026%2Fmy%20folder&select=%E8%A6%8B%E7%A9%8D%E3%82%8A%20(1)+final.pdf&finder_window=%2FUsers%2Friku%2F%E8%B3%87%E6%96%99%2B2026",
-        )
+    fn parses_skylis_switch_and_open_without_trusting_url_finder_window() {
+        let req = parse_open_url(&format!(
+            "skylis://switch?path=%2FUsers%2Friku%2F%E8%B3%87%E6%96%99+2026%2Fmy%20folder&select=%E8%A6%8B%E7%A9%8D%E3%82%8A%20(1)+final.pdf&finder_window=%2FUsers%2Friku%2FDesktop&token={SAMPLE_TOKEN}"
+        ))
         .unwrap();
-        assert!(req.from_finder_switch);
+        // Never trusts URL alone for Finder close; requires ticket verification.
+        assert!(!req.from_finder_switch);
+        assert_eq!(req.handoff_token.as_deref(), Some(SAMPLE_TOKEN));
         assert_eq!(req.path, PathBuf::from("/Users/riku/資料+2026/my folder"));
         assert_eq!(req.selected_name.as_deref(), Some("見積り (1)+final.pdf"));
-        assert_eq!(
-            req.finder_window,
-            Some(PathBuf::from("/Users/riku/資料+2026"))
-        );
+        assert_eq!(req.finder_window, None);
 
-        let open = parse_open_url("SKYLIS://OPEN?path=%2Ftmp%2Fwork").unwrap();
+        let open = parse_open_url(&format!(
+            "SKYLIS://OPEN?path=%2Ftmp%2Fwork&token={SAMPLE_TOKEN}"
+        ))
+        .unwrap();
         assert!(!open.from_finder_switch);
+        assert_eq!(open.handoff_token, None);
         assert_eq!(open.path, PathBuf::from("/tmp/work"));
         assert_eq!(open.selected_name, None);
         assert_eq!(open.finder_window, None);
+    }
+
+    #[test]
+    fn verifies_single_use_finder_ticket_and_rejects_replay_expiry_or_decoupled_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let ticket_path = dir.path().join(format!("handoff-{SAMPLE_TOKEN}.json"));
+        let now_ms = 1_700_000_000_000u64;
+
+        // 1. Valid ticket (selected subfolder inside finder_window) -> verified & consumed.
+        std::fs::write(
+            &ticket_path,
+            format!(
+                r#"{{"version":1,"path":"/Users/riku/Downloads/Sub","finder_window":"/Users/riku/Downloads","created_at_ms":{}}}"#,
+                now_ms - 500
+            ),
+        )
+        .unwrap();
+        let req = parse_open_url(&format!(
+            "skylis://switch?path=%2FUsers%2Friku%2FDownloads%2FSub&token={SAMPLE_TOKEN}"
+        ))
+        .unwrap();
+        let verified = verify_finder_ticket_in_dir(req.clone(), dir.path(), now_ms);
+        assert!(verified.from_finder_switch);
+        assert_eq!(
+            verified.finder_window,
+            Some(PathBuf::from("/Users/riku/Downloads"))
+        );
+        assert_eq!(verified.handoff_created_at_ms, Some(now_ms - 500));
+        assert!(!ticket_path.exists());
+
+        // 2. Replay of the same URL fails to enable Finder close.
+        let replayed = verify_finder_ticket_in_dir(req, dir.path(), now_ms);
+        assert!(!replayed.from_finder_switch);
+        assert_eq!(replayed.finder_window, None);
+
+        // 3. Expired ticket fails.
+        std::fs::write(
+            &ticket_path,
+            format!(
+                r#"{{"version":1,"path":"/Users/riku/Downloads","finder_window":"/Users/riku/Downloads","created_at_ms":{}}}"#,
+                now_ms - FINDER_TICKET_TTL_MS - 1
+            ),
+        )
+        .unwrap();
+        let expired_req = parse_open_url(&format!(
+            "skylis://switch?path=%2FUsers%2Friku%2FDownloads&token={SAMPLE_TOKEN}"
+        ))
+        .unwrap();
+        let expired = verify_finder_ticket_in_dir(expired_req, dir.path(), now_ms);
+        assert!(!expired.from_finder_switch);
+        assert!(!ticket_path.exists());
+
+        // 4. Decoupled finder_window (not ancestor of path) fails.
+        std::fs::write(
+            &ticket_path,
+            format!(
+                r#"{{"version":1,"path":"/tmp/work","finder_window":"/Users/riku/Desktop","created_at_ms":{}}}"#,
+                now_ms - 100
+            ),
+        )
+        .unwrap();
+        let decoupled_req = parse_open_url(&format!(
+            "skylis://switch?path=%2Ftmp%2Fwork&token={SAMPLE_TOKEN}"
+        ))
+        .unwrap();
+        let decoupled = verify_finder_ticket_in_dir(decoupled_req, dir.path(), now_ms);
+        assert!(!decoupled.from_finder_switch);
+        assert_eq!(decoupled.finder_window, None);
+
+        // 5. External skylis://switch without token opens path without closing Finder.
+        let external = parse_open_url("skylis://switch?path=%2Ftmp%2Fwork").unwrap();
+        let external = verify_finder_ticket_in_dir(external, dir.path(), now_ms);
+        assert!(!external.from_finder_switch);
+        assert_eq!(external.path, PathBuf::from("/tmp/work"));
     }
 
     #[test]
@@ -270,15 +473,13 @@ mod tests {
     }
 
     #[test]
-    fn rejects_invalid_paths_select_traversal_nul_and_oversized_urls() {
+    fn rejects_invalid_paths_select_traversal_token_nul_and_oversized_urls() {
         assert!(parse_open_url("").is_err());
         assert!(parse_open_url("https://example.com").is_err());
         assert!(parse_open_url("skylis://unknown?path=%2Ftmp").is_err());
         assert!(parse_open_url("skylis://switch?path=relative%2Fdir").is_err());
         assert!(parse_open_url("skylis://switch?path=%2Ftmp%2F..%2Fetc").is_err());
-        assert!(
-            parse_open_url("skylis://switch?path=%2Ftmp&finder_window=%2Ftmp%2F..%2Fetc").is_err()
-        );
+        assert!(parse_open_url("skylis://switch?path=%2Ftmp&token=not-a-valid-token").is_err());
         assert!(parse_open_url("skylis://switch?path=%2Ftmp%00bad").is_err());
         assert!(parse_open_url("skylis://switch?path=%2Ftmp&select=..%2Fsecret").is_err());
         assert!(parse_open_url("skylis://switch?path=%2Ftmp&select=..").is_err());
@@ -300,7 +501,9 @@ mod tests {
             path: file,
             selected_name: None,
             from_finder_switch: false,
+            handoff_token: None,
             finder_window: None,
+            handoff_created_at_ms: None,
         });
         assert_eq!(resolved_file.path, dir.path());
         assert_eq!(resolved_file.selected_name.as_deref(), Some("note.txt"));
@@ -309,7 +512,9 @@ mod tests {
             path: app_bundle,
             selected_name: None,
             from_finder_switch: true,
+            handoff_token: None,
             finder_window: Some(dir.path().to_path_buf()),
+            handoff_created_at_ms: Some(1_700_000_000_000),
         });
         assert_eq!(resolved_app.path, dir.path());
         assert_eq!(resolved_app.selected_name.as_deref(), Some("Demo.app"));
@@ -318,7 +523,9 @@ mod tests {
             path: dir.path().to_path_buf(),
             selected_name: None,
             from_finder_switch: false,
+            handoff_token: None,
             finder_window: None,
+            handoff_created_at_ms: None,
         });
         assert_eq!(resolved_dir.path, dir.path());
         assert_eq!(resolved_dir.selected_name, None);

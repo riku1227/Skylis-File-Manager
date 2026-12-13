@@ -471,11 +471,12 @@ impl Preferences {
                         match result {
                             Ok(Ok(state)) => {
                                 this.macos_finder_extension_state = state;
-                                this.macos_finder_message = Some(if enabled {
-                                    "Finder拡張機能を有効化しました。表示されない場合はログイン項目と機能拡張から確認してください。".into()
-                                } else {
-                                    "Finder拡張機能を無効化しました。".into()
-                                });
+                                this.macos_finder_message = Some(
+                                    crate::macos_finder_integration::toggle_result_message(
+                                        enabled, state,
+                                    )
+                                    .into(),
+                                );
                             }
                             Ok(Err(error)) => this.macos_finder_message = Some(error),
                             Err(error) => this.macos_finder_message = Some(error.to_string()),

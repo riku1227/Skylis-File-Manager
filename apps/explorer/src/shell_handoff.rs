@@ -26,12 +26,20 @@ const MACOS_PERMISSION_NOTICE: &str = "Skylisで開きました。元のFinder�
 const MACOS_UNCERTAIN_NOTICE: &str =
     "Skylisで開きました。元のFinderタブが閉じたか確認できませんでした。";
 
+#[cfg(target_os = "macos")]
+struct MacOsFinderHandoff {
+    target: PathBuf,
+    ticket_created_at_ms: Option<u64>,
+    cancel: Arc<AtomicBool>,
+    capture_rx: async_channel::Receiver<(macos::CaptureOutcome, u64)>,
+}
+
 pub struct PendingHandoff {
     started: bool,
     #[cfg(windows)]
     handle: Option<NativeHandle>,
     #[cfg(target_os = "macos")]
-    macos_target: Option<(PathBuf, Arc<AtomicBool>)>,
+    macos_handoff: Option<MacOsFinderHandoff>,
 }
 
 #[cfg(windows)]
@@ -51,8 +59,8 @@ impl Drop for NativeHandle {
 #[cfg(target_os = "macos")]
 impl Drop for PendingHandoff {
     fn drop(&mut self) {
-        if let Some((_, cancel)) = &self.macos_target {
-            cancel.store(true, Ordering::Release);
+        if let Some(handoff) = &self.macos_handoff {
+            handoff.cancel.store(true, Ordering::Release);
         }
     }
 }
@@ -78,10 +86,29 @@ impl PendingHandoff {
     }
 
     #[cfg(target_os = "macos")]
-    pub fn for_macos_finder(target: PathBuf) -> Self {
+    pub fn for_macos_finder(target: PathBuf, ticket_created_at_ms: Option<u64>) -> Self {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (tx, capture_rx) = async_channel::bounded(1);
+        let fallback_tx = tx.clone();
+        let capture_target = target.clone();
+        let capture_cancel = cancel.clone();
+        let spawned = std::thread::Builder::new()
+            .name("finder-handoff-capture".into())
+            .spawn(move || {
+                let captured = macos::capture_finder_window(&capture_target, &capture_cancel);
+                let _ = tx.send_blocking(captured);
+            });
+        if spawned.is_err() {
+            let _ = fallback_tx.try_send((macos::CaptureOutcome::Retained, 0));
+        }
         Self {
             started: false,
-            macos_target: Some((target, Arc::new(AtomicBool::new(false)))),
+            macos_handoff: Some(MacOsFinderHandoff {
+                target,
+                ticket_created_at_ms,
+                cancel,
+                capture_rx,
+            }),
         }
     }
 
@@ -120,12 +147,46 @@ impl PendingHandoff {
             }
         }
         #[cfg(target_os = "macos")]
-        if let Some((target, cancel)) = self.macos_target.clone() {
+        if let Some(handoff) = self.macos_handoff.as_ref() {
+            let target = handoff.target.clone();
+            let ticket_created_at_ms = handoff.ticket_created_at_ms;
+            let cancel = handoff.cancel.clone();
+            let capture_rx = handoff.capture_rx.clone();
             let fallback = sender.clone();
             let spawned = std::thread::Builder::new()
                 .name("finder-handoff".into())
                 .spawn(move || {
-                    let notice = match macos::close_matching_finder_tab(&target, &cancel) {
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                    let captured = loop {
+                        if cancel.load(Ordering::Acquire) {
+                            break Err(macos::CloseOutcome::Retained);
+                        }
+                        match capture_rx.try_recv() {
+                            Ok((outcome, captured_at_ms)) => {
+                                break macos::resolve_captured_window(
+                                    outcome,
+                                    ticket_created_at_ms,
+                                    captured_at_ms,
+                                );
+                            }
+                            Err(async_channel::TryRecvError::Closed) => {
+                                break Err(macos::CloseOutcome::Retained);
+                            }
+                            Err(async_channel::TryRecvError::Empty) => {
+                                if std::time::Instant::now() >= deadline {
+                                    break Err(macos::CloseOutcome::Uncertain);
+                                }
+                                std::thread::sleep(std::time::Duration::from_millis(25));
+                            }
+                        }
+                    };
+                    let outcome = match captured {
+                        Ok(window_id) => {
+                            macos::close_finder_window_by_id(window_id, &target, &cancel)
+                        }
+                        Err(early) => early,
+                    };
+                    let notice = match outcome {
                         macos::CloseOutcome::Closed => MACOS_CLOSED_NOTICE,
                         macos::CloseOutcome::Retained => MACOS_RETAINED_NOTICE,
                         macos::CloseOutcome::PermissionDenied => MACOS_PERMISSION_NOTICE,

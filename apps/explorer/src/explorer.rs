@@ -84,6 +84,7 @@ pub struct Explorer {
     _display_subscription: gpui::Subscription,
     diagnostics: Entity<crate::diagnostics::PerformanceDisplay>,
     last_window_title: Option<String>,
+    pristine_startup_home: Option<gpui::EntityId>,
 }
 impl Explorer {
     pub(crate) fn session_snapshot(
@@ -205,12 +206,16 @@ impl Explorer {
             ((request.switch_explorer || request.handoff_token.is_some()) && handoff.is_none())
                 .then(|| crate::shell_handoff::RETAINED_NOTICE.into())
         });
+        let starts_at_home = matches!(start, Location::Home);
         let folder = cx.new(|cx| FolderView::new(start, mode, icons.clone(), window, cx));
+        let startup_home_id = starts_at_home.then(|| folder.entity_id());
         folder.update(cx, |folder, cx| {
             folder.compact = compact;
             folder.configure_launch(request.selected_name.clone(), handoff, notice, cx);
         });
-        Self::with_tabs(vec![folder], icons, mode, compact, window, cx)
+        let mut explorer = Self::with_tabs(vec![folder], icons, mode, compact, window, cx);
+        explorer.pristine_startup_home = startup_home_id;
+        explorer
     }
 
     pub(crate) fn new_with_external_request(
@@ -377,6 +382,7 @@ impl Explorer {
             _display_subscription: display_subscription,
             diagnostics,
             last_window_title: None,
+            pristine_startup_home: None,
         };
         for tab in this.tabs.clone() {
             this.watch_tab(&tab, window, cx);
@@ -1891,12 +1897,12 @@ pub(super) fn macos_finder_handoff(
     #[cfg(target_os = "macos")]
     {
         if request.from_finder_switch && close_finder {
-            let finder_target = request
-                .finder_window
-                .clone()
-                .unwrap_or_else(|| request.path.clone());
+            let Some(finder_target) = request.finder_window.clone() else {
+                return None;
+            };
             return Some(crate::shell_handoff::PendingHandoff::for_macos_finder(
                 finder_target,
+                request.handoff_created_at_ms,
             ));
         }
     }

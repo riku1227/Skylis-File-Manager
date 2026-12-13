@@ -179,6 +179,23 @@ impl FolderView {
     pub(crate) fn tab_location(&self) -> &Location {
         self.history.current()
     }
+    #[cfg(test)]
+    pub(crate) fn navigate_to_location(
+        &mut self,
+        location: Location,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.navigate(location, window, cx);
+    }
+    pub(crate) fn is_pristine_home(&self) -> bool {
+        matches!(self.history.current(), Location::Home)
+            && !self.history.can_go_back()
+            && !self.history.can_go_forward()
+            && self.query.is_empty()
+            && !self.editing_address
+            && !self.tab_workflow_blocked()
+    }
     pub(crate) fn tab_workflow_blocked(&self) -> bool {
         self.name_editor.is_some()
             || self.archive_dialog.is_some()

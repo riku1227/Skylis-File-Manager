@@ -249,20 +249,22 @@ fn main() {
                 if requests.is_empty() {
                     continue;
                 }
-                // Attach at most one Finder tab-close handoff per batch to avoid duplicate closes.
-                let last_switch = requests.iter().rposition(|r| r.from_finder_switch);
-                for (idx, req) in requests.iter_mut().enumerate() {
-                    if req.from_finder_switch && Some(idx) != last_switch {
-                        req.from_finder_switch = false;
-                    }
-                }
                 let resolved = cx
                     .background_executor()
                     .spawn(async move {
-                        requests
+                        let mut verified: Vec<_> = requests
                             .into_iter()
+                            .map(url_launch::verify_and_consume_finder_ticket)
                             .map(url_launch::resolve_target)
-                            .collect::<Vec<_>>()
+                            .collect();
+                        // Attach at most one Finder tab-close handoff per batch to avoid duplicate closes.
+                        let last_switch = verified.iter().rposition(|r| r.from_finder_switch);
+                        for (idx, req) in verified.iter_mut().enumerate() {
+                            if req.from_finder_switch && Some(idx) != last_switch {
+                                req.from_finder_switch = false;
+                            }
+                        }
+                        verified
                     })
                     .await;
                 let _ = cx.update(|cx| {

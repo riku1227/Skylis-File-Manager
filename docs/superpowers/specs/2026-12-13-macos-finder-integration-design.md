@@ -30,7 +30,7 @@ Windows版で実装済みの「ExplorerからSkylisへ切り替え」に相当�
   - `.contextualMenuForContainer` / `.contextualMenuForSidebar` / `.toolbarItemMenu` では表示中コンテナ（`targetedURL()`）を対象とする `openContainerInSkylis:` を提供。
   - いずれもフラットな1項目「Skylisで開く」とし、Sequoia のサブメニュー早期クローズ不具合を回避する。
 - サンドボックス境界の考慮:
-  - `.appex` 側では TCC 保護領域での `EPERM` を避けるため `resourceValues` によるファイル種別判定を行わず、生の `path` と `finder_window`（`targetedURL()`）を `skylis://switch?path=<percent-encoded>&finder_window=<optional>` として `NSWorkspace.shared.open(_:)` で本体へ渡す（クエリ内の `+` は `%2B` へ明示エンコード）。
+  - `.appex` 側では TCC 保護領域での `EPERM` を避けるため `resourceValues` によるファイル種別判定を行わず、サンドボックス専用の一時ディレクトリ（`FileManager.default.temporaryDirectory`）へ1回限り・有効期限15秒の JSON チケット（`handoff-<32hex>.json`：`path`, `finder_window`, `created_at_ms`）をアトミックに書き込み、`skylis://switch?path=<percent-encoded>&token=<32hex>` を `NSWorkspace.shared.open(_:)` で本体へ渡す（クエリ内の `+` は `%2B` へ明示エンコード）。
 
 ### 2. `Info.plist` と URL スキーム / `CFBundleDocumentTypes`
 
@@ -40,7 +40,8 @@ Windows版で実装済みの「ExplorerからSkylisへ切り替え」に相当�
 
 ### 3. URL パーサ・対象解決 (`apps/explorer/src/url_launch.rs`)
 
-- `skylis://open`、`skylis://switch`、`file://`（ローカルホストのみ）を純粋関数で解析・検証する。
+- `skylis://open`、`skylis://switch`、`file://`（ローカルホストのみ）を純粋関数で解析・検証する。URL クエリから `finder_window` は受け付けない。
+- `skylis://switch` の `token` は `verify_and_consume_finder_ticket` で拡張側一時ディレクトリのチケットを読み取り即削除（リプレイ防止）し、有効期限・`path` 一致・`finder_window` と `path` の包含関係を検証できた場合のみ自動クローズを許可する。
 - RFC 3986 パーセントデコードを行い、`+` をスペースへ誤変換しない。
 - 相対パス、`..` (`Component::ParentDir`)、NUL バイト、32 KiB 超過、`select` 内のパス区切りや `..`、リモート `file://host/...` を拒否する。
 - 非サンドボックスの本体側 `resolve_target` でファイル・シンボリックリンク・macOS バンドルパッケージ（`.app`, `.pkg`, `.rtfd` 等）を親ディレクトリ + `select` へ解決する。
@@ -50,14 +51,13 @@ Windows版で実装済みの「ExplorerからSkylisへ切り替え」に相当�
 
 - `gpui_platform::application().on_open_urls(...)` から有界チャネル（容量16）へ配送し、起動後にドレインする。
 - 起動中ウィンドウがあればアクティブウィンドウを優先して新規タブで開き、前面化する。
-- コールド起動直後で、未操作の初期 Home タブ1枚のみの場合はそのタブを置き換えて空タブ残留を防ぐ。
+- コールド起動直後の初期 Home タブ（`pristine_startup_home` 一致かつ履歴・検索・編集・ブロック状態がすべて空）1枚のみの場合に限り置き換え、操作済み Home タブの履歴は保持する。
 
 ### 5. 安全な Finder タブクローズ (`shell_handoff/macos.rs`)
 
 - macOS Finder ではネイティブタブ1枚が1つの `Finder window` として扱われるため、`close front Finder window` は複数タブ時はアクティブタブのみ、単一タブ時はウィンドウを閉じる（macOS バージョン差異への配慮として設定から無効化可能）。
-- `FolderView::finish_launch()` により対象フォルダーの一覧読み込みが成功した後だけワーカースレッドで `/usr/bin/osascript` を起動する。
-- パスは `on run argv` の引数として渡し、AppleScript 文字列結合によるインジェクションを排除する。
-- 閉じる直前に最前面ウィンドウが最小化（`collapsed`）されていないこと、および `target of front Finder window as alias` が `finder_window` / 開いたパス（および `canonicalize` 結果）と一致するかを AppleScriptObjC `NSString` の NFC 正規化 (`precomposedStringWithCanonicalMapping`) + `considering case` で再確認する。不一致・最小化・ウィンドウなし・仮想ビュー（最近使った項目等）の場合は閉じずに通知する。
+- 検証済みリクエスト到着直後にワーカースレッドで元の最前面 Finder ウィンドウの `id` と同一フォルダー表示ウィンドウ数を取得し、複数ウィンドウが存在し起動遅延がある場合は曖昧とみなして閉じない。
+- `FolderView::finish_launch()` により対象フォルダーの一覧読み込みが成功した後、取得済みの **`Finder window id <targetId>`** のみを対象に存在・非最小化（`collapsed`）・`target` 一致を AppleScriptObjC `NSString` の NFC 正規化 (`precomposedStringWithCanonicalMapping`) + `considering case` で再確認してから閉じる（`front Finder window` へのフォールバックは行わない）。パスおよび `targetId` は `on run argv` で渡す。
 - 5秒タイムアウトと `Drop` によるキャンセル（`child.kill()` + `child.wait()`）を実装し、Finder が応答しない場合でも本体をブロックしない。
 - Automation 権限拒否（`-1743`）時はシステム設定の案内メッセージを表示する。
 

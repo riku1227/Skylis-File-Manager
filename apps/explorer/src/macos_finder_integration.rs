@@ -76,6 +76,24 @@ pub fn set_extension_enabled(enabled: bool) -> Result<ExtensionState, String> {
     }
 }
 
+pub fn toggle_result_message(requested_enabled: bool, state: ExtensionState) -> &'static str {
+    match (requested_enabled, state) {
+        (true, ExtensionState::Enabled) => {
+            "Finder拡張機能を有効化しました。表示されない場合はログイン項目と機能拡張から確認してください。"
+        }
+        (false, ExtensionState::Disabled) => "Finder拡張機能を無効化しました。",
+        (_, ExtensionState::NotInstalled) => {
+            "Finder拡張機能が見つかりませんでした。Skylis.app バンドルから起動しているか確認してください。"
+        }
+        (true, _) => {
+            "Finder拡張機能を有効化できませんでした。「ログイン項目と機能拡張」から手動で有効化してください。"
+        }
+        (false, _) => {
+            "Finder拡張機能を無効化できませんでした。「ログイン項目と機能拡張」から手動で設定してください。"
+        }
+    }
+}
+
 pub fn open_login_items_settings() -> Result<String, String> {
     open_system_settings(
         "x-apple.systempreferences:com.apple.LoginItems-Settings.extension",
@@ -153,6 +171,34 @@ mod tests {
                 FINDER_SYNC_BUNDLE_ID
             ),
             ExtensionState::NotInstalled
+        );
+    }
+    #[test]
+    fn toggle_result_message_reports_success_only_when_state_matches_request() {
+        assert!(toggle_result_message(true, ExtensionState::Enabled).contains("有効化しました"));
+        assert!(toggle_result_message(false, ExtensionState::Disabled).contains("無効化しました"));
+        assert!(
+            toggle_result_message(true, ExtensionState::Disabled)
+                .contains("有効化できませんでした")
+        );
+        assert!(
+            toggle_result_message(true, ExtensionState::Unknown).contains("有効化できませんでした")
+        );
+        assert!(
+            toggle_result_message(true, ExtensionState::NotInstalled)
+                .contains("見つかりませんでした")
+        );
+        assert!(
+            toggle_result_message(false, ExtensionState::Enabled)
+                .contains("無効化できませんでした")
+        );
+        assert!(
+            toggle_result_message(false, ExtensionState::Unknown)
+                .contains("無効化できませんでした")
+        );
+        assert!(
+            toggle_result_message(false, ExtensionState::NotInstalled)
+                .contains("見つかりませんでした")
         );
     }
 }

@@ -223,8 +223,10 @@ impl Explorer {
         let close_finder = self.preferences.read(cx).value.macos_close_finder_on_switch;
         let handoff = super::macos_finder_handoff(&request, close_finder);
         let location = Location::Folder(request.path);
-        let replace_pristine_home =
-            self.tabs.len() == 1 && matches!(self.tabs[0].read(cx).tab_location(), Location::Home);
+        let replace_pristine_home = self.tabs.len() == 1
+            && self.pristine_startup_home == Some(self.tabs[0].entity_id())
+            && self.tabs[0].read(cx).is_pristine_home();
+        self.pristine_startup_home = None;
 
         let tab = cx.new(|cx| FolderView::new(location, self.mode, self.icons.clone(), window, cx));
         tab.update(cx, |tab, cx| {
@@ -263,6 +265,7 @@ impl Explorer {
         self.watch_tab(&tab, window, cx);
         self.tab_motion
             .open(self.tabs.len(), tab.entity_id(), cx.reduce_motion());
+        self.pristine_startup_home = None;
         self.tabs.push(tab);
         self.settings_open = false;
         self.switch(self.tabs.len() - 1, window, cx);
@@ -1285,6 +1288,7 @@ mod tests {
         let window = test_window(cx);
         window
             .update(cx, |explorer, window, cx| {
+                explorer.pristine_startup_home = Some(explorer.tabs[0].entity_id());
                 assert_eq!(explorer.tabs.len(), 1);
                 assert!(matches!(
                     explorer.tabs[0].read(cx).tab_location(),
@@ -1295,7 +1299,9 @@ mod tests {
                         path: dir1.path().to_path_buf(),
                         selected_name: None,
                         from_finder_switch: false,
+                        handoff_token: None,
                         finder_window: None,
+                        handoff_created_at_ms: None,
                     },
                     window,
                     cx,
@@ -1310,12 +1316,59 @@ mod tests {
                         path: dir2.path().to_path_buf(),
                         selected_name: None,
                         from_finder_switch: false,
+                        handoff_token: None,
                         finder_window: None,
+                        handoff_created_at_ms: None,
                     },
                     window,
                     cx,
                 );
                 assert_eq!(explorer.tabs.len(), 2);
+                assert_eq!(explorer.active, 1);
+                assert_eq!(
+                    explorer.tabs[1].read(cx).tab_location(),
+                    &Location::Folder(dir2.path().to_path_buf())
+                );
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn open_external_request_preserves_operated_home_tab_history(cx: &mut gpui::TestAppContext) {
+        let dir1 = tempfile::tempdir().unwrap();
+        let dir2 = tempfile::tempdir().unwrap();
+        let window = test_window(cx);
+        window
+            .update(cx, |explorer, window, cx| {
+                explorer.pristine_startup_home = Some(explorer.tabs[0].entity_id());
+                // Navigate away from Home and return to Home so the tab has history.
+                explorer.tabs[0].update(cx, |tab, cx| {
+                    tab.navigate_to_location(
+                        Location::Folder(dir1.path().to_path_buf()),
+                        window,
+                        cx,
+                    );
+                    tab.navigate_to_location(Location::Home, window, cx);
+                });
+                assert_eq!(explorer.tabs.len(), 1);
+                assert!(!explorer.tabs[0].read(cx).is_pristine_home());
+                explorer.open_external_request(
+                    crate::url_launch::ExternalOpenRequest {
+                        path: dir2.path().to_path_buf(),
+                        selected_name: None,
+                        from_finder_switch: false,
+                        handoff_token: None,
+                        finder_window: None,
+                        handoff_created_at_ms: None,
+                    },
+                    window,
+                    cx,
+                );
+                assert_eq!(explorer.tabs.len(), 2);
+                assert!(matches!(
+                    explorer.tabs[0].read(cx).tab_location(),
+                    Location::Home
+                ));
                 assert_eq!(explorer.active, 1);
                 assert_eq!(
                     explorer.tabs[1].read(cx).tab_location(),
