@@ -2446,13 +2446,13 @@ fn pane_reveal_generation_advances_only_on_opening(cx: &mut gpui::TestAppContext
             v.open_display_settings(w, cx);
             v.open_display_settings(w, cx);
             v.set_gallery(true, cx);
-            v.request_pane(true, cx);
-            v.request_pane(true, cx);
+            v.request_pane(true, w, cx);
+            v.request_pane(true, w, cx);
             v.compact = true;
             v.select(0, cx);
             assert_eq!(v.pane_generation, 1);
-            v.request_pane(false, cx);
-            v.request_pane(true, cx);
+            v.request_pane(false, w, cx);
+            v.request_pane(true, w, cx);
             assert_eq!(v.pane_generation, 2);
         })
         .unwrap();
