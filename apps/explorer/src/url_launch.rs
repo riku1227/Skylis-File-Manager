@@ -49,28 +49,25 @@ pub fn parse_open_url(raw: &str) -> Result<ExternalOpenRequest, String> {
 
 /// Returns the sandboxed container `tmp` directory where `SkylisFinderSync.appex`
 /// writes `FileManager.default.temporaryDirectory` tickets.
-pub(crate) fn finder_sync_ticket_dir() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    Some(
-        PathBuf::from(home)
-            .join("Library")
-            .join("Containers")
-            .join(crate::macos_finder_integration::FINDER_SYNC_BUNDLE_ID)
-            .join("Data")
-            .join("tmp"),
-    )
+fn finder_sync_ticket_dir(home: &Path) -> PathBuf {
+    home.join("Library")
+        .join("Containers")
+        .join(crate::macos_finder_integration::FINDER_SYNC_BUNDLE_ID)
+        .join("Data")
+        .join("tmp")
 }
 
 /// Verifies and atomically consumes a single-use Finder Sync handoff ticket.
 /// Only requests backed by a valid, fresh ticket written by `SkylisFinderSync.appex`
 /// are allowed to trigger Finder tab closing (`from_finder_switch = true`).
 pub fn verify_and_consume_finder_ticket(mut request: ExternalOpenRequest) -> ExternalOpenRequest {
-    let Some(ticket_dir) = finder_sync_ticket_dir() else {
+    let Some(home) = std::env::var_os("HOME").filter(|home| !home.is_empty()) else {
         request.from_finder_switch = false;
         request.handoff_token = None;
         request.finder_window = None;
         return request;
     };
+    let ticket_dir = finder_sync_ticket_dir(Path::new(&home));
     verify_finder_ticket_in_dir(request, &ticket_dir, current_unix_ms())
 }
 
@@ -394,8 +391,11 @@ mod tests {
 
     #[test]
     fn resolves_finder_sync_container_tmp_directory() {
-        let dir = finder_sync_ticket_dir().unwrap();
-        assert!(dir.ends_with("Library/Containers/dev.skylis.file-manager.finder-sync/Data/tmp"));
+        let home = Path::new("/Users/test");
+        assert_eq!(
+            finder_sync_ticket_dir(home),
+            home.join("Library/Containers/dev.skylis.file-manager.finder-sync/Data/tmp")
+        );
     }
 
     #[test]
