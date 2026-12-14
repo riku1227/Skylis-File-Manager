@@ -1,14 +1,44 @@
-//! Explicit Explorer context-command handoff. There is no resident window watcher.
-//! Native source identity stays in a short-lived COM server; the UI holds only event handles.
+//! Explicit Explorer/Finder context-command handoff. There is no resident window watcher.
+//! Native source identity stays in a short-lived COM server (Windows) or path-verified AppleScript (macOS).
+#[cfg(any(target_os = "macos", test))]
+pub(crate) mod macos;
+
+#[cfg(target_os = "macos")]
+use std::{
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 pub const RETAINED_NOTICE: &str = "Skylisで開きました。元のExplorerを安全に特定できないか、複数のタブがあるため、そのまま残しています。";
 #[cfg(windows)]
 const UNCERTAIN_NOTICE: &str = "Skylisで開きました。元のExplorerが閉じたか確認できませんでした。終了要求の処理が続いている可能性があります。";
+#[cfg(target_os = "macos")]
+const MACOS_CLOSED_NOTICE: &str = "Skylisへ切り替え、元のFinderタブを閉じました。";
+#[cfg(target_os = "macos")]
+const MACOS_RETAINED_NOTICE: &str =
+    "Skylisで開きました。元のFinderタブを安全に特定できなかったため、そのまま残しています。";
+#[cfg(target_os = "macos")]
+const MACOS_PERMISSION_NOTICE: &str = "Skylisで開きました。元のFinderタブを閉じるには、システム設定の「オートメーション」でFinderの制御を許可してください。";
+#[cfg(target_os = "macos")]
+const MACOS_UNCERTAIN_NOTICE: &str =
+    "Skylisで開きました。元のFinderタブが閉じたか確認できませんでした。";
+
+#[cfg(target_os = "macos")]
+struct MacOsFinderHandoff {
+    target: PathBuf,
+    cancel: Arc<AtomicBool>,
+    capture_rx: async_channel::Receiver<macos::CaptureOutcome>,
+}
 
 pub struct PendingHandoff {
     started: bool,
     #[cfg(windows)]
     handle: Option<NativeHandle>,
+    #[cfg(target_os = "macos")]
+    macos_handoff: Option<MacOsFinderHandoff>,
 }
 
 #[cfg(windows)]
@@ -21,6 +51,15 @@ impl Drop for NativeHandle {
     fn drop(&mut self) {
         unsafe {
             skylis_handoff_cancel(self.0);
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for PendingHandoff {
+    fn drop(&mut self) {
+        if let Some(handoff) = &self.macos_handoff {
+            handoff.cancel.store(true, Ordering::Release);
         }
     }
 }
@@ -42,6 +81,32 @@ impl PendingHandoff {
         #[cfg(not(windows))]
         {
             None
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn for_macos_finder(target: PathBuf) -> Self {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (tx, capture_rx) = async_channel::bounded(1);
+        let fallback_tx = tx.clone();
+        let capture_target = target.clone();
+        let capture_cancel = cancel.clone();
+        let spawned = std::thread::Builder::new()
+            .name("finder-handoff-capture".into())
+            .spawn(move || {
+                let captured = macos::capture_finder_window(&capture_target, &capture_cancel);
+                let _ = tx.send_blocking(captured);
+            });
+        if spawned.is_err() {
+            let _ = fallback_tx.try_send(macos::CaptureOutcome::Retained);
+        }
+        Self {
+            started: false,
+            macos_handoff: Some(MacOsFinderHandoff {
+                target,
+                cancel,
+                capture_rx,
+            }),
         }
     }
 
@@ -79,7 +144,54 @@ impl PendingHandoff {
                 let _ = fallback.try_send(RETAINED_NOTICE.into());
             }
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "macos")]
+        if let Some(handoff) = self.macos_handoff.as_ref() {
+            let target = handoff.target.clone();
+            let cancel = handoff.cancel.clone();
+            let capture_rx = handoff.capture_rx.clone();
+            let fallback = sender.clone();
+            let spawned = std::thread::Builder::new()
+                .name("finder-handoff".into())
+                .spawn(move || {
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                    let captured = loop {
+                        if cancel.load(Ordering::Acquire) {
+                            break Err(macos::CloseOutcome::Retained);
+                        }
+                        match capture_rx.try_recv() {
+                            Ok(outcome) => {
+                                break macos::resolve_captured_window(outcome);
+                            }
+                            Err(async_channel::TryRecvError::Closed) => {
+                                break Err(macos::CloseOutcome::Retained);
+                            }
+                            Err(async_channel::TryRecvError::Empty) => {
+                                if std::time::Instant::now() >= deadline {
+                                    break Err(macos::CloseOutcome::Uncertain);
+                                }
+                                std::thread::sleep(std::time::Duration::from_millis(25));
+                            }
+                        }
+                    };
+                    let outcome = match captured {
+                        Ok(window_id) => {
+                            macos::close_finder_window_by_id(window_id, &target, &cancel)
+                        }
+                        Err(early) => early,
+                    };
+                    let notice = match outcome {
+                        macos::CloseOutcome::Closed => MACOS_CLOSED_NOTICE,
+                        macos::CloseOutcome::Retained => MACOS_RETAINED_NOTICE,
+                        macos::CloseOutcome::PermissionDenied => MACOS_PERMISSION_NOTICE,
+                        macos::CloseOutcome::Uncertain => MACOS_UNCERTAIN_NOTICE,
+                    };
+                    let _ = sender.send_blocking(notice.into());
+                });
+            if spawned.is_err() {
+                let _ = fallback.try_send(MACOS_RETAINED_NOTICE.into());
+            }
+        }
+        #[cfg(not(any(windows, target_os = "macos")))]
         {
             let _ = sender.try_send(RETAINED_NOTICE.into());
         }

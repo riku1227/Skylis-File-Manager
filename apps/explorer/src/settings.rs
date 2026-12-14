@@ -29,6 +29,10 @@ pub struct Preferences {
     pub permission_busy: bool,
     pub permission_message: Option<String>,
     permission_task: Option<Task<()>>,
+    pub macos_finder_extension_state: crate::macos_finder_integration::ExtensionState,
+    pub macos_finder_busy: bool,
+    pub macos_finder_message: Option<String>,
+    macos_finder_task: Option<Task<()>>,
     pub integration_error: Option<String>,
     #[cfg(windows)]
     integration_sender:
@@ -328,6 +332,10 @@ impl Preferences {
             permission_busy: false,
             permission_message: None,
             permission_task: None,
+            macos_finder_extension_state: crate::macos_finder_integration::ExtensionState::Unknown,
+            macos_finder_busy: false,
+            macos_finder_message: None,
+            macos_finder_task: None,
             integration_error,
             #[cfg(windows)]
             integration_sender,
@@ -406,6 +414,124 @@ impl Preferences {
             cx.notify();
         }
     }
+
+    pub fn refresh_macos_finder_extension(&mut self, cx: &mut Context<Self>) {
+        if self.macos_finder_busy {
+            return;
+        }
+        let (tx, rx) = async_channel::bounded(1);
+        match std::thread::Builder::new()
+            .name("macos-finder-query".into())
+            .spawn(move || {
+                let _ = tx.send_blocking(crate::macos_finder_integration::query_extension_state());
+            }) {
+            Err(error) => self.macos_finder_message = Some(error.to_string()),
+            Ok(_) => {
+                self.macos_finder_busy = true;
+                self.macos_finder_task = Some(cx.spawn(async move |this, cx| {
+                    let result = rx.recv().await;
+                    let _ = this.update(cx, |this, cx| {
+                        this.macos_finder_busy = false;
+                        match result {
+                            Ok(state) => this.macos_finder_extension_state = state,
+                            Err(error) => {
+                                this.macos_finder_extension_state =
+                                    crate::macos_finder_integration::ExtensionState::Unknown;
+                                this.macos_finder_message = Some(error.to_string());
+                            }
+                        }
+                        cx.notify();
+                    });
+                }));
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn set_macos_finder_extension(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.macos_finder_busy {
+            return;
+        }
+        let (tx, rx) = async_channel::bounded(1);
+        match std::thread::Builder::new()
+            .name("macos-finder-toggle".into())
+            .spawn(move || {
+                let _ = tx.send_blocking(crate::macos_finder_integration::set_extension_enabled(
+                    enabled,
+                ));
+            }) {
+            Err(error) => self.macos_finder_message = Some(error.to_string()),
+            Ok(_) => {
+                self.macos_finder_busy = true;
+                self.macos_finder_message = None;
+                self.macos_finder_task = Some(cx.spawn(async move |this, cx| {
+                    let result = rx.recv().await;
+                    let _ = this.update(cx, |this, cx| {
+                        this.macos_finder_busy = false;
+                        match result {
+                            Ok(Ok(state)) => {
+                                this.macos_finder_extension_state = state;
+                                this.macos_finder_message = Some(
+                                    crate::macos_finder_integration::toggle_result_message(
+                                        enabled, state,
+                                    )
+                                    .into(),
+                                );
+                            }
+                            Ok(Err(error)) => this.macos_finder_message = Some(error),
+                            Err(error) => this.macos_finder_message = Some(error.to_string()),
+                        }
+                        cx.notify();
+                    });
+                }));
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn open_macos_finder_settings(&mut self, automation: bool, cx: &mut Context<Self>) {
+        if self.macos_finder_busy {
+            return;
+        }
+        let (tx, rx) = async_channel::bounded(1);
+        match std::thread::Builder::new()
+            .name("macos-finder-settings".into())
+            .spawn(move || {
+                let res = if automation {
+                    crate::macos_finder_integration::open_automation_settings()
+                } else {
+                    crate::macos_finder_integration::open_login_items_settings()
+                };
+                let _ = tx.send_blocking(res);
+            }) {
+            Err(error) => self.macos_finder_message = Some(error.to_string()),
+            Ok(_) => {
+                self.macos_finder_busy = true;
+                self.macos_finder_message = None;
+                self.macos_finder_task = Some(cx.spawn(async move |this, cx| {
+                    let result = rx.recv().await;
+                    let _ = this.update(cx, |this, cx| {
+                        this.macos_finder_busy = false;
+                        this.macos_finder_message = Some(match result {
+                            Ok(Ok(message)) => message,
+                            Ok(Err(error)) => error,
+                            Err(error) => error.to_string(),
+                        });
+                        cx.notify();
+                    });
+                }));
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_macos_close_finder_on_switch(&mut self, cx: &mut Context<Self>) {
+        self.change(
+            |s| s.macos_close_finder_on_switch = !s.macos_close_finder_on_switch,
+            cx,
+        );
+    }
+
     pub fn set_show_hidden(&mut self, enabled: bool, cx: &mut Context<Self>) {
         self.change(|s| s.show_hidden = enabled, cx);
     }
