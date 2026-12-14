@@ -24,6 +24,7 @@ pub struct Settings {
     pub performance_overlay: bool,
     pub use_legacy_os_io: bool,
     pub macos_close_finder_on_switch: bool,
+    pub tab_bar_left_spacer: bool,
     pub pinned_folders: Vec<PathBuf>,
 }
 impl Default for Settings {
@@ -41,6 +42,7 @@ impl Default for Settings {
             performance_overlay: false,
             use_legacy_os_io: false,
             macos_close_finder_on_switch: true,
+            tab_bar_left_spacer: true,
             pinned_folders: Vec::new(),
         }
     }
@@ -83,6 +85,7 @@ impl Settings {
                 "macos_close_finder_on_switch" => {
                     settings.macos_close_finder_on_switch = boolean()?
                 }
+                "tab_bar_left_spacer" => settings.tab_bar_left_spacer = boolean()?,
                 // Version 1 files may contain the retired progress presentation options.
                 "file_transfer_engine" | "activity_display" => (),
                 "pin" => {
@@ -125,6 +128,10 @@ impl Settings {
             self.macos_close_finder_on_switch
         ));
         text.push_str(&format!("show_hidden={}\n", self.show_hidden));
+        text.push_str(&format!(
+            "tab_bar_left_spacer={}\n",
+            self.tab_bar_left_spacer
+        ));
         for path in &self.pinned_folders {
             text.push_str("pin=");
             for byte in path.to_string_lossy().as_bytes() {
@@ -239,6 +246,26 @@ mod tests {
         value.restore_tabs = false;
         assert_eq!(Settings::decode(&value.encode()).unwrap(), value);
         assert!(Settings::decode("version=1\nrestore_tabs=maybe\n").is_err());
+    }
+    #[test]
+    fn tab_bar_left_spacer_defaults_true_migrates_and_roundtrips() {
+        assert!(Settings::default().tab_bar_left_spacer);
+        let legacy = Settings::decode("version=1\nrestore_tabs=true\n").unwrap();
+        assert!(legacy.tab_bar_left_spacer);
+
+        for value in [true, false] {
+            let settings = Settings {
+                tab_bar_left_spacer: value,
+                ..Default::default()
+            };
+            let saved = settings.encode();
+            assert!(
+                saved.contains(&format!("tab_bar_left_spacer={value}\n")),
+                "{saved}"
+            );
+            assert_eq!(Settings::decode(&saved).unwrap(), settings);
+        }
+        assert!(Settings::decode("version=1\ntab_bar_left_spacer=maybe\n").is_err());
     }
     #[test]
     fn pins_round_trip_unicode_and_separators_without_injection() {

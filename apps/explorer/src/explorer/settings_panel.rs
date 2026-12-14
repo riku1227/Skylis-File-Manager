@@ -985,6 +985,68 @@ impl Explorer {
                     })),
             );
         }
+        if *category == SettingsCategory::Appearance {
+            let tab_bar_left_spacer = value.tab_bar_left_spacer;
+            body = body.child(
+                div()
+                    .id("preference-tab-bar-left-spacer")
+                    .debug_selector(|| "settings-row-tab-bar-left-spacer".into())
+                    .py(px(14.))
+                    .px(px(10.))
+                    .rounded(px(6.))
+                    .flex()
+                    .items_center()
+                    .gap(px(12.))
+                    .border_b_1()
+                    .border_color(t.c("border.subtle"))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(t.c("state.hover")))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .child("タブ左側にウィンドウ移動スペースを表示"),
+                            )
+                            .child(
+                                div()
+                                    .mt(px(6.))
+                                    .text_size(px(11.5))
+                                    .text_color(t.c("text.muted"))
+                                    .child("タブバーの左側にウィンドウをドラッグ移動できる余白を確保します"),
+                            )
+                            .child(
+                                div()
+                                    .mt(px(6.))
+                                    .text_size(px(11.))
+                                    .text_color(t.c("accent.fg"))
+                                    .child(if tab_bar_left_spacer {
+                                        "有効"
+                                    } else {
+                                        "無効"
+                                    }),
+                            ),
+                    )
+                    .child(motion::switch(
+                        "settings-switch-tab-bar-left-spacer",
+                        tab_bar_left_spacer,
+                        34.,
+                        t.c("surface.field"),
+                        t.c("button.primary.bg"),
+                        t.c("text.secondary"),
+                        t.c("text.on-accent"),
+                    ))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.preferences.update(cx, |p, cx| {
+                            p.change(|s| s.tab_bar_left_spacer = !s.tab_bar_left_spacer, cx);
+                        });
+                    })),
+            );
+        }
         div().id("settings-backdrop").absolute().inset_0().occlude()
             .flex().items_center().justify_center().px(px(16.)).py(px(24.))
             .child(div().absolute().inset_0().bg(t.c("surface.backdrop")).opacity(progress))

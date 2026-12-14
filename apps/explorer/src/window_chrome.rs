@@ -44,13 +44,10 @@ fn titlebar_action(click_count: usize, dragging: bool) -> TitlebarAction {
     }
 }
 
-pub(crate) fn drag_region() -> impl gpui::IntoElement {
-    let region = div()
-        .id("titlebar-drag")
-        .flex_1()
-        .min_w(px(32.))
-        .h_full()
-        .window_control_area(gpui::WindowControlArea::Drag);
+pub(crate) const TAB_BAR_LEFT_DRAG_SPACER_WIDTH: Pixels = px(40.);
+
+fn attach_titlebar_drag(region: gpui::Stateful<gpui::Div>) -> gpui::Stateful<gpui::Div> {
+    let region = region.window_control_area(gpui::WindowControlArea::Drag);
     #[cfg(target_os = "macos")]
     let region = region.on_mouse_down(MouseButton::Left, |event, window, cx| {
         match titlebar_action(event.click_count, cx.has_active_drag()) {
@@ -61,6 +58,21 @@ pub(crate) fn drag_region() -> impl gpui::IntoElement {
         }
     });
     region
+}
+
+pub(crate) fn drag_region() -> impl gpui::IntoElement {
+    attach_titlebar_drag(div().id("titlebar-drag").flex_1().min_w(px(32.)).h_full())
+}
+
+pub(crate) fn leading_drag_spacer() -> impl gpui::IntoElement {
+    attach_titlebar_drag(
+        div()
+            .id("titlebar-leading-drag-spacer")
+            .debug_selector(|| "titlebar-leading-drag-spacer".into())
+            .w(TAB_BAR_LEFT_DRAG_SPACER_WIDTH)
+            .flex_shrink_0()
+            .h_full(),
+    )
 }
 
 #[cfg(test)]

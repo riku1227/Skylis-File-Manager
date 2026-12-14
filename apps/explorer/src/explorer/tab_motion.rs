@@ -14,6 +14,7 @@ pub(super) struct TabStripMotion {
     slots: Vec<Slot>,
     pill: Option<ActivePill>,
     reveal: Option<EntityId>,
+    last_spacer_enabled: Option<bool>,
     hovered: Option<EntityId>,
     released_images: Vec<Arc<RenderImage>>,
     needs_icon_flush: bool,
@@ -89,6 +90,7 @@ impl TabStripMotion {
             slots: ids.into_iter().map(Slot::new).collect(),
             pill: None,
             reveal: None,
+            last_spacer_enabled: None,
             hovered: None,
             released_images: Vec::new(),
             needs_icon_flush: false,
@@ -464,6 +466,10 @@ impl Explorer {
             .iter()
             .map(|slot| slot.pitch(&snap))
             .sum::<Pixels>();
+        let spacer_enabled = self.preferences.read(cx).value.tab_bar_left_spacer;
+        if motion.last_spacer_enabled.replace(spacer_enabled) == Some(false) && spacer_enabled {
+            motion.reveal = active_id;
+        }
         if !cx.has_active_drag()
             && let Some(id) = motion.reveal.take()
             && self.tabs[self.active].entity_id() == id
