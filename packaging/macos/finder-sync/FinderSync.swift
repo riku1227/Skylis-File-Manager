@@ -1,4 +1,5 @@
 import Cocoa
+import Darwin
 import FinderSync
 import Security
 
@@ -139,11 +140,15 @@ final class FinderSync: FIFinderSync {
             return
         }
         lastPruneDate = now
+        Self.pruneStaleTickets(in: directory, now: now)
+    }
 
+    static func pruneStaleTickets(in directory: URL, now: Date) {
+        let keys: Set<URLResourceKey> = [.contentModificationDateKey, .isRegularFileKey, .isSymbolicLinkKey]
         let fm = FileManager.default
         guard let enumerator = fm.enumerator(
             at: directory,
-            includingPropertiesForKeys: [.contentModificationDateKey],
+            includingPropertiesForKeys: Array(keys),
             options: [.skipsSubdirectoryDescendants, .skipsHiddenFiles]
         ) else {
             return
@@ -156,14 +161,21 @@ final class FinderSync: FIFinderSync {
                 break
             }
             let name = url.lastPathComponent
-            guard name.hasPrefix(Self.ticketPrefix) else {
+            // Rust renames a claimed ticket to handoff-<token>.claimed-<pid>-<seq>.
+            guard name.range(
+                of: #"\Ahandoff-[0-9a-f]{32}\.(json|claimed-[0-9]+-[0-9]+)\z"#,
+                options: .regularExpression
+            ) != nil,
+                let values = try? url.resourceValues(forKeys: keys),
+                values.isRegularFile == true,
+                values.isSymbolicLink == false,
+                let modified = values.contentModificationDate,
+                modified < cutoff
+            else {
                 continue
             }
-            if let values = try? url.resourceValues(forKeys: [.contentModificationDateKey]),
-               let modified = values.contentModificationDate,
-               modified < cutoff {
-                try? fm.removeItem(at: url)
-            }
+            // Never recursively remove a directory, even if the entry changes after inspection.
+            _ = unlink(url.path)
         }
     }
 }
