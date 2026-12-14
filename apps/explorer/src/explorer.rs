@@ -672,6 +672,9 @@ impl Render for Explorer {
                     .h(px(38.))
                     .flex_shrink_0()
                     .pl(px(if cfg!(target_os = "macos") { 80. } else { 10. }))
+                    .when(self.preferences.read(cx).value.tab_bar_left_spacer, |d| {
+                        d.child(crate::window_chrome::leading_drag_spacer())
+                    })
                     .child(tabs.mt(px(6.)))
                     .child(
                         icon_button("new-tab", "icons/plus.svg", true, t)
@@ -1263,6 +1266,76 @@ mod tests {
                     .unwrap();
             }
         }
+    }
+
+    #[gpui::test]
+    fn tab_bar_left_spacer_can_be_toggled_in_appearance_settings(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let window = settings_key_window(cx);
+        let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.simulate_resize(gpui::size(px(1200.), px(700.)));
+        visual.update(|w, cx| w.draw(cx).clear(cx));
+
+        window
+            .read_with(cx, |p, cx| {
+                let e = p.explorer.read(cx);
+                assert!(e.preferences.read(cx).value.tab_bar_left_spacer);
+                assert!(e.settings_open);
+                assert_eq!(e.settings_category, 0);
+            })
+            .unwrap();
+        let spacer = visual
+            .debug_bounds("titlebar-leading-drag-spacer")
+            .expect("leading drag spacer should be shown by default");
+        let strip_before = visual.debug_bounds("tab-strip").unwrap();
+        assert_eq!(spacer.size.width, px(40.));
+        assert_eq!(spacer.size.height, px(38.));
+        assert_eq!(strip_before.left() - spacer.right(), px(4.));
+        // The new row follows the theme/density sections (and the test-only
+        // load-error banner) in the scrollable body, so scroll it into view:
+        // children are title, error banner, theme, density, then this row.
+        window
+            .update(cx, |probe, _, cx| {
+                probe.explorer.update(cx, |view, cx| {
+                    view.settings_scroll.scroll_to_item(4);
+                    cx.notify();
+                });
+            })
+            .unwrap();
+        visual.update(|w, cx| w.draw(cx).clear(cx));
+
+        click_setting(&mut visual, "settings-row-tab-bar-left-spacer");
+        window
+            .read_with(cx, |p, cx| {
+                let e = p.explorer.read(cx);
+                assert!(!e.preferences.read(cx).value.tab_bar_left_spacer);
+                assert!(e.settings_open);
+            })
+            .unwrap();
+        assert!(
+            visual
+                .debug_bounds("titlebar-leading-drag-spacer")
+                .is_none()
+        );
+        let strip_after_off = visual.debug_bounds("tab-strip").unwrap();
+        assert_eq!(strip_before.left() - strip_after_off.left(), px(44.));
+
+        click_setting(&mut visual, "settings-row-tab-bar-left-spacer");
+        window
+            .read_with(cx, |p, cx| {
+                let e = p.explorer.read(cx);
+                assert!(e.preferences.read(cx).value.tab_bar_left_spacer);
+                assert!(e.settings_open);
+            })
+            .unwrap();
+        let spacer = visual
+            .debug_bounds("titlebar-leading-drag-spacer")
+            .expect("leading drag spacer should be restored");
+        assert_eq!(spacer.size.width, px(40.));
+        assert_eq!(spacer.size.height, px(38.));
+        let strip_after_on = visual.debug_bounds("tab-strip").unwrap();
+        assert_eq!(strip_after_on.left(), strip_before.left());
+        assert_eq!(strip_after_on.left() - spacer.right(), px(4.));
     }
 
     #[gpui::test]
