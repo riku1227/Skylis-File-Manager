@@ -1598,6 +1598,45 @@ mod tests {
     }
 
     #[gpui::test]
+    fn enabling_spacer_keeps_the_last_active_tab_visible(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let window = settings_key_window(cx);
+        let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.simulate_resize(gpui::size(px(900.), px(600.)));
+        window
+            .update(&mut visual, |probe, w, cx| {
+                probe.explorer.update(cx, |view, cx| {
+                    view.close_settings(w, cx);
+                    view.preferences
+                        .update(cx, |p, cx| p.change(|s| s.tab_bar_left_spacer = false, cx));
+                    for _ in 0..5 {
+                        view.new_tab(&NewTab, w, cx);
+                    }
+                });
+            })
+            .unwrap();
+        visual.update(|w, cx| w.draw(cx).clear(cx));
+        window
+            .update(&mut visual, |probe, _, cx| {
+                let view = probe.explorer.read(cx);
+                assert!(view.tab_scroll.offset().x < px(0.));
+                view.preferences
+                    .clone()
+                    .update(cx, |p, cx| p.change(|s| s.tab_bar_left_spacer = true, cx));
+            })
+            .unwrap();
+        visual.update(|w, cx| w.draw(cx).clear(cx));
+        window
+            .read_with(&visual, |probe, cx| {
+                let view = probe.explorer.read(cx);
+                let scroll = &view.tab_scroll;
+                let active = scroll.bounds_for_item(view.active + 1).unwrap();
+                assert!(active.right() + scroll.offset().x <= scroll.bounds().right());
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
     fn opening_tabs_reveals_the_active_tab_in_a_scrollable_strip(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| cx.set_reduce_motion(true));
         let window = settings_key_window(cx);
