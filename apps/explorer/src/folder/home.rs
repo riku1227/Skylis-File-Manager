@@ -40,23 +40,27 @@ impl FolderView {
         self.notice = error;
         cx.notify();
     }
-    pub(super) fn recycle_bin_index(&self) -> Option<usize> {
-        (cfg!(windows)
+    pub(super) fn recycle_bin_visible(&self) -> bool {
+        cfg!(windows)
             && ("ゴミ箱".contains(&self.query)
-                || "recycle bin trash".contains(&self.query.to_lowercase())))
-        .then(|| self.home_places().len())
+                || "recycle bin trash".contains(&self.query.to_lowercase()))
     }
 
-    pub(super) fn home_places(&self) -> Vec<Place> {
+    pub(super) fn recycle_bin_index(&self) -> Option<usize> {
+        self.recycle_bin_visible().then(|| self.home_places().len())
+    }
+
+    pub(super) fn home_places(&self) -> Vec<&Place> {
         let query = self.query.to_lowercase();
-        let mut places: Vec<Place> = Vec::new();
+        let mut places: Vec<&Place> = Vec::new();
         for place in self
             .pinned
             .iter()
             .chain(self.drives.iter().map(|d| &d.place))
             .chain(self.favorites.iter())
             .filter(|place| {
-                place.label.to_lowercase().contains(&query)
+                query.is_empty()
+                    || place.label.to_lowercase().contains(&query)
                     || place.path.to_string_lossy().to_lowercase().contains(&query)
                     || (place.icon == platform::PlaceIcon::Home
                         && "ユーザーフォルダー".contains(&query))
@@ -66,7 +70,7 @@ impl FolderView {
                 .iter()
                 .any(|p| crate::settings_data::same_pin(&p.path, &place.path))
             {
-                places.push(place.clone());
+                places.push(place);
             }
         }
         places
@@ -79,10 +83,51 @@ impl FolderView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let places = self.home_places();
+        let recycle_bin = self.recycle_bin_visible();
         let focused = self.focus.is_focused(window);
         let available = window.viewport_size().width - SIDEBAR_WIDTH - px(64.);
         let columns = if available >= px(870.) { 3. } else { 2. };
         let width = (available - px(12.) * (columns - 1.)) / columns;
+        let card = |index: usize, drive: bool, cx: &Context<Self>| {
+            let selected = self.selected == Some(index);
+            div()
+                .id(("home-card", index))
+                .debug_selector(move || format!("home-card-{index}"))
+                .w(width)
+                .h(px(if drive { 92. } else { 72. }))
+                .flex()
+                .items_center()
+                .gap(px(14.))
+                .px(px(16.))
+                .rounded(px(10.))
+                .border_1()
+                .border_color(t.c(if selected && focused {
+                    "selection.border"
+                } else {
+                    "border.subtle"
+                }))
+                .bg(t.c(if selected && focused {
+                    "selection.bg"
+                } else if selected {
+                    "selection.inactive.bg"
+                } else {
+                    "surface.card"
+                }))
+                .when(!selected, |d| d.hover(|s| s.bg(t.c("state.hover"))))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, w, cx| {
+                        w.focus(&this.focus, cx);
+                        this.selected = Some(index);
+                        cx.notify();
+                    }),
+                )
+                .on_click(cx.listener(move |this, event: &ClickEvent, w, cx| {
+                    if event.click_count() == 2 {
+                        this.open_entry(index, w, cx);
+                    }
+                }))
+        };
         let mut page = div()
             .id("home-page")
             .size_full()
@@ -105,7 +150,6 @@ impl FolderView {
                     continue;
                 }
                 count += 1;
-                let selected = self.selected == Some(index);
                 let mut info = div()
                     .flex_1()
                     .min_w_0()
@@ -178,30 +222,7 @@ impl FolderView {
                     );
                 }
                 cards = cards.child(
-                    div()
-                        .id(("home-card", index))
-                        .debug_selector(move || format!("home-card-{index}"))
-                        .w(width)
-                        .h(px(if drive { 92. } else { 72. }))
-                        .flex()
-                        .items_center()
-                        .gap(px(14.))
-                        .px(px(16.))
-                        .rounded(px(10.))
-                        .border_1()
-                        .border_color(t.c(if selected && focused {
-                            "selection.border"
-                        } else {
-                            "border.subtle"
-                        }))
-                        .bg(t.c(if selected && focused {
-                            "selection.bg"
-                        } else if selected {
-                            "selection.inactive.bg"
-                        } else {
-                            "surface.card"
-                        }))
-                        .when(!selected, |d| d.hover(|s| s.bg(t.c("state.hover"))))
+                    card(index, drive, cx)
                         .child(self.navigation_icon(
                             &place.path,
                             (!pinned).then_some(place.icon),
@@ -213,54 +234,17 @@ impl FolderView {
                         .child(info)
                         .map(|d| {
                             Self::place_menu_target(d, Location::Folder(place.path.clone()), cx)
-                        })
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, w, cx| {
-                                w.focus(&this.focus, cx);
-                                this.selected = Some(index);
-                                cx.notify();
-                            }),
-                        )
-                        .on_click(cx.listener(move |this, event: &ClickEvent, w, cx| {
-                            if event.click_count() == 2 {
-                                this.open_entry(index, w, cx);
-                            }
-                        })),
+                        }),
                 );
             }
-            if section == 2
-                && let Some(index) = self.recycle_bin_index()
-            {
+            if section == 2 && recycle_bin {
                 count += 1;
-                let selected = self.selected == Some(index);
+                let index = places.len();
                 let image = self.icons.update(cx, |icons, cx| {
                     icons.get_recycle_bin((32. * window.scale_factor()).ceil() as u32, cx)
                 });
                 cards = cards.child(
-                    div()
-                        .id(("home-card", index))
-                        .w(width)
-                        .h(px(72.))
-                        .flex()
-                        .items_center()
-                        .gap(px(14.))
-                        .px(px(16.))
-                        .rounded(px(10.))
-                        .border_1()
-                        .border_color(t.c(if selected && focused {
-                            "selection.border"
-                        } else {
-                            "border.subtle"
-                        }))
-                        .bg(t.c(if selected && focused {
-                            "selection.bg"
-                        } else if selected {
-                            "selection.inactive.bg"
-                        } else {
-                            "surface.card"
-                        }))
-                        .when(!selected, |d| d.hover(|s| s.bg(t.c("state.hover"))))
+                    card(index, false, cx)
                         .child(
                             div()
                                 .size(px(32.))
@@ -285,20 +269,7 @@ impl FolderView {
                                         .text_color(t.c("text.muted"))
                                         .child("Windowsのゴミ箱を開く"),
                                 ),
-                        )
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, w, cx| {
-                                w.focus(&this.focus, cx);
-                                this.selected = Some(index);
-                                cx.notify();
-                            }),
-                        )
-                        .on_click(cx.listener(move |this, event: &ClickEvent, w, cx| {
-                            if event.click_count() == 2 {
-                                this.open_entry(index, w, cx);
-                            }
-                        })),
+                        ),
                 );
             }
             if count > 0 {
@@ -317,7 +288,7 @@ impl FolderView {
                 );
             }
         }
-        if places.is_empty() && self.recycle_bin_index().is_none() {
+        if places.is_empty() && !recycle_bin {
             page = page.child(empty_state(
                 "一致する場所はありません".into(),
                 t.c("text.muted"),

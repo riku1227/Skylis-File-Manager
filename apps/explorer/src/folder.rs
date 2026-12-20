@@ -636,11 +636,7 @@ impl FolderView {
             )
         };
 
-        let previous_drives = snapshot_data
-            .as_ref()
-            .map(|_| self.drives.clone())
-            .unwrap_or_default();
-
+        let mut previous_drives = Vec::new();
         if let Some((drives, space)) = snapshot_data {
             enum HomeSelection {
                 RecycleBin,
@@ -648,10 +644,11 @@ impl FolderView {
             }
             let preserved = if self.is_home() {
                 self.selected.and_then(|ix| {
-                    if Some(ix) == self.recycle_bin_index() {
+                    let places = self.home_places();
+                    if ix == places.len() && self.recycle_bin_visible() {
                         Some(HomeSelection::RecycleBin)
                     } else {
-                        self.home_places()
+                        places
                             .get(ix)
                             .map(|place| HomeSelection::Path(place.path.clone()))
                     }
@@ -659,7 +656,7 @@ impl FolderView {
             } else {
                 None
             };
-            self.drives = drives;
+            previous_drives = std::mem::replace(&mut self.drives, drives);
             self.drive_space = space;
             self.volume_snapshot_version = snapshot_version;
             if let Some(target) = preserved {
@@ -1207,15 +1204,15 @@ impl FolderView {
 
     fn open_entry(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         if self.is_home() {
-            if self.recycle_bin_index() == Some(ix) {
-                if let Err(error) = platform::open_recycle_bin() {
-                    self.notice = Some(format!("ゴミ箱を開けませんでした: {error}"));
-                    cx.notify();
-                }
-                return;
-            }
-            if let Some(place) = self.home_places().get(ix) {
+            let places = self.home_places();
+            if let Some(place) = places.get(ix) {
                 self.navigate_to(place.path.clone(), window, cx);
+            } else if ix == places.len()
+                && self.recycle_bin_visible()
+                && let Err(error) = platform::open_recycle_bin()
+            {
+                self.notice = Some(format!("ゴミ箱を開けませんでした: {error}"));
+                cx.notify();
             }
             return;
         }
@@ -1645,7 +1642,7 @@ impl FolderView {
     }
     fn item_count(&self) -> usize {
         if self.is_home() {
-            self.home_places().len() + usize::from(self.recycle_bin_index().is_some())
+            self.home_places().len() + usize::from(self.recycle_bin_visible())
         } else {
             self.visible.len()
         }
