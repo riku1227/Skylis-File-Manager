@@ -17,8 +17,7 @@ use std::{
 const DEBOUNCE: Duration = Duration::from_millis(200);
 const MAX_DELAY: Duration = Duration::from_secs(1);
 const CANCEL_CHECK: Duration = Duration::from_millis(250);
-const MAX_WATCHERS: usize = 32;
-static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+static WATCHERS: WorkerLimit = WorkerLimit::new(32);
 
 #[derive(Debug, Eq, PartialEq)]
 pub enum WatchEvent {
@@ -119,7 +118,9 @@ pub fn watch(
     if cancel.is_cancelled() {
         return Err("フォルダー監視は取り消されました".into());
     }
-    let slot = WatchSlot::acquire()?;
+    let slot = WATCHERS
+        .try_acquire()
+        .ok_or("自動更新の上限に達しました。このタブはF5で更新してください")?;
     let shared = Arc::new(Shared::default());
     let (guard, finished) = completion_pair();
     let (sender, receiver) = async_channel::bounded(1);
@@ -135,29 +136,27 @@ pub fn watch(
     Ok((WatchHandle { shared, finished }, receiver))
 }
 
-struct WatchSlot;
-impl WatchSlot {
-    fn acquire() -> Result<Self, String> {
-        let mut active = ACTIVE.load(Ordering::Acquire);
-        loop {
-            if active >= MAX_WATCHERS {
-                return Err("自動更新の上限に達しました。このタブはF5で更新してください".into());
-            }
-            match ACTIVE.compare_exchange_weak(
-                active,
-                active + 1,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => return Ok(Self),
-                Err(current) => active = current,
-            }
-        }
+/// Nonblocking admission shared by directory watches and snapshot refreshes.
+/// Each pool owns its own budget. Dropping a worker or failed spawn returns the slot.
+pub(crate) struct WorkerLimit(AtomicUsize);
+pub(crate) struct WorkerSlot<'a>(&'a AtomicUsize);
+
+impl WorkerLimit {
+    pub(crate) const fn new(limit: usize) -> Self {
+        Self(AtomicUsize::new(limit))
+    }
+
+    pub(crate) fn try_acquire(&self) -> Option<WorkerSlot<'_>> {
+        self.0
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
+            .ok()
+            .map(|_| WorkerSlot(&self.0))
     }
 }
-impl Drop for WatchSlot {
+
+impl Drop for WorkerSlot<'_> {
     fn drop(&mut self) {
-        ACTIVE.fetch_sub(1, Ordering::Release);
+        self.0.fetch_add(1, Ordering::Release);
     }
 }
 
@@ -380,6 +379,18 @@ fn send_error(error: String, shared: &Shared, cancel: &CancelToken, sender: &Sen
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn worker_limits_are_independent_and_return_slots_on_drop() {
+        let watches = WorkerLimit::new(1);
+        let refreshes = WorkerLimit::new(1);
+        let slot = watches.try_acquire().unwrap();
+        assert!(watches.try_acquire().is_none());
+        let _refresh = refreshes.try_acquire().unwrap();
+        drop(slot);
+        assert!(watches.try_acquire().is_some());
+        assert!(refreshes.try_acquire().is_none());
+    }
 
     #[test]
     fn debounce_waits_for_quiet_but_does_not_starve_during_continuous_writes() {

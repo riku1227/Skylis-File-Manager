@@ -1,15 +1,10 @@
 //! Refresh a visible directory from a complete worker snapshot, without dismantling the
 //! current view. Native notifications and in-flight snapshots share a navigation lifetime.
 use super::*;
-use crate::directory_watch::{self, WatchEvent, WatchHandle};
-use std::{
-    collections::HashSet,
-    sync::atomic::{AtomicUsize, Ordering},
-    time::Duration,
-};
+use crate::directory_watch::{self, WatchEvent, WatchHandle, WorkerLimit};
+use std::{collections::HashSet, time::Duration};
 
-static REFRESH_WORKERS: AtomicUsize = AtomicUsize::new(0);
-const MAX_REFRESH_WORKERS: usize = 4;
+static REFRESH_WORKERS: WorkerLimit = WorkerLimit::new(4);
 
 #[derive(Default)]
 pub(super) struct WatchState {
@@ -67,32 +62,6 @@ struct Snapshot {
     entries: Vec<Entry>,
     stats: ListingStats,
     sort: SortOrder,
-}
-
-struct RefreshSlot;
-impl RefreshSlot {
-    fn acquire() -> Option<Self> {
-        let mut active = REFRESH_WORKERS.load(Ordering::Acquire);
-        loop {
-            if active >= MAX_REFRESH_WORKERS {
-                return None;
-            }
-            match REFRESH_WORKERS.compare_exchange_weak(
-                active,
-                active + 1,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => return Some(Self),
-                Err(current) => active = current,
-            }
-        }
-    }
-}
-impl Drop for RefreshSlot {
-    fn drop(&mut self) {
-        REFRESH_WORKERS.fetch_sub(1, Ordering::Release);
-    }
 }
 
 impl FolderView {
@@ -214,7 +183,7 @@ impl FolderView {
         if !self.watch_state.dirty || self.watch_state.refresh_task.is_some() {
             return;
         }
-        let Some(slot) = RefreshSlot::acquire() else {
+        let Some(slot) = REFRESH_WORKERS.try_acquire() else {
             self.retry_directory_refresh(cx);
             return;
         };
