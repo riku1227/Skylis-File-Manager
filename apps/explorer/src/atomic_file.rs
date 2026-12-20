@@ -22,16 +22,20 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     if !parent.as_os_str().is_empty() {
         std::fs::create_dir_all(parent)?;
     }
-    let temporary = temp_path(path);
+    write_via(path, &temp_path(path), bytes)
+}
+
+fn write_via(path: &Path, temporary: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    // Only clean up a file we created. PIDs can be reused after a crash.
+    let mut file = std::fs::File::create_new(temporary)?;
     let write = (|| -> std::io::Result<()> {
-        let mut file = std::fs::File::create(&temporary)?;
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
-        replace_file(&temporary, path)
+        replace_file(temporary, path)
     })();
     if write.is_err() {
-        let _ = std::fs::remove_file(&temporary);
+        let _ = std::fs::remove_file(temporary);
     }
     write
 }
@@ -66,6 +70,21 @@ fn replace_file(from: &Path, to: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn existing_temporary_file_is_never_overwritten_or_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.conf");
+        let temporary = temp_path(&path);
+        std::fs::write(&temporary, b"other").unwrap();
+        std::fs::write(&path, b"previous").unwrap();
+        assert_eq!(
+            write_via(&path, &temporary, b"new").unwrap_err().kind(),
+            std::io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(std::fs::read(temporary).unwrap(), b"other");
+        assert_eq!(std::fs::read(path).unwrap(), b"previous");
+    }
 
     #[test]
     fn write_atomic_creates_replaces_and_leaves_no_temp_files() {
