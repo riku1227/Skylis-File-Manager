@@ -361,6 +361,76 @@ mod tests {
         })
         .unwrap();
     }
+    #[gpui::test]
+    fn search_hits_share_read_only_actions_without_duplicating_the_footer(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            context_menu::bind_keys(cx);
+            cx.bind_keys([gpui::KeyBinding::new(
+                "shift-f10",
+                ShowContextMenu,
+                Some("Explorer"),
+            )]);
+        });
+        let window = fixture(cx);
+        let path = window
+            .update(cx, |v, _, cx| {
+                let hit = hit(v);
+                v.descendants.hits.push(hit.clone());
+                cx.notify();
+                hit.path.clone()
+            })
+            .unwrap();
+        let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.update(|w, cx| w.draw(cx).clear(cx));
+        let row = visual.debug_bounds("descendant-0").unwrap().center();
+        visual.simulate_mouse_down(row, MouseButton::Right, gpui::Modifiers::none());
+        visual.simulate_mouse_up(row, MouseButton::Right, gpui::Modifiers::none());
+        window
+            .read_with(&visual, |v, _| {
+                assert!(v.context_menu.is_some());
+                let labels: Vec<_> = v
+                    .menu_commands()
+                    .into_iter()
+                    .map(|(label, _)| label)
+                    .collect();
+                assert_eq!(labels, ["開く", "親フォルダーで表示", "パスをコピー"]);
+                assert!(v.selected_paths().is_empty());
+            })
+            .unwrap();
+        visual.simulate_keystrokes("end enter");
+        assert_eq!(
+            cx.read_from_clipboard().unwrap().text().unwrap(),
+            format!("\"{}\"", path.display())
+        );
+        assert!(visual.debug_bounds("search-actions").is_some());
+
+        window
+            .update(cx, |v, _, cx| {
+                v.pane = true;
+                Arc::make_mut(&mut v.descendants.hits[0]).kind = EntryKind::Dir;
+                cx.notify();
+            })
+            .unwrap();
+        visual.update(|w, cx| w.draw(cx).clear(cx));
+        assert!(visual.debug_bounds("hit-copy-path").is_some());
+        assert!(visual.debug_bounds("search-actions").is_none());
+        visual.simulate_keystrokes("shift-f10");
+        window
+            .update(cx, |v, _, _| {
+                assert!(v.context_menu.is_some());
+                assert!(
+                    v.menu_commands()
+                        .iter()
+                        .any(|(label, _)| *label == "新しいタブで開く")
+                );
+                v.reset_name_search();
+                assert!(v.context_menu.is_none());
+            })
+            .unwrap();
+    }
+
     static DRAIN_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     #[test]
     fn drain_guard_clears_ready_key_on_drop() {
@@ -559,6 +629,9 @@ impl FolderView {
             self.descendants.open_pending = false;
         }
         if clear {
+            if self.search_menu_open() {
+                self.context_menu = None;
+            }
             self.descendants.hits.clear();
             self.descendants.selected = None;
             self.descendants.progress = Progress::default();
@@ -956,6 +1029,7 @@ impl FolderView {
         let Some(hit) = self.descendants.hits.get(index) else {
             return div().into_any_element();
         };
+        let target = hit.clone();
         let selected = self.descendants.selected == Some(index);
         let focused = self.focus.is_focused(window);
         let name_color = if selected && focused {
@@ -1028,10 +1102,15 @@ impl FolderView {
             )
             .on_mouse_down(
                 MouseButton::Right,
-                cx.listener(move |v, _, w, cx| {
+                cx.listener(move |v, event: &MouseDownEvent, w, cx| {
                     cx.stop_propagation();
-                    w.focus(&v.focus, cx);
-                    v.select_descendant(index, cx);
+                    if let Some(hit) = v.descendants.hits.get(index) {
+                        if !Arc::ptr_eq(hit, &target) {
+                            return;
+                        }
+                        v.select_descendant(index, cx);
+                        v.show_selection_menu(event.position, w, cx);
+                    }
                 }),
             )
             .on_click(cx.listener(move |v, e: &ClickEvent, w, cx| {
@@ -1049,48 +1128,14 @@ impl FolderView {
             .items_center()
             .gap(px(12.))
             .px(px(14.))
-            .py(px(6.))
+            .h(px(32.))
+            .flex_shrink_0()
             .text_size(px(11.))
             .text_color(t.c("text.muted"))
-            .when(self.descendants.selected.is_some(), |d| {
+            .when_some(self.descendant().filter(|_| !self.pane), |d, hit| {
                 d.child(
-                    div()
-                        .id("search-parent")
-                        .cursor_pointer()
-                        .text_color(t.c("accent.fg"))
-                        .child("親で表示")
-                        .on_click(cx.listener(|v, _, w, cx| v.reveal_descendant(w, cx))),
-                )
-                .child(
-                    div()
-                        .id("search-copy-path")
-                        .cursor_pointer()
-                        .text_color(t.c("accent.fg"))
-                        .child("パスをコピー")
-                        .on_click(cx.listener(|v, _, _, cx| {
-                            if let Some(h) = v.descendant() {
-                                v.copy_path_list(std::slice::from_ref(&h.path), cx);
-                            }
-                        })),
-                )
-                .when(
-                    self.descendant().is_some_and(|h| h.kind == EntryKind::Dir),
-                    |d| {
-                        d.child(
-                            div()
-                                .id("search-new-tab")
-                                .cursor_pointer()
-                                .text_color(t.c("accent.fg"))
-                                .child("新しいタブ")
-                                .on_click(cx.listener(|v, _, _, cx| {
-                                    if let Some(h) = v.descendant() {
-                                        cx.emit(FolderEvent::OpenInTab(Location::Folder(
-                                            h.path.clone(),
-                                        )));
-                                    }
-                                })),
-                        )
-                    },
+                    self.descendant_actions(hit.kind, t, cx)
+                        .debug_selector(|| "search-actions".into()),
                 )
             })
             .child(div().flex_1().min_w_0().truncate().child(format!(

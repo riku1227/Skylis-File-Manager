@@ -1,19 +1,25 @@
 mod item_presets;
 use super::name_operations::NewItem;
 use super::*;
+use explorer_core::name_search::Hit;
 use gpui::{KeyDownEvent, Point, anchored, deferred};
 use item_presets::{GAP, HoverTimer, ItemPresets, MenuLayout, PresetTarget};
 use std::rc::Rc;
+use std::sync::Arc;
+
+#[derive(Clone)]
+enum MenuTarget {
+    Background,
+    Entry(PathBuf),
+    Search(Arc<Hit>),
+    // Identify the mounted volume, even if another disk later takes its path.
+    Place(Location, Option<platform::VolumeId>),
+}
 
 #[derive(Clone)]
 pub(super) struct ContextMenu {
     position: Point<Pixels>,
-    item: Option<usize>,
-    target: Option<PathBuf>,
-    place: Option<Location>,
-    /// Volume mount ID captured when the place context menu opened so a medium swap
-    /// while the menu is open can never eject the newly mounted volume.
-    place_volume_id: Option<platform::VolumeId>,
+    target: MenuTarget,
     active: usize,
     presets: Option<ItemPresets>,
     hover: Option<Rc<HoverTimer>>,
@@ -30,12 +36,13 @@ impl ContextMenu {
         snapshot
     }
 }
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Command {
     Open,
     NewTab,
     NewWindow,
     Preview,
+    RevealParent,
     Copy,
     Cut,
     Paste,
@@ -87,24 +94,27 @@ pub(crate) fn bind_keys(cx: &mut App) {
 }
 
 impl FolderView {
+    fn menu_target(&self) -> Option<&MenuTarget> {
+        self.context_menu.as_ref().map(|menu| &menu.target)
+    }
+
+    pub(super) fn search_menu_open(&self) -> bool {
+        matches!(self.menu_target(), Some(MenuTarget::Search(_)))
+    }
+
     pub(super) fn place_context_menu_open(&self) -> bool {
-        self.context_menu
-            .as_ref()
-            .is_some_and(|menu| menu.place.is_some())
+        matches!(self.menu_target(), Some(MenuTarget::Place(..)))
     }
 
     pub(super) fn place_menu_volume_changed(&self) -> bool {
-        let Some(menu) = self.context_menu.as_ref() else {
-            return false;
-        };
-        let (Some(Location::Folder(path)), Some(expected_id)) = (&menu.place, menu.place_volume_id)
+        let Some(MenuTarget::Place(Location::Folder(path), Some(expected_id))) = self.menu_target()
         else {
             return false;
         };
         !self
             .drives
             .iter()
-            .any(|drive| drive.place.path == *path && drive.volume_id == Some(expected_id))
+            .any(|drive| drive.place.path == *path && drive.volume_id == Some(*expected_id))
     }
 
     pub(super) fn place_menu_target(
@@ -116,9 +126,6 @@ impl FolderView {
             MouseButton::Right,
             cx.listener(move |view, event: &MouseDownEvent, w, cx| {
                 cx.stop_propagation();
-                view.close_display_settings(cx);
-                view.close_search_filters(cx);
-                view.cancel_scroll_motion();
                 let place_volume_id = match &location {
                     Location::Folder(path) => view
                         .drives
@@ -127,18 +134,12 @@ impl FolderView {
                         .and_then(|drive| drive.volume_id),
                     _ => None,
                 };
-                view.context_menu = Some(ContextMenu {
-                    position: event.position,
-                    item: None,
-                    target: None,
-                    place: Some(location.clone()),
-                    place_volume_id,
-                    active: 0,
-                    presets: None,
-                    hover: None,
-                });
-                w.focus(&view.menu_focus, cx);
-                cx.notify();
+                view.show_menu(
+                    MenuTarget::Place(location.clone(), place_volume_id),
+                    event.position,
+                    w,
+                    cx,
+                );
             }),
         )
     }
@@ -175,7 +176,19 @@ impl FolderView {
         }
         cx.notify();
     }
-    pub(super) fn copy_path_list(&self, paths: &[PathBuf], cx: &mut Context<Self>) {
+    pub(super) fn copy_selected_paths(&mut self, cx: &mut Context<Self>) {
+        if self.path().is_none() {
+            return;
+        }
+        let paths = if let Some(hit) = self.descendant() {
+            vec![hit.path.clone()]
+        } else {
+            self.selected_paths()
+        };
+        self.copy_path_list(&paths, cx);
+    }
+
+    fn copy_path_list(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
         if !paths.is_empty() {
             cx.write_to_clipboard(ClipboardItem::new_string(
                 paths
@@ -184,6 +197,8 @@ impl FolderView {
                     .collect::<Vec<_>>()
                     .join("\r\n"),
             ));
+            self.notice = Some("パスをコピーしました".into());
+            cx.notify();
         }
     }
     pub(super) fn open_context_menu(
@@ -198,54 +213,69 @@ impl FolderView {
             return;
         }
         self.descendants.selected = None;
-        self.close_display_settings(cx);
-        self.cancel_scroll_motion();
-        window.focus(&self.menu_focus, cx);
         if let Some(ix) = item {
-            let path = self.entries[self.visible[ix]].path.clone();
-            if !self.multi_selection.contains(&path) {
+            let Some(&index) = self.visible.get(ix) else {
+                return;
+            };
+            let path = &self.entries[index].path;
+            if !self.multi_selection.contains(path) {
                 self.multi_selection.clear();
-                self.multi_selection.insert(path);
+                self.multi_selection.insert(path.clone());
             }
         } else {
             self.multi_selection.clear();
         }
         self.selected = item;
-        self.context_menu = Some(ContextMenu {
-            position: event.position,
-            target: item.map(|ix| self.entries[self.visible[ix]].path.clone()),
-            item,
-            place: None,
-            place_volume_id: None,
-            active: 0,
-            presets: None,
-            hover: None,
-        });
+        self.show_selection_menu(event.position, window, cx);
         if event.modifiers.shift && cfg!(windows) && self.path().is_some() {
             self.execute_menu(Command::Shell, window, cx);
         }
-        cx.notify();
     }
+
     pub(super) fn keyboard_context_menu(
         &mut self,
         _: &ShowContextMenu,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.descendants.selected.is_some() {
-            return;
-        }
         self.close_display_settings(cx);
         if self.input_focused(window, cx) || self.is_home() {
             return;
         }
+        self.show_selection_menu(self.menu_anchor(), window, cx);
+    }
+
+    pub(super) fn show_selection_menu(
+        &mut self,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let target = if let Some(hit) = self.descendant() {
+            MenuTarget::Search(hit.clone())
+        } else if self.descendants.selected.is_some() {
+            return;
+        } else if let Some(entry) = self.selected_entry() {
+            MenuTarget::Entry(entry.path.clone())
+        } else {
+            MenuTarget::Background
+        };
+        self.show_menu(target, position, window, cx);
+    }
+
+    fn show_menu(
+        &mut self,
+        target: MenuTarget,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_display_settings(cx);
+        self.close_search_filters(cx);
         self.cancel_scroll_motion();
         self.context_menu = Some(ContextMenu {
-            position: self.menu_anchor(),
-            target: self.selected_entry().map(|e| e.path.clone()),
-            item: self.selected,
-            place: None,
-            place_volume_id: None,
+            position,
+            target,
             active: 0,
             presets: None,
             hover: None,
@@ -253,10 +283,11 @@ impl FolderView {
         window.focus(&self.menu_focus, cx);
         cx.notify();
     }
+
     fn menu_anchor(&self) -> Point<Pixels> {
         let handle = self.scroll.0.borrow();
         let bounds = handle.base_handle.bounds();
-        let height = if self.gallery {
+        let height = if self.list_gallery() {
             if self.compact { 156. } else { 172. }
         } else if self.compact {
             24.
@@ -266,6 +297,11 @@ impl FolderView {
         let row = self
             .selected
             .and_then(|i| self.entry_rows.get(i).copied())
+            .or_else(|| {
+                self.descendants
+                    .selected
+                    .map(|i| self.display_rows.len() + i)
+            })
             .unwrap_or(0);
         let y = (px((row + 1) as f32 * height) + handle.base_handle.offset().y)
             .clamp(px(8.), bounds.size.height.max(px(8.)));
@@ -284,15 +320,52 @@ impl FolderView {
 
     #[cfg(windows)]
     fn settings_drive_root(&self) -> Option<&Path> {
-        let path = self.context_menu.as_ref()?.place.as_ref()?.path()?;
+        let MenuTarget::Place(location, _) = self.menu_target()? else {
+            return None;
+        };
+        let path = location.path()?;
         (path.parent().is_none()
             && crate::cloud_drive::drive_letter(path).is_some()
             && self.drives.iter().any(|d| d.place.path == path))
         .then_some(path)
     }
 
+    pub(super) fn search_commands(
+        kind: EntryKind,
+    ) -> impl Iterator<Item = (&'static str, Command)> {
+        [
+            ("開く", Command::Open),
+            ("新しいタブで開く", Command::NewTab),
+            ("親フォルダーで表示", Command::RevealParent),
+            ("パスをコピー", Command::CopyPath),
+        ]
+        .into_iter()
+        .filter(move |(_, action)| kind == EntryKind::Dir || !matches!(action, Command::NewTab))
+    }
+
+    pub(super) fn run_search_command(
+        &mut self,
+        command: Command,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(hit) = self.descendant() else { return };
+        match command {
+            Command::Open => self.open_descendant(w, cx),
+            Command::NewTab if hit.kind == EntryKind::Dir => {
+                cx.emit(FolderEvent::OpenInTab(Location::Folder(hit.path.clone())))
+            }
+            Command::RevealParent => self.reveal_descendant(w, cx),
+            Command::CopyPath => self.copy_selected_paths(cx),
+            _ => (),
+        }
+    }
+
     pub(super) fn menu_commands(&self) -> Vec<(&'static str, Command)> {
-        if self.place_context_menu_open() {
+        if let Some(MenuTarget::Search(hit)) = self.menu_target() {
+            return Self::search_commands(hit.kind).collect();
+        }
+        if let Some(MenuTarget::Place(location, id)) = self.menu_target() {
             let mut commands = vec![
                 ("新しいタブで開く", Command::NewTab),
                 ("新しいウィンドウで開く", Command::NewWindow),
@@ -301,17 +374,13 @@ impl FolderView {
             if self.settings_drive_root().is_some() {
                 commands.push(("ドライブ設定…", Command::DriveSettings));
             }
-            if self.context_menu.as_ref().is_some_and(|menu| {
-                menu.place
-                    .as_ref()
-                    .is_some_and(|location| self.is_ejectable_place(location, menu.place_volume_id))
-            }) {
+            if self.is_ejectable_place(location, *id) {
                 commands.push(("取り出し", Command::Eject));
             }
             return commands;
         }
         let mut commands = Vec::new();
-        let item = self.context_menu.as_ref().is_some_and(|m| m.item.is_some());
+        let item = matches!(self.menu_target(), Some(MenuTarget::Entry(_)));
         let single = item && self.multi_selection.len() <= 1;
         let directory = single && self.selected_entry().is_some_and(Entry::is_dir_like);
         if self.is_archive() {
@@ -368,12 +437,10 @@ impl FolderView {
             commands.push(("圧縮…", Command::Compress));
         }
         if directory || !item {
-            let path = self
-                .context_menu
-                .as_ref()
-                .and_then(|m| m.target.as_deref())
-                .or(self.path());
-            let pinned = path.is_some_and(|p| self.is_pinned(p));
+            let pinned = match self.menu_target() {
+                Some(MenuTarget::Entry(path)) => self.is_pinned(path),
+                _ => self.path().is_some_and(|path| self.is_pinned(path)),
+            };
             commands.push((
                 if pinned {
                     "ピン留めを外す"
@@ -403,11 +470,20 @@ impl FolderView {
         commands
     }
     fn execute_menu(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some((location, expected_id)) = self
-            .context_menu
-            .as_ref()
-            .and_then(|menu| menu.place.clone().map(|loc| (loc, menu.place_volume_id)))
-        {
+        if let Some(MenuTarget::Search(hit)) = self.menu_target() {
+            let current = self
+                .descendant()
+                .is_some_and(|selected| Arc::ptr_eq(selected, hit));
+            self.context_menu = None;
+            window.focus(&self.focus, cx);
+            if current {
+                self.run_search_command(command, window, cx);
+            }
+            cx.notify();
+            return;
+        }
+        if let Some(MenuTarget::Place(location, expected_id)) = self.menu_target() {
+            let (location, expected_id) = (location.clone(), *expected_id);
             if matches!(command, Command::Eject) {
                 if !self.is_ejectable_place(&location, expected_id) {
                     self.context_menu = None;
@@ -450,19 +526,13 @@ impl FolderView {
             cx.notify();
             return;
         }
-        if self.descendants.selected.is_some() {
-            return;
-        }
-        // A stale or directly dispatched command cannot treat virtual members as disk paths.
-        if self.is_archive()
-            && !matches!(
-                command,
-                Command::Open
-                    | Command::Extract
-                    | Command::ExtractAll
-                    | Command::OpenExternal
-                    | Command::Refresh
-            )
+        // Recheck the live menu so a stale row cannot dispatch an action for a
+        // different scope (especially "extract all" on selected members).
+        if self.descendants.selected.is_some()
+            || !self
+                .menu_commands()
+                .iter()
+                .any(|(_, available)| *available == command)
         {
             return;
         }
@@ -470,17 +540,20 @@ impl FolderView {
             return;
         };
         window.focus(&self.focus, cx);
-        let path = menu
-            .target
-            .clone()
-            .or_else(|| self.path().map(Path::to_path_buf));
+        let item = matches!(menu.target, MenuTarget::Entry(_));
+        let path = match menu.target {
+            MenuTarget::Entry(path) if self.selected_entry().is_some_and(|e| e.path == path) => {
+                Some(path)
+            }
+            MenuTarget::Background => self.path().map(Path::to_path_buf),
+            _ => {
+                cx.notify();
+                return;
+            }
+        };
         match command {
             Command::Open => {
-                if let Some(ix) = menu.target.as_ref().and_then(|path| {
-                    self.visible
-                        .iter()
-                        .position(|&i| &self.entries[i].path == path)
-                }) {
+                if let Some(ix) = self.selected {
                     self.open_entry(ix, window, cx);
                 }
             }
@@ -489,7 +562,7 @@ impl FolderView {
                     cx.emit(FolderEvent::OpenInTab(Location::Folder(path)));
                 }
             }
-            Command::NewWindow => (),
+            Command::NewWindow | Command::RevealParent => (),
             Command::Preview => self.toggle_preview(&QuickPreview, window, cx),
             Command::Copy => self.copy_files(&CopyFiles, window, cx),
             Command::Cut => self.cut_files(&CutFiles, window, cx),
@@ -541,12 +614,11 @@ impl FolderView {
                 }
             }
             Command::CopyPath => {
-                let paths = if menu.item.is_some() {
-                    self.selected_paths()
-                } else {
-                    path.into_iter().collect()
-                };
-                self.copy_path_list(&paths, cx);
+                if item {
+                    self.copy_selected_paths(cx);
+                } else if let Some(path) = path {
+                    self.copy_path_list(&[path], cx);
+                }
             }
             Command::Refresh => self.refresh(&Refresh, window, cx),
             Command::Eject => (),
@@ -556,7 +628,7 @@ impl FolderView {
                 let Some(path) = path else {
                     return;
                 };
-                let request = if menu.item.is_some() {
+                let request = if item {
                     crate::native_shell::show_context_menu(
                         self.selected_paths(),
                         window,
@@ -764,7 +836,8 @@ impl FolderView {
             .when(stacked, |d| d.flex_col())
             .when(layout.left, |d| d.flex_row_reverse())
             .when(
-                live && (menu.place.is_some() || last_split.is_some()),
+                live && (matches!(menu.target, MenuTarget::Place(..) | MenuTarget::Search(_))
+                    || last_split.is_some()),
                 |d| d.key_context("ExplorerContextMenu"),
             )
             .when(live, |d| d.track_focus(&self.menu_focus))
@@ -830,6 +903,7 @@ impl Command {
             Self::Open
             | Self::NewTab
             | Self::NewWindow
+            | Self::RevealParent
             | Self::Preview
             | Self::Extract
             | Self::ExtractAll
@@ -1368,8 +1442,7 @@ mod tests {
                     assert_eq!(
                         labels,
                         ["新しいタブで開く", "新しいウィンドウで開く", "取り出し"],
-                        "selector={selector}, menu_place={:?}",
-                        view.context_menu.as_ref().and_then(|m| m.place.as_ref())
+                        "selector={selector}"
                     );
                 })
                 .unwrap();
@@ -1525,6 +1598,7 @@ mod tests {
                     Command::NewText,
                     Command::Cut,
                     Command::Copy,
+                    Command::ExtractAll,
                 ] {
                     view.execute_menu(command, w, cx);
                     assert!(

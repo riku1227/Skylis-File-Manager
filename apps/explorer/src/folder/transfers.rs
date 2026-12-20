@@ -447,6 +447,12 @@ impl FolderView {
         if self.descendants.selected.is_some() {
             return Vec::new();
         }
+        if self.multi_selection.len() == 1
+            && let Some(entry) = self.selected_entry()
+            && self.multi_selection.contains(&entry.path)
+        {
+            return vec![entry.path.clone()];
+        }
         self.visible
             .iter()
             .map(|&index| &self.entries[index].path)

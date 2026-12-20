@@ -27,7 +27,7 @@ impl MenuLayout {
     ) -> Self {
         let mut position = menu.position;
         let width = viewport.width;
-        let main = if menu.place.is_some() {
+        let main = if matches!(menu.target, super::MenuTarget::Place(..)) {
             px(160.)
         } else {
             MAIN.min(width)
@@ -143,7 +143,7 @@ impl FolderView {
         let Some(menu) = &mut self.context_menu else {
             return;
         };
-        if menu.item.is_some() || menu.place.is_some() {
+        if !matches!(menu.target, super::MenuTarget::Background) {
             return;
         }
         menu.hover = None;

@@ -1652,7 +1652,8 @@ impl FolderView {
             return true;
         }
         self.display_settings.open
-            || (self.place_context_menu_open() && self.menu_focus.is_focused(window))
+            || ((self.place_context_menu_open() || self.search_menu_open())
+                && self.menu_focus.is_focused(window))
             || self.name_editor.is_some()
             || self.archive_dialog.is_some()
             || self.inspector_mounted_focused(window, cx)
@@ -2587,13 +2588,8 @@ impl Render for FolderView {
                 }
             }))
             .on_action(cx.listener(|this, _: &CopySelectedPaths, w, cx| {
-                if !this.input_focused(w, cx) && this.path().is_some() {
-                    if let Some(hit) = this.descendant() {
-                        this.copy_path_list(std::slice::from_ref(&hit.path), cx);
-                        return;
-                    }
-                    let paths = this.selected_paths();
-                    this.copy_path_list(&paths, cx);
+                if !this.input_focused(w, cx) {
+                    this.copy_selected_paths(cx);
                 }
             }))
             .on_action(cx.listener(Self::cut_files))

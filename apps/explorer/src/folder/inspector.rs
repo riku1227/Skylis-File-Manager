@@ -406,36 +406,6 @@ impl FolderView {
         )
     }
 
-    fn inspector_path_button(
-        &self,
-        id: &'static str,
-        path: Option<PathBuf>,
-        t: Theme,
-        cx: &mut Context<Self>,
-    ) -> gpui::Stateful<gpui::Div> {
-        self.inspector_dock_button(
-            id,
-            "icons/link.svg",
-            "フルパスをコピー（Ctrl+Shift+C）",
-            DockTone::Neutral,
-            t,
-            cx,
-            move |this, _, cx| {
-                if let Some(path) = &path {
-                    this.copy_path_list(std::slice::from_ref(path), cx);
-                } else {
-                    let paths = this.selected_paths();
-                    if paths.is_empty() {
-                        return;
-                    }
-                    this.copy_path_list(&paths, cx);
-                }
-                this.notice = Some("パスをコピーしました".into());
-                cx.notify();
-            },
-        )
-    }
-
     /// Only single selections get item-specific commands. Archive members
     /// share their own read-only actions and never reach filesystem commands.
     fn inspector_selection_dock(
@@ -560,11 +530,14 @@ impl FolderView {
                 move |this, w, cx| this.prompt_transfer_destination(kind, w, cx),
             ));
         }
-        dock = dock.child(self.inspector_path_button(
+        dock = dock.child(self.inspector_dock_button(
             "copy-path",
-            single.map(|e| e.path.clone()),
+            "icons/link.svg",
+            "フルパスをコピー（Ctrl+Shift+C）",
+            DockTone::Neutral,
             t,
             cx,
+            |this, _, cx| this.copy_selected_paths(cx),
         ));
         if single.is_none() {
             dock = dock.child(self.inspector_dock_button(
@@ -980,32 +953,54 @@ impl FolderView {
             .child(place)
             .into_any_element();
 
-        let mut dock = self.inspector_dock_container(t);
-        dock = dock.child(self.inspector_dock_button(
-            "hit-open",
-            "icons/open.svg",
-            "開く（Enter）",
-            DockTone::Primary,
-            t,
-            cx,
-            move |this, w, cx| this.open_descendant(w, cx),
-        ));
-        if hit.kind == EntryKind::Dir {
-            dock = dock.child(self.inspector_tab_button("hit-tab", &hit.path, t, cx));
-        }
-        dock = dock
-            .child(self.inspector_dock_divider(t))
-            .child(self.inspector_dock_button(
-                "hit-parent",
-                "icons/folder-outline.svg",
-                "親フォルダーで表示",
-                DockTone::Neutral,
+        let dock = self
+            .inspector_dock_container(t)
+            .child(self.descendant_actions(hit.kind, t, cx));
+        self.inspector_shell("詳細".into(), t, cx, content, Some(dock.into_any_element()))
+    }
+
+    pub(super) fn descendant_actions(
+        &self,
+        kind: EntryKind,
+        t: Theme,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        use context_menu::Command;
+        let mut actions = div().flex().items_center().gap(px(2.)).flex_shrink_0();
+        for (label, command) in Self::search_commands(kind) {
+            let (id, icon, tip, tone) = match command {
+                Command::Open => (
+                    "hit-open",
+                    "icons/open.svg",
+                    "開く（Enter）",
+                    DockTone::Primary,
+                ),
+                Command::NewTab => ("hit-tab", "icons/plus.svg", label, DockTone::Neutral),
+                Command::RevealParent => (
+                    "hit-parent",
+                    "icons/folder-outline.svg",
+                    label,
+                    DockTone::Neutral,
+                ),
+                Command::CopyPath => (
+                    "hit-copy-path",
+                    "icons/link.svg",
+                    "パスをコピー（Ctrl+Shift+C）",
+                    DockTone::Neutral,
+                ),
+                _ => continue,
+            };
+            actions = actions.child(self.inspector_dock_button(
+                id,
+                icon,
+                tip,
+                tone,
                 t,
                 cx,
-                move |this, w, cx| this.reveal_descendant(w, cx),
-            ))
-            .child(self.inspector_path_button("hit-copy-path", Some(hit.path.clone()), t, cx));
-        self.inspector_shell("詳細".into(), t, cx, content, Some(dock.into_any_element()))
+                move |this, w, cx| this.run_search_command(command, w, cx),
+            ));
+        }
+        actions
     }
 
     pub(super) fn render_inspector(

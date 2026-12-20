@@ -76,6 +76,8 @@ To create an archive, right-click the selected files or folders and choose **Com
 ### 🔎 Quick navigation and search
 Click the breadcrumb to type a path, type in the list to jump to a name, or press <kbd>Ctrl</kbd>+<kbd>F</kbd> to filter by name. The Home screen shows drive usage, common folders and your pinned places.
 
+Right-click a result from a subfolder or press <kbd>Shift</kbd>+<kbd>F10</kbd> to open it or copy its path. Choose **Show in parent folder** (親フォルダーで表示) to rename or delete it there.
+
 </td>
 <td valign="top">
 
