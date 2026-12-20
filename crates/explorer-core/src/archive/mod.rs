@@ -150,25 +150,7 @@ pub fn extract(
     {
         return Err("圧縮ファイルが変更されました。更新してから展開してください".into());
     }
-    let selected: Vec<String> = selected_prefixes
-        .iter()
-        .map(|s| paths::normalize(s))
-        .collect::<Result<_, _>>()?;
-    for prefix in &selected {
-        if !current
-            .entries
-            .iter()
-            .any(|e| selected_path(&e.path, std::slice::from_ref(prefix)))
-        {
-            return Err(format!("圧縮ファイル内の項目が見つかりません: {prefix}"));
-        }
-    }
-    let total = current
-        .entries
-        .iter()
-        .filter(|e| selected_path(&e.path, &selected))
-        .map(|e| e.size)
-        .sum();
+    let (selected, total) = select_entries(&current.entries, selected_prefixes, cancel)?;
     paths::check_free_space(destination_parent, total)?;
     let zone = paths::read_zone(&current.source)?;
     let stage = paths::Staging::directory(destination_parent)?;
@@ -251,14 +233,50 @@ pub fn create(
     Ok(destination.to_path_buf())
 }
 
-fn selected_path(path: &str, prefixes: &[String]) -> bool {
-    prefixes.is_empty()
-        || prefixes.iter().any(|p| {
-            path == p
-                || path
-                    .strip_prefix(p)
-                    .is_some_and(|rest| rest.starts_with('/'))
-        })
+/// Resolve the selection once in archive order for extraction and zone marking.
+/// Check each entry's ancestors so implicit directories and overlapping requests
+/// are all accounted for without scanning the archive for every requested path.
+fn select_entries(
+    entries: &[ArchiveEntry],
+    prefixes: &[String],
+    cancel: &CancelToken,
+) -> Result<(Vec<bool>, u64), String> {
+    let mut normalized = Vec::with_capacity(prefixes.len());
+    for prefix in prefixes {
+        check_cancel(cancel)?;
+        normalized.push(paths::normalize(prefix)?);
+    }
+    let mut found: HashMap<_, _> = normalized.iter().map(|p| (p.as_str(), false)).collect();
+    let mut selected = Vec::with_capacity(entries.len());
+    let mut total = 0;
+    for entry in entries {
+        check_cancel(cancel)?;
+        let mut include = found.is_empty();
+        if !include {
+            let mut path = entry.path.as_str();
+            loop {
+                if let Some(matched) = found.get_mut(path) {
+                    *matched = true;
+                    include = true;
+                }
+                let Some((parent, _)) = path.rsplit_once('/') else {
+                    break;
+                };
+                path = parent;
+            }
+        }
+        selected.push(include);
+        if include {
+            total += entry.size;
+        }
+    }
+    for prefix in &normalized {
+        check_cancel(cancel)?;
+        if !found[prefix.as_str()] {
+            return Err(format!("圧縮ファイル内の項目が見つかりません: {prefix}"));
+        }
+    }
+    Ok((selected, total))
 }
 
 fn validate_entries(entries: &[ArchiveEntry]) -> Result<(), String> {

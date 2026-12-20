@@ -214,7 +214,7 @@ pub(super) fn inspect<R: Read + Seek>(
 pub(super) fn extract<R: Read + Seek>(
     reader: R,
     index: &ArchiveIndex,
-    selected: &[String],
+    selected: &[bool],
     destination: &Path,
     work: &mut Work<'_>,
 ) -> Result<(), String> {
@@ -224,7 +224,7 @@ pub(super) fn extract<R: Read + Seek>(
     }
     for (number, entry) in index.entries.iter().enumerate() {
         check_cancel(work.cancel)?;
-        if !selected_path(&entry.path, selected) {
+        if !selected[number] {
             continue;
         }
         work.state.current_name.clone_from(&entry.path);

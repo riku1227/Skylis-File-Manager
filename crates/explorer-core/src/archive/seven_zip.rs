@@ -151,7 +151,7 @@ pub(super) fn inspect<R: Read + Seek>(
 pub(super) fn extract<R: Read + Seek>(
     reader: R,
     index: &ArchiveIndex,
-    selected: &[String],
+    selected: &[bool],
     destination: &Path,
     work: &mut Work<'_>,
 ) -> Result<(), String> {
@@ -176,8 +176,7 @@ pub(super) fn extract<R: Read + Seek>(
                 }
                 seen[position] = true;
                 work.state.current_name.clone_from(&entry.path);
-                let selected = selected_path(&entry.path, selected);
-                if selected {
+                if selected[position] {
                     if let Some(mut output) =
                         paths::prepare_output(destination, entry, &mut work.directories)?
                     {

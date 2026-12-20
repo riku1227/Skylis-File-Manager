@@ -380,7 +380,7 @@ pub(super) fn read_zone(path: &Path) -> Result<Option<Vec<u8>>, String> {
 pub(super) fn apply_zone(
     root: &Path,
     entries: &[ArchiveEntry],
-    selected: &[String],
+    selected: &[bool],
     zone: Option<&[u8]>,
     cancel: &CancelToken,
 ) -> Result<(), String> {
@@ -390,11 +390,11 @@ pub(super) fn apply_zone(
     #[cfg(windows)]
     {
         let mut verified = false;
-        for entry in entries
-            .iter()
-            .filter(|e| !e.is_dir && selected_path(&e.path, selected))
-        {
+        for (position, entry) in entries.iter().enumerate() {
             check_cancel(cancel)?;
+            if entry.is_dir || !selected[position] {
+                continue;
+            }
             let path = root.join(normalize(&entry.path)?);
             if !verified {
                 let file = open_regular(&path)?;

@@ -43,6 +43,14 @@ fn zip_and_sevenz_roundtrip_preserves_unicode_empty_directories_and_binary_bytes
             (0..=255).collect::<Vec<u8>>()
         );
         assert!(dest.join("資料/空のフォルダー").is_dir());
+        let selected = [r"資料\文章.txt".into()];
+        let partial = extract(&index, &selected, tmp.path(), &cancel, |_| {}).unwrap();
+        assert_eq!(
+            fs::read_to_string(partial.join("資料/文章.txt")).unwrap(),
+            "こんにちは\n"
+        );
+        assert!(!partial.join("資料/binary.bin").exists());
+        assert!(!partial.join("資料/空のフォルダー").exists());
     }
 }
 
@@ -94,6 +102,36 @@ fn children_synthesizes_directories_without_prefix_leakage() {
         children(&index, ""),
         vec![entry("a", true, 0), entry("ab", true, 0)]
     );
+}
+
+#[test]
+fn selection_matches_components_and_counts_overlapping_prefixes_once() {
+    let entries = [
+        entry("a/b/一.txt", false, 7),
+        entry("a/backup/two", false, 3),
+        entry("a/b/empty", true, 0),
+        entry("a/b/sub/three", false, 5),
+    ];
+    let cancel = CancelToken::new();
+    let selected = [r"a\b\".into(), "a/b/一.txt".into(), "a/b".into()];
+    assert_eq!(
+        select_entries(&entries, &selected, &cancel).unwrap(),
+        (vec![true, false, true, true], 12)
+    );
+    assert_eq!(
+        select_entries(&entries, &[], &cancel).unwrap(),
+        (vec![true; 4], 15)
+    );
+    let missing = ["a".into(), "a/b/missing".into(), "a/missing".into()];
+    assert!(
+        select_entries(&entries, &missing, &cancel)
+            .unwrap_err()
+            .ends_with("a/b/missing")
+    );
+    assert!(select_entries(&entries, &["a/../b".into()], &cancel).is_err());
+    cancel.cancel();
+    assert!(select_entries(&entries, &selected, &cancel).is_err());
+    assert!(select_entries(&entries, &[], &cancel).is_err());
 }
 
 #[test]
@@ -670,7 +708,7 @@ fn apply_zone_rejects_redirected_parent_after_first_verified_file() {
     ];
     let zone = b"[ZoneTransfer]\r\nZoneId=3\r\n";
     let cancel = CancelToken::new();
-    let apply_result = paths::apply_zone(&stage, &entries, &[], Some(zone), &cancel);
+    let apply_result = paths::apply_zone(&stage, &entries, &[true, true], Some(zone), &cancel);
     let _ = fs::remove_dir(&junction);
     assert!(apply_result.is_err());
     assert_eq!(
