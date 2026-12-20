@@ -58,6 +58,7 @@ pub(super) struct ActivityState {
     popup: Presence<()>,
     popup_focus: FocusHandle,
     popup_previous: Option<FocusHandle>,
+    issue_cursor: Option<(operation_center::JobId, usize)>,
     prompt: Option<PromptSheet>,
     sheet: Presence<PromptSheet>,
     sheet_focus: FocusHandle,
@@ -84,6 +85,7 @@ impl ActivityState {
             popup: Presence::default(),
             popup_focus: cx.focus_handle(),
             popup_previous: None,
+            issue_cursor: None,
             prompt: None,
             sheet: Presence::default(),
             sheet_focus: cx.focus_handle(),
@@ -345,6 +347,7 @@ impl Explorer {
             return;
         }
         self.activity.popup_open = true;
+        self.activity.issue_cursor = None;
         self.activity.popup_previous = window.focused(cx);
         window.focus(&self.activity.popup_focus, cx);
         cx.notify();
@@ -541,7 +544,7 @@ impl Explorer {
                 )
             })
             .child(ActivityList::render(
-                &self.activity.center,
+                &self.activity,
                 shown.live,
                 window.window_handle(),
                 t,
@@ -905,12 +908,13 @@ struct ActivityList;
 
 impl ActivityList {
     fn render(
-        center: &Entity<OperationCenter>,
+        activity: &ActivityState,
         interactive: bool,
         window_handle: AnyWindowHandle,
         t: Theme,
-        cx: &App,
+        cx: &Context<Explorer>,
     ) -> AnyElement {
+        let center = &activity.center;
         let jobs = center.read(cx);
         let mut list = div()
             .id("activity-list")
@@ -942,7 +946,15 @@ impl ActivityList {
                         .child(title),
                 )
                 .children(matching.map(|job| {
-                    Self::card(center, job, interactive, window_handle, waiting_for_user, t)
+                    Self::card(
+                        activity,
+                        job,
+                        interactive,
+                        window_handle,
+                        waiting_for_user,
+                        t,
+                        cx,
+                    )
                 }));
         }
         if jobs.snapshots().next().is_none() {
@@ -983,13 +995,15 @@ impl ActivityList {
     }
 
     fn card(
-        center: &Entity<OperationCenter>,
+        activity: &ActivityState,
         job: &JobSnapshot,
         interactive: bool,
         window_handle: AnyWindowHandle,
         waiting_for_user: bool,
         t: Theme,
+        cx: &Context<Explorer>,
     ) -> impl IntoElement {
+        let center = &activity.center;
         let title = match job.kind {
             JobKind::Copy => "コピー",
             JobKind::Move => "移動",
@@ -1117,19 +1131,7 @@ impl ActivityList {
             |d| d.child(Self::progress(job, t)),
         )
         .when(job.issue_count > 0, |d| {
-            let count = job.issue_count;
-            d.child(
-                div()
-                    .text_color(t.c("danger.fg"))
-                    .child(format!("問題 {count} 件")),
-            )
-            .children(job.issues().iter().take(3).map(|issue| {
-                let text = issue.item.as_ref().map_or_else(
-                    || issue.message.clone(),
-                    |item| format!("{item} · {}", issue.message),
-                );
-                div().text_color(t.c("danger.fg")).child(text)
-            }))
+            d.child(Self::issues(activity, job, interactive, t, cx))
         })
         .when(
             (job.cancellable && job.status != JobStatus::Cancelling)
@@ -1205,6 +1207,68 @@ impl ActivityList {
                     }),
             )
         })
+    }
+
+    fn issues(
+        activity: &ActivityState,
+        job: &JobSnapshot,
+        interactive: bool,
+        t: Theme,
+        cx: &Context<Explorer>,
+    ) -> Div {
+        // Keep layout work fixed even when hundreds of moves failed. A single
+        // window-local cursor is enough, and retains no paths after dismissal.
+        const PAGE: usize = 3;
+        let id = job.id;
+        let issues = job.issues();
+        let start = activity
+            .issue_cursor
+            .filter(|&(current, offset)| current == id && offset < issues.len())
+            .map_or(0, |(_, offset)| offset);
+        let end = (start + PAGE).min(issues.len());
+        let mut label = format!("問題 {} 件", job.issue_count);
+        if issues.len() > PAGE {
+            label.push_str(&format!("（{}〜{end}）", start + 1));
+        }
+        let page_button = |key, label, offset| {
+            job_button(key, id.0, label, t).when(interactive, |button| {
+                keyboard_button(button, t).on_click(cx.listener(move |view, _, _, cx| {
+                    view.activity.issue_cursor = Some((id, offset));
+                    cx.notify();
+                }))
+            })
+        };
+        div()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(div().flex_1().text_color(t.c("danger.fg")).child(label))
+                    .when(start > 0, |d| {
+                        d.child(page_button("activity-issues-prev", "前へ", start - PAGE))
+                    })
+                    .when(end < issues.len(), |d| {
+                        d.child(page_button("activity-issues-next", "次へ", end))
+                    }),
+            )
+            .when(issues.len() < job.issue_count, |d| {
+                d.child(
+                    div()
+                        .text_color(t.c("text.muted"))
+                        .child(format!("詳細の記録は先頭 {} 件まで", issues.len())),
+                )
+            })
+            .children(issues[start..end].iter().enumerate().map(|(i, issue)| {
+                let text = issue.item.as_ref().map_or_else(
+                    || issue.message.clone(),
+                    |item| format!("{item} · {}", issue.message),
+                );
+                div()
+                    .debug_selector(move || format!("activity-issue-{}-{}", id.0, start + i))
+                    .text_color(t.c("danger.fg"))
+                    .child(text)
+            }))
     }
 
     fn progress(job: &JobSnapshot, t: Theme) -> AnyElement {

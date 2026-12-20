@@ -45,6 +45,19 @@ impl OperationCenter {
         );
     }
 
+    pub(crate) fn test_partial_move(&mut self, id: JobId, count: usize, cx: &mut Context<Self>) {
+        let job = &mut self.record(id).unwrap().job;
+        job.kind = JobKind::Move;
+        for index in 0..count {
+            job.add_issue(JobIssue {
+                item: Some(format!("資料 {index}.txt")),
+                message: "移動できませんでした".into(),
+            });
+        }
+        job.finish(JobStatus::CompletedWithIssues, None);
+        cx.notify();
+    }
+
     pub(crate) fn test_prompt_kind(
         &mut self,
         id: JobId,
