@@ -603,6 +603,22 @@ impl FolderView {
     /// name, the folder reloads with it selected, and its name opens for inline editing.
     /// Cancelling that edit keeps the item under its default name.
     pub(super) fn create_new_item(&mut self, kind: NewItem, cx: &mut Context<Self>) {
+        let pattern = cx
+            .try_global::<crate::settings::SharedPreferences>()
+            .map(|p| {
+                let choices = p.0.read(cx).value.naming.get(kind);
+                choices.items[choices.default].pattern.clone()
+            })
+            .unwrap_or_else(|| kind.standard().into());
+        self.create_named_item(kind, pattern, cx);
+    }
+
+    pub(super) fn create_named_item(
+        &mut self,
+        kind: NewItem,
+        pattern: String,
+        cx: &mut Context<Self>,
+    ) {
         if self.descendants.selected.is_some() {
             return;
         }
@@ -618,7 +634,7 @@ impl FolderView {
         let generation = self.cancel.clone();
         let worker = cx
             .background_executor()
-            .spawn(async move { name_operations::create_new_item(&parent, kind) });
+            .spawn(async move { name_operations::create_from_pattern(&parent, kind, &pattern) });
         cx.spawn(async move |view, cx| {
             let result = worker.await;
             let _ = Self::with_owner(&view, cx, |view, _, cx| {

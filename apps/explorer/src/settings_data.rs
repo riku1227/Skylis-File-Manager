@@ -12,6 +12,7 @@ pub enum ThemePreference {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
+    pub naming: crate::naming::Templates,
     pub show_hidden: bool,
     pub restore_tabs: bool,
     pub theme: ThemePreference,
@@ -30,6 +31,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            naming: Default::default(),
             show_hidden: false,
             restore_tabs: true,
             theme: ThemePreference::System,
@@ -62,6 +64,9 @@ impl Settings {
                 _ => Err("設定値が不正です"),
             };
             match key {
+                "naming" => {
+                    settings.naming = crate::naming::Templates::decode(value).unwrap_or_default()
+                }
                 "show_hidden" => settings.show_hidden = boolean()?,
                 "restore_tabs" => settings.restore_tabs = boolean()?,
                 "version" if value == "1" => version = true,
@@ -132,6 +137,14 @@ impl Settings {
             "tab_bar_left_spacer={}\n",
             self.tab_bar_left_spacer
         ));
+        if self.naming != Default::default() {
+            text.push_str("naming=");
+            text.push_str(
+                &serde_json::to_string(&self.naming)
+                    .expect("templates contain strings and indices"),
+            );
+            text.push('\n');
+        }
         for path in &self.pinned_folders {
             text.push_str("pin=");
             for byte in path.to_string_lossy().as_bytes() {
@@ -198,6 +211,14 @@ fn decode_pin(value: &str) -> Result<PathBuf, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn naming_roundtrips_and_bad_data_preserves_other_preferences() {
+        let mut value = Settings::decode("version=1\nshow_hidden=true\nnaming=bad\n").unwrap();
+        assert!(value.show_hidden);
+        assert_eq!(value.naming, crate::naming::Templates::default());
+        value.naming.folders.items[0].pattern = "制作={DATE}".into();
+        assert_eq!(Settings::decode(&value.encode()).unwrap(), value);
+    }
     #[test]
     fn retired_progress_modes_are_ignored_on_load_and_omitted_on_save() {
         for engine in ["os_integrated", "os_dialog"] {

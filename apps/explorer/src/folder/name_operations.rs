@@ -1,65 +1,31 @@
 //! Atomic, no-overwrite name operations, executed only by a worker.
 use std::path::{Path, PathBuf};
 
-/// An item created with a default name and then renamed inline, as in Explorer.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum NewItem {
-    Folder,
-    Text,
-}
-
-impl NewItem {
-    /// Default name for the `n`-th attempt: `新しいフォルダー`, `新しいフォルダー (2)`, ...
-    fn candidate(self, n: u32) -> String {
-        let (stem, extension) = match self {
-            Self::Folder => ("新しいフォルダー", ""),
-            Self::Text => ("新しいテキスト ドキュメント", ".txt"),
-        };
-        if n <= 1 {
-            format!("{stem}{extension}")
-        } else {
-            format!("{stem} ({n}){extension}")
-        }
-    }
-}
-
-/// Upper bound on default-name attempts so a hostile or huge folder cannot spin the worker.
+pub(super) use crate::naming::{NewItem, validate_name};
 const MAX_NEW_ITEM_ATTEMPTS: u32 = 1000;
-
-pub(super) fn validate_name(name: &str) -> Result<(), String> {
-    let stem = name
-        .split('.')
-        .next()
-        .unwrap_or("")
-        .trim_end()
-        .to_ascii_uppercase();
-    let reserved = ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"].contains(&stem.as_str())
-        || (stem.starts_with("COM") || stem.starts_with("LPT"))
-            && stem.chars().count() == 4
-            && stem
-                .chars()
-                .last()
-                .is_some_and(|c| "123456789¹²³".contains(c));
-    if name.is_empty()
-        || name == "."
-        || name == ".."
-        || name.ends_with([' ', '.'])
-        || name
-            .chars()
-            .any(|c| c.is_control() || "\\/:*?\"<>|".contains(c))
-        || reserved
-        || name.encode_utf16().count() > 255
-    {
-        return Err("名前に使用できない文字、予約名、末尾の空白・ピリオドが含まれています".into());
-    }
-    Ok(())
-}
 
 /// Creates `kind` under `parent` with the first free default name. Each attempt is an
 /// exclusive create, so an item that appears concurrently is skipped, never overwritten.
+#[cfg(test)]
 pub(super) fn create_new_item(parent: &Path, kind: NewItem) -> Result<PathBuf, String> {
+    create_from_pattern(parent, kind, kind.standard())
+}
+
+pub(super) fn create_from_pattern(
+    parent: &Path,
+    kind: NewItem,
+    pattern: &str,
+) -> Result<PathBuf, String> {
+    let time = chrono::Local::now().naive_local();
+    let parent_name = parent.file_name().and_then(|name| name.to_str());
     for n in 1..=MAX_NEW_ITEM_ATTEMPTS {
-        let target = parent.join(kind.candidate(n));
+        let target = parent.join(crate::naming::candidate(
+            kind,
+            pattern,
+            parent_name,
+            time,
+            n,
+        )?);
         let result = match kind {
             NewItem::Folder => std::fs::create_dir(&target),
             NewItem::Text => std::fs::OpenOptions::new()
@@ -165,6 +131,16 @@ fn rename_exclusive(source: &Path, target: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn naming_uses_first_free_number_and_never_overwrites() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("制作_001.txt"), "keep").unwrap();
+        let path = create_from_pattern(root, NewItem::Text, "制作_{NUMBER}").unwrap();
+        assert_eq!(path, root.join("制作_002.txt"));
+        assert_eq!(std::fs::read(root.join("制作_001.txt")).unwrap(), b"keep");
+        assert!(create_from_pattern(root, NewItem::Folder, "../escape").is_err());
+    }
     #[test]
     fn rejects_path_traversal_and_windows_ambiguous_names() {
         for name in [
