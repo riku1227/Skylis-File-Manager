@@ -7,6 +7,7 @@ use crate::{
 use explorer_core::location::Location;
 use gpui::{App, Context, Entity, FocusHandle, Focusable, Window, div, prelude::*, px, svg};
 pub(crate) mod activity;
+mod naming_panel;
 mod settings_panel;
 mod tab_motion;
 mod tab_workflows;
@@ -63,6 +64,7 @@ pub struct Explorer {
     icons: Entity<ShellIcons>,
     preferences: Entity<crate::settings::Preferences>,
     settings_open: bool,
+    naming: naming_panel::NamingEditor,
     activity: activity::ActivityState,
     settings_category: usize,
     settings_presence: crate::motion::Presence<()>,
@@ -303,6 +305,7 @@ impl Explorer {
         });
         cx.observe_in(&preferences, window, |this, preferences, window, cx| {
             let value = preferences.read(cx).value.clone();
+            this.naming.sync(&value.naming, window, cx);
             apply_frame_limit(window, value.high_refresh_rate);
             if this.last_saved_theme != value.theme {
                 this.mode = value.theme.into();
@@ -361,6 +364,7 @@ impl Explorer {
             pane,
             icons,
             last_saved_theme: preferences.read(cx).value.theme,
+            naming: naming_panel::NamingEditor::new(&preferences, window, cx),
             preferences,
             settings_open: false,
             activity: activity::ActivityState::new(window, cx),
@@ -981,6 +985,58 @@ mod tests {
                 bubbled_keys: Vec::new(),
             }
         })
+    }
+
+    #[gpui::test]
+    fn settings_naming_keeps_digits_and_composition_in_the_editor(cx: &mut gpui::TestAppContext) {
+        use gpui::EntityInputHandler;
+        let window = settings_key_window(cx);
+        let input = window
+            .update(cx, |probe, w, cx| {
+                probe.explorer.update(cx, |view, cx| {
+                    view.select_settings_category(
+                        settings_panel::SettingsCategory::Naming.index(),
+                        cx,
+                    );
+                    let input = view.naming.pattern.clone();
+                    w.focus(&input.focus_handle(cx), cx);
+                    input.update(cx, |field, cx| {
+                        field.set_text("資料{NUMBER}".into(), false, w, cx)
+                    });
+                    input
+                })
+            })
+            .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window.into(), |_, w, cx| w.draw(cx).clear(cx))
+            .unwrap();
+        cx.simulate_keystrokes(window.into(), "1");
+        window
+            .update(cx, |probe, w, cx| {
+                assert_eq!(
+                    probe.explorer.read(cx).settings_category,
+                    settings_panel::SettingsCategory::Naming.index()
+                );
+                input.update(cx, |field, cx| {
+                    field.replace_and_mark_text_in_range(Some(0..2), "編集中", None, w, cx)
+                });
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .read_with(cx, |probe, cx| {
+                let templates = &probe.explorer.read(cx).preferences.read(cx).value.naming;
+                assert!(
+                    templates.folders.items[0]
+                        .pattern
+                        .starts_with("資料{NUMBER}")
+                );
+                assert_eq!(
+                    templates.text.items[0].pattern,
+                    "新しいテキスト ドキュメント"
+                );
+            })
+            .unwrap();
     }
 
     #[cfg(target_os = "macos")]
