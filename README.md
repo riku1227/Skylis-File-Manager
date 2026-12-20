@@ -52,9 +52,11 @@ Open, duplicate and reorder tabs, and bring back closed ones. Drag a tab out int
 ### 🖼️ Gallery and preview
 Image-heavy folders switch to a tile gallery automatically. Press <kbd>Space</kbd> for a quick-look window, and check thumbnails and metadata in the details pane.
 
-On Windows, Skylis can warm the cache of a recognized pCloud Drive by reading images near the start of an image folder or around your selection. Double-clicking still opens the original file. The <kbd>Space</kbd> preview also prepares nearby images in your direction of travel. Skylis cannot follow navigation inside Photos.
+On Windows, right-click a drive in the sidebar or Home and choose **Drive settings**. Drives start in normal mode. For a mounted cloud drive, choose no image prefetch, Standard (up to 10 images or 32 MiB per batch), or Extended (50 images or 256 MiB). Cloud modes make folder size calculations and searches inside subfolders manual. Gallery and details thumbnails remain enabled.
 
-In Settings → Folders and lists → pCloud image prefetch, choose Standard (default, up to 10 images or 32 MiB), Extended (50 images or 256 MiB), or Off. Limits apply per batch, with a 32 MiB limit per file. Prefetching uses network data. Turning it off leaves regular gallery and details-pane thumbnails enabled.
+Prefetch reads original images up to 32 MiB each near the start of an image folder or around your selection. This uses network data. Double-click still opens the original path, and <kbd>Space</kbd> prepares nearby previews. Cache reuse depends on the provider. Skylis cannot follow navigation inside Photos.
+
+The setting applies to an identified drive letter and volume. It supports direct fixed or removable virtual drives, including the tested pCloud Drive mount. Folder-only mounts, mapped network shares and links are excluded. If the drive letter or volume identity changes, select the setting again.
 
 </td>
 <td valign="top">

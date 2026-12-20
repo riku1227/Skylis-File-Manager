@@ -1,12 +1,17 @@
 //! The active tab predicts from its own sorted, filtered rows. Photos receives
 //! the original path and does not report subsequent navigation back to us.
 use super::*;
-use crate::{media::is_image_path, settings_data::PCloudPrefetch};
+use crate::{
+    media::is_image_path,
+    settings_data::{DriveId, DriveMode},
+};
 use std::time::Duration;
 
 #[derive(Default)]
 pub(super) struct State {
-    pub(super) mounted: bool,
+    pub(super) expected: Option<DriveId>,
+    probe: Option<Task<()>>,
+    pub(super) mounted: Option<DriveId>,
     scope: MediaScope,
     last: Option<Intent>,
     external: Option<PathBuf>,
@@ -15,13 +20,20 @@ pub(super) struct State {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Intent {
-    mode: PCloudPrefetch,
+    drive: DriveId,
+    mode: DriveMode,
     selected: Option<usize>,
     preview: bool,
     external: bool,
 }
 
 impl State {
+    pub(super) fn cloud_or_pending(&self) -> bool {
+        // An inconclusive probe must not enable recursive work. Only a
+        // positively identified replacement may resume ordinary defaults.
+        self.expected.is_some() && (self.mounted.is_none() || self.mounted == self.expected)
+    }
+
     pub(super) fn rebuild(&mut self) {
         self.scope.cancel();
         self.debounce = None;
@@ -47,8 +59,69 @@ impl Drop for State {
 }
 
 impl FolderView {
+    pub(super) fn set_media_drive(&mut self, drive: Option<DriveId>, wait: bool) {
+        for scope in [
+            &mut self.media_scope,
+            &mut self.inspector_scope,
+            &mut self.preview_scope,
+        ] {
+            scope.drive = drive;
+            scope.wait_for_drive = wait;
+        }
+        self.prefetch.scope.drive = drive;
+    }
+
+    /// Check only configured letters. Dropping State on navigation cancels
+    /// delivery of outstanding probes, even when a driver is slow to respond.
+    pub(super) fn sync_cloud_drive(&mut self, cx: &mut Context<Self>) {
+        if self.session_deferred || !self.descendants.visible {
+            return;
+        }
+        let expected = cx
+            .try_global::<crate::settings::SharedPreferences>()
+            .and_then(|preferences| {
+                let saved = &preferences.0.read(cx).value.cloud_drives;
+                if saved.is_empty() {
+                    return None;
+                }
+                let letter = crate::cloud_drive::drive_letter(self.path()?)?;
+                saved
+                    .iter()
+                    .find(|(id, _)| id.letter == letter)
+                    .map(|(id, _)| *id)
+            });
+        if expected == self.prefetch.expected {
+            self.sync_prefetch(cx);
+            return;
+        }
+        self.prefetch = State::default();
+        self.prefetch.expected = expected;
+        // Let the ordinary thumbnail and preview queues share verified cache
+        // keys with prefetch. Keep an already visible gallery while editing.
+        self.set_media_drive(self.media_scope.drive, expected.is_some() && self.loading);
+        cx.notify();
+        if expected.is_none() {
+            return;
+        }
+        self.hold_automatic_search(cx);
+        let path = self.path().unwrap().to_owned();
+        let worker = cx
+            .background_executor()
+            .spawn(async move { crate::cloud_drive::probe(&path) });
+        self.prefetch.probe = Some(cx.spawn(async move |view, cx| {
+            let actual = worker.await;
+            let _ = view.update(cx, |view, cx| {
+                view.prefetch.probe = None;
+                view.prefetch.mounted = actual;
+                view.set_media_drive(actual, false);
+                cx.notify();
+            });
+        }));
+    }
+
     fn prefetch_intent(&self, cx: &App) -> Option<Intent> {
-        if !self.prefetch.mounted
+        let drive = self.prefetch.mounted?;
+        if self.prefetch.expected != Some(drive)
             || self.loading
             || self.error.is_some()
             || self.path().is_none()
@@ -65,8 +138,8 @@ impl FolderView {
             .0
             .read(cx)
             .value
-            .pcloud_prefetch;
-        if mode == PCloudPrefetch::Off
+            .drive_mode(drive);
+        if mode.prefetch_limits().is_none()
             || self
                 .selected
                 .is_some_and(|_| !self.selected_entry().is_some_and(eligible))
@@ -74,6 +147,7 @@ impl FolderView {
             return None;
         }
         Some(Intent {
+            drive,
             mode,
             selected: self.selected,
             preview: self.preview_open,
@@ -133,11 +207,8 @@ fn plan<'a>(
     intent: Intent,
     backwards: bool,
 ) -> Vec<(&'a Entry, bool)> {
-    const MIB: u64 = 1024 * 1024;
-    let (count, mut remaining) = match intent.mode {
-        PCloudPrefetch::Off => return Vec::new(),
-        PCloudPrefetch::Nearby => (10, 32 * MIB),
-        PCloudPrefetch::Extended => (50, 256 * MIB),
+    let Some((count, mut remaining)) = intent.mode.prefetch_limits() else {
+        return Vec::new();
     };
     let at = |ix: &usize| &entries[*ix];
     let anchor = match intent.selected {
@@ -218,9 +289,16 @@ mod tests {
             None,
         )
     }
+    const DRIVE: DriveId = DriveId {
+        letter: b'P',
+        serial: 1,
+        fingerprint: 2,
+    };
+
     fn start() -> Intent {
         Intent {
-            mode: PCloudPrefetch::Nearby,
+            drive: DRIVE,
+            mode: DriveMode::Nearby,
             selected: None,
             preview: false,
             external: false,
@@ -228,7 +306,7 @@ mod tests {
     }
 
     #[test]
-    fn pcloud_does_not_charge_the_photos_image_to_the_next_batch() {
+    fn cloud_does_not_charge_the_photos_image_to_the_next_batch() {
         let mut files: Vec<_> = (0..2).map(image).collect();
         files[0].size = Some(20 * 1024 * 1024);
         files[1].size = Some(15 * 1024 * 1024);
@@ -243,15 +321,46 @@ mod tests {
     }
 
     #[gpui::test]
-    fn pcloud_view_preserves_early_open_through_sort_and_stops_on_tab_switch(
+    fn cloud_probe_waits_for_deferred_tab_activation(cx: &mut gpui::TestAppContext) {
+        let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let drive = crate::cloud_drive::probe(&folder).unwrap();
+        cx.update(|cx| {
+            let mut value = crate::settings_data::Settings::default();
+            value.set_drive_mode(drive, DriveMode::Cloud);
+            let settings = cx.new(|cx| {
+                crate::settings::Preferences::new((value, Some("memory-only".into())), cx)
+            });
+            cx.set_global(crate::settings::SharedPreferences(settings));
+        });
+        let window = crate::folder::tests::workflow_window(cx);
+        window
+            .update(cx, |view, _, cx| {
+                view.session_deferred = true;
+                view.sync_cloud_drive(cx);
+                assert!(view.prefetch.probe.is_none());
+                view.session_deferred = false;
+                view.sync_cloud_drive(cx);
+                assert!(view.prefetch.probe.is_some());
+                assert!(view.prefetch.cloud_or_pending());
+                view.prefetch.mounted = Some(DriveId {
+                    serial: drive.serial ^ 1,
+                    ..drive
+                });
+                assert!(!view.prefetch.cloud_or_pending());
+                assert!(view.prefetch_intent(cx).is_none());
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn cloud_view_preserves_early_open_through_sort_and_stops_on_tab_switch(
         cx: &mut gpui::TestAppContext,
     ) {
         cx.update(|cx| {
+            let mut value = crate::settings_data::Settings::default();
+            value.set_drive_mode(DRIVE, DriveMode::Nearby);
             let settings = cx.new(|cx| {
-                crate::settings::Preferences::new(
-                    (Default::default(), Some("memory-only".into())),
-                    cx,
-                )
+                crate::settings::Preferences::new((value, Some("memory-only".into())), cx)
             });
             cx.set_global(crate::settings::SharedPreferences(settings));
         });
@@ -263,7 +372,8 @@ mod tests {
                 view.entries = vec![image(0), current.clone(), image(2)];
                 view.rebuild_visible(Some(&current.path));
                 assert!(view.prefetch_intent(cx).is_none());
-                view.prefetch.mounted = true;
+                view.prefetch.mounted = Some(DRIVE);
+                view.prefetch.expected = Some(DRIVE);
                 let intent = view.prefetch_intent(cx).unwrap();
                 assert!(intent.external && intent.selected == Some(1));
                 view.sync_prefetch(cx);
@@ -272,18 +382,18 @@ mod tests {
                 assert!(view.prefetch.debounce.is_none());
                 assert!(view.prefetch_intent(cx).is_none());
                 view.activate_session(cx);
-                view.prefetch.mounted = false;
+                view.prefetch.mounted = None;
                 assert!(view.prefetch_intent(cx).is_none());
             })
             .unwrap();
     }
 
     #[test]
-    fn pcloud_start_obeys_both_limits_and_visible_order() {
+    fn cloud_start_obeys_both_limits_and_visible_order() {
         let mut files: Vec<_> = (0..80).map(image).collect();
         let rows: Vec<_> = (0..80).rev().collect();
         let extended = Intent {
-            mode: PCloudPrefetch::Extended,
+            mode: DriveMode::Extended,
             ..start()
         };
         let batch = plan(&files, &rows, start(), false);
@@ -301,7 +411,7 @@ mod tests {
                 &files,
                 &rows,
                 Intent {
-                    mode: PCloudPrefetch::Off,
+                    mode: DriveMode::Cloud,
                     ..start()
                 },
                 false
@@ -311,7 +421,7 @@ mod tests {
     }
 
     #[test]
-    fn pcloud_travel_predicts_neighbors_and_skips_already_open_images() {
+    fn cloud_travel_predicts_neighbors_and_skips_already_open_images() {
         let files: Vec<_> = (0..20).map(image).collect();
         let rows: Vec<_> = (0..20).collect();
         let selected = Intent {
@@ -349,7 +459,7 @@ mod tests {
     }
 
     #[test]
-    fn pcloud_skips_mixed_folders_non_files_and_unsafe_sizes() {
+    fn cloud_skips_mixed_folders_non_files_and_unsafe_sizes() {
         let mut files: Vec<_> = (0..9).map(image).collect();
         files[0].kind = EntryKind::Dir;
         files[1].kind = EntryKind::Symlink;

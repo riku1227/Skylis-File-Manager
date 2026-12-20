@@ -935,7 +935,16 @@ impl Explorer {
         }
         #[cfg(windows)]
         if *category == SettingsCategory::Folders {
-            body = body.child(pcloud_prefetch_row(value.pcloud_prefetch, t, cx));
+            body = body.child(
+                div()
+                    .px(px(10.))
+                    .py(px(14.))
+                    .border_b_1()
+                    .border_color(t.c("border.subtle"))
+                    .child(div().text_size(px(13.)).font_weight(gpui::FontWeight::SEMIBOLD).child("クラウドドライブの画像先読み"))
+                    .child(div().mt(px(6.)).text_size(px(11.5)).text_color(t.c("text.muted"))
+                        .child("サイドバーの「ストレージ」でドライブを右クリックし、「ドライブ設定」から先読みの量を選べます。")),
+            );
         }
         if cfg!(any(windows, target_os = "macos")) && *category == SettingsCategory::Folders {
             let legacy_io = value.use_legacy_os_io;
@@ -1140,83 +1149,6 @@ impl Explorer {
             )
         });
     }
-}
-
-#[cfg(windows)]
-fn pcloud_prefetch_row(
-    current: crate::settings_data::PCloudPrefetch,
-    t: Theme,
-    cx: &mut Context<Explorer>,
-) -> impl IntoElement {
-    use crate::settings_data::PCloudPrefetch::*;
-    let mut choices = div()
-        .flex()
-        .mt(px(10.))
-        .p(px(3.))
-        .gap(px(3.))
-        .rounded(px(7.))
-        .bg(t.c("surface.field"));
-    for (mode, label, id) in [
-        (Off, "無効", "settings-pcloud-prefetch-off"),
-        (Nearby, "標準", "settings-pcloud-prefetch-nearby"),
-        (Extended, "多め", "settings-pcloud-prefetch-extended"),
-    ] {
-        choices = choices.child(
-            div()
-                .id(id)
-                .debug_selector(move || id.into())
-                .flex_1()
-                .flex()
-                .items_center()
-                .justify_center()
-                .h(px(30.))
-                .rounded(px(5.))
-                .cursor_pointer()
-                .text_size(px(12.))
-                .text_color(t.c("text.secondary"))
-                .when(current == mode, |d| {
-                    d.bg(t.c("surface.chip-selected"))
-                        .text_color(t.c("accent.fg"))
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .shadow_sm()
-                })
-                .when(current != mode, |d| d.hover(|s| s.bg(t.c("state.hover"))))
-                .child(label)
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    cx.stop_propagation();
-                    this.preferences.update(cx, |p, cx| {
-                        p.change(|s| s.pcloud_prefetch = mode, cx);
-                    });
-                })),
-        );
-    }
-    div()
-        .id("preference-pcloud-prefetch")
-        .debug_selector(|| "settings-row-pcloud-prefetch".into())
-        .border_b_1()
-        .border_color(t.c("border.subtle"))
-        .py(px(14.))
-        .px(px(10.))
-        .text_size(px(11.5))
-        .child(
-            div()
-                .text_size(px(13.))
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .child("pCloudの画像先読み"),
-        )
-        .child(
-            div()
-                .mt(px(6.))
-                .text_color(t.c("text.muted"))
-                .child("pCloud Driveで画像フォルダーの先頭や選択した画像の前後を自動で読み込みます。通信が発生します。"),
-        )
-        .child(choices)
-        .child(
-            div()
-                .mt(px(6.))
-                .text_color(t.c("text.muted"))
-                .child("1回の先読みの上限は、標準で10枚・32 MiB、多めで50枚・256 MiBです。"),
-        )
 }
 
 fn refresh_description(interval: Option<std::time::Duration>, enabled: bool) -> String {

@@ -33,6 +33,10 @@ const QUEUE_CAPACITY: usize = 96;
 pub struct MediaScope {
     id: u64,
     generation: Arc<AtomicU64>,
+    #[cfg(windows)]
+    pub(crate) drive: Option<crate::settings_data::DriveId>,
+    #[cfg(windows)]
+    pub(crate) wait_for_drive: bool,
 }
 
 impl MediaScope {
@@ -41,6 +45,10 @@ impl MediaScope {
         Self {
             id: NEXT.fetch_add(1, Ordering::Relaxed),
             generation: Arc::new(AtomicU64::new(0)),
+            #[cfg(windows)]
+            drive: None,
+            #[cfg(windows)]
+            wait_for_drive: false,
         }
     }
     pub fn cancel(&self) {
@@ -123,6 +131,8 @@ enum Kind {
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
 struct Key {
+    #[cfg(windows)]
+    drive: Option<crate::settings_data::DriveId>,
     path: PathBuf,
     modified: Option<SystemTime>,
     len: Option<u64>,
@@ -470,10 +480,15 @@ impl MediaCache {
             return None;
         }
         #[cfg(windows)]
+        if scope.wait_for_drive {
+            return None;
+        }
+        #[cfg(windows)]
         if let Some(Cached {
             value: PreviewContent::Image(image),
             ..
         }) = self.entries.get(&Key {
+            drive: scope.drive,
             path: entry.path.clone(),
             modified: entry.modified,
             len: entry.size,
@@ -483,7 +498,7 @@ impl MediaCache {
         }
         match self.get(entry, Kind::Thumbnail(edge.clamp(64, 512)), scope) {
             PreviewContent::Image(image) => Some(image),
-            PreviewContent::Loading => self.cached_thumbnail(entry),
+            PreviewContent::Loading => self.cached_thumbnail(entry, scope),
             _ => None,
         }
     }
@@ -505,7 +520,7 @@ impl MediaCache {
         if matches!(content, PreviewContent::Loading) {
             // Reuse an already decoded gallery/inspector image immediately while
             // the full preview is queued. Only identical file versions qualify.
-            if let Some(image) = self.cached_thumbnail(entry) {
+            if let Some(image) = self.cached_thumbnail(entry, scope) {
                 return PreviewContent::Image(image);
             }
         }
@@ -560,12 +575,16 @@ impl MediaCache {
         ready
     }
 
-    fn cached_thumbnail(&mut self, entry: &Entry) -> Option<Arc<RenderImage>> {
+    fn cached_thumbnail(&mut self, entry: &Entry, _scope: &MediaScope) -> Option<Arc<RenderImage>> {
         let key = self
             .by_path
             .get(&entry.path)?
             .iter()
             .filter(|key| {
+                #[cfg(windows)]
+                if key.drive != _scope.drive {
+                    return false;
+                }
                 key.modified == entry.modified
                     && key.len == entry.size
                     && matches!(key.kind, Kind::Thumbnail(_))
@@ -601,6 +620,8 @@ impl MediaCache {
 
     fn get(&mut self, entry: &Entry, kind: Kind, scope: &MediaScope) -> PreviewContent {
         let key = Key {
+            #[cfg(windows)]
+            drive: scope.drive,
             path: entry.path.clone(),
             modified: entry.modified,
             len: entry.size,
@@ -869,6 +890,8 @@ mod tests {
     fn job(name: &str, scope: &MediaScope, kind: Kind) -> Job {
         Job {
             key: Key {
+                #[cfg(windows)]
+                drive: scope.drive,
                 path: name.into(),
                 modified: None,
                 len: None,

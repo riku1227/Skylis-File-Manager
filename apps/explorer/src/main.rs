@@ -2,6 +2,9 @@
 mod archive_jobs;
 mod assets;
 mod atomic_file;
+#[cfg(windows)]
+#[path = "cloud_drive/windows.rs"]
+mod cloud_drive;
 mod crash_report;
 mod diagnostics;
 mod directory_watch;
@@ -21,9 +24,6 @@ mod name_search;
 mod naming;
 mod native_shell;
 mod operation_center;
-#[cfg(windows)]
-#[path = "pcloud/windows.rs"]
-mod pcloud;
 mod search;
 mod selectable_text;
 mod session;

@@ -22,6 +22,8 @@ pub(super) struct SearchState {
     pub stopped: bool,
     needs_start: bool,
     active: bool,
+    #[cfg(windows)]
+    explicit: bool,
     pub(super) visible: bool,
     pub(super) open_cancel: CancelToken,
     pub(super) open_pending: bool,
@@ -105,6 +107,39 @@ mod tests {
             assert!(v.descendants.hits.is_empty());
         })
         .unwrap();
+    }
+
+    #[cfg(windows)]
+    #[gpui::test]
+    fn cloud_drive_requires_manual_descendant_search_even_on_a_fixed_disk(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let window = fixture(cx);
+        window
+            .update(cx, |view, _, cx| {
+                view.descendants.locality = Some(Locality::Local);
+                view.prefetch.mounted = Some(crate::settings_data::DriveId {
+                    letter: b'G',
+                    serial: 3,
+                    fingerprint: 2,
+                });
+                view.prefetch.expected = view.prefetch.mounted;
+                let (ticket, channel) = service::test_ticket(view.search_key(cx));
+                view.descendants.ticket = Some(ticket);
+                view.descendants.active = true;
+                view.hold_automatic_search(cx);
+                assert!(channel.is_closed());
+                view.begin_name_search(false, cx);
+                assert!(view.descendants.needs_start);
+                assert!(view.descendants.ticket.is_none());
+                assert_eq!(view.visible.len(), 1);
+                assert_eq!(view.search_locality(), Some(Locality::NeedsStart));
+                view.prefetch.mounted = None;
+                assert_eq!(view.search_locality(), Some(Locality::NeedsStart));
+                view.prefetch.expected = None;
+                assert_eq!(view.search_locality(), Some(Locality::Local));
+            })
+            .unwrap();
     }
     #[gpui::test]
     fn descendant_selection_never_becomes_entry_indices_or_root_operations(
@@ -574,6 +609,24 @@ impl FolderView {
             });
         }));
     }
+    #[cfg(windows)]
+    pub(super) fn hold_automatic_search(&mut self, cx: &mut Context<Self>) {
+        if self.descendants.active && !self.descendants.explicit {
+            self.cancel_name_search(false);
+            self.descendants.needs_start = true;
+            self.descendants.status = "クラウドドライブのため自動検索を停止しました".into();
+            cx.notify();
+        }
+    }
+
+    fn search_locality(&self) -> Option<Locality> {
+        #[cfg(windows)]
+        if self.prefetch.cloud_or_pending() {
+            return Some(Locality::NeedsStart);
+        }
+        self.descendants.locality
+    }
+
     fn begin_name_search(&mut self, explicit: bool, cx: &mut Context<Self>) {
         if !self.descendants.visible
             || !self.recursive_search()
@@ -586,10 +639,10 @@ impl FolderView {
         self.refresh_search_modified_period(cx);
         self.cancel_name_search(true);
         self.descendants.stopped = false;
-        if !explicit && self.descendants.locality == Some(Locality::NeedsStart) {
+        if !explicit && self.search_locality() == Some(Locality::NeedsStart) {
             self.descendants.needs_start = true;
             self.descendants.status =
-                "ネットワーク・未確認の場所です。配下の検索は開始ボタンから".into();
+                "配下を検索するには「配下の検索を開始」を押してください".into();
             cx.notify();
             return;
         }
@@ -597,7 +650,7 @@ impl FolderView {
         let key = self.search_key(cx);
         let mode = if explicit {
             Mode::Explicit
-        } else if self.descendants.locality == Some(Locality::Local) {
+        } else if self.search_locality() == Some(Locality::Local) {
             Mode::Local
         } else {
             Mode::Classify
@@ -619,6 +672,10 @@ impl FolderView {
                 let deadline = ticket.deadline;
                 self.descendants.ticket = Some(ticket);
                 self.descendants.active = true;
+                #[cfg(windows)]
+                {
+                    self.descendants.explicit = explicit;
+                }
                 self.descendants.needs_start = false;
                 self.descendants.status = "検索待ち · 配下の結果はスナップショットです".into();
                 self.descendants.receive = Some(cx.spawn(async move |view, cx| {
@@ -1064,10 +1121,7 @@ impl FolderView {
                         if v.descendants.active {
                             v.stop_name_search(cx);
                         } else {
-                            v.begin_name_search(
-                                v.descendants.locality != Some(Locality::Local),
-                                cx,
-                            );
+                            v.begin_name_search(v.search_locality() != Some(Locality::Local), cx);
                         }
                     })),
             )

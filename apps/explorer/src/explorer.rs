@@ -1370,42 +1370,6 @@ mod tests {
         }
     }
 
-    #[cfg(windows)]
-    #[gpui::test]
-    fn settings_pcloud_prefetch_switches_in_folder_category(cx: &mut gpui::TestAppContext) {
-        use crate::settings_data::PCloudPrefetch::*;
-        let window = settings_key_window(cx);
-        let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
-        visual.simulate_resize(gpui::size(px(1000.), px(750.)));
-        click_setting(&mut visual, "settings-category-1");
-        // The in-memory preferences fixture includes an error banner. Scroll
-        // the row into the viewport before dispatching actual mouse events.
-        window
-            .update(cx, |p, _, cx| {
-                p.explorer.read(cx).settings_scroll.scroll_to_item(5);
-                cx.notify();
-            })
-            .unwrap();
-        visual.update(|w, cx| w.draw(cx).clear(cx));
-        for (selector, mode) in [
-            ("settings-pcloud-prefetch-off", Off),
-            ("settings-pcloud-prefetch-extended", Extended),
-            ("settings-pcloud-prefetch-nearby", Nearby),
-        ] {
-            let body = visual.debug_bounds("settings-body").unwrap();
-            let button = visual.debug_bounds(selector).unwrap();
-            assert!(body.contains(&button.center()), "{body:?} / {button:?}");
-            click_setting(&mut visual, selector);
-            window
-                .read_with(cx, |p, cx| {
-                    let e = p.explorer.read(cx);
-                    assert_eq!(e.preferences.read(cx).value.pcloud_prefetch, mode);
-                    assert!(e.settings_open);
-                })
-                .unwrap();
-        }
-    }
-
     #[gpui::test]
     fn settings_explicit_density_is_idempotent(cx: &mut gpui::TestAppContext) {
         let window = settings_key_window(cx);

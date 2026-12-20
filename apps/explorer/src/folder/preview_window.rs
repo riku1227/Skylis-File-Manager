@@ -71,6 +71,10 @@ impl PreviewWindow {
                 return;
             }
             this.entry = source.selected_entry().unwrap().clone();
+            #[cfg(windows)]
+            {
+                this.scope.drive = source.preview_scope.drive;
+            }
             this.mode = source.mode;
             cx.notify();
         });

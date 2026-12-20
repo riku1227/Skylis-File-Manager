@@ -270,6 +270,9 @@ impl FolderView {
             self.refresh_drives(cx);
             self.discover_wsl(cx);
             self.load(self.history.current().clone(), None, cx);
+        } else {
+            #[cfg(windows)]
+            self.sync_cloud_drive(cx);
         }
     }
 
@@ -336,9 +339,7 @@ impl FolderView {
         if let Some(preferences) = preferences {
             cx.observe(&preferences, |this, preferences, cx| {
                 #[cfg(windows)]
-                if this.prefetch.mounted {
-                    this.sync_prefetch(cx);
-                }
+                this.sync_cloud_drive(cx);
                 this.set_hidden_visibility(preferences.read(cx).show_hidden, cx);
                 this.compact = preferences.read(cx).value.compact;
                 let paths = &preferences.read(cx).value.pinned_folders;
@@ -359,7 +360,7 @@ impl FolderView {
                 if !preferences.read(cx).value.smooth_scroll {
                     this.cancel_scroll_motion();
                 }
-                let automatic = preferences.read(cx).value.automatic_sizes;
+                let automatic = this.automatic_sizes_enabled(cx);
                 this.update_size_mode(automatic, cx);
                 this.choose_auto_gallery(cx);
                 let enabled = preferences.read(cx).value.group_downloads;
@@ -384,7 +385,7 @@ impl FolderView {
         let operations = crate::operation_center::init(cx);
         cx.observe(&operations, |_view, _operations, cx| {
             #[cfg(windows)]
-            if _view.prefetch.mounted && _operations.read(cx).has_active() {
+            if _view.prefetch.mounted.is_some() && _operations.read(cx).has_active() {
                 _view.prefetch.stop();
             }
             cx.notify();
@@ -882,6 +883,7 @@ impl FolderView {
         #[cfg(windows)]
         {
             self.prefetch = prefetch::State::default();
+            self.set_media_drive(None, false);
         }
         self.reset_name_search();
         self.pending_select_path = None;
@@ -954,7 +956,7 @@ impl FolderView {
 
         let (tx, rx) = async_channel::bounded::<ListingEvent>(16);
         #[cfg(windows)]
-        let (probe_tx, probe_rx) = async_channel::bounded(1);
+        self.sync_cloud_drive(cx);
         let (listing_guard, listing_waiter) = crate::directory_watch::completion_pair();
         let token = self.cancel.clone();
         let list_path = path.clone();
@@ -963,14 +965,6 @@ impl FolderView {
             .spawn(move || {
                 let _guard = listing_guard;
                 list_dir(&list_path, &token, |ev| tx.send_blocking(ev).is_ok());
-                // Deliver the listing before probing the mount. Never hold up the first paint.
-                #[cfg(windows)]
-                {
-                    drop(tx);
-                    if !token.is_cancelled() && crate::pcloud::is_pcloud_directory(&list_path) {
-                        let _ = probe_tx.try_send(());
-                    }
-                }
             });
         if let Err(e) = spawned {
             self.loading = false;
@@ -990,13 +984,6 @@ impl FolderView {
                 {
                     break;
                 }
-            }
-            #[cfg(windows)]
-            if probe_rx.recv().await.is_ok() && !listing_token.is_cancelled() {
-                let _ = this.update(cx, |view, cx| {
-                    view.prefetch.mounted = true;
-                    cx.notify();
-                });
             }
         }));
         cx.notify();
@@ -2432,7 +2419,7 @@ impl Render for FolderView {
         self.reset_blocked_typeahead(window, cx);
         self.flush_directory_refresh(cx);
         #[cfg(windows)]
-        if self.prefetch.mounted {
+        if self.prefetch.mounted.is_some() {
             self.sync_prefetch(cx);
         }
         let t = self.theme(window);

@@ -1,3 +1,5 @@
+#[cfg(windows)]
+mod drive_settings;
 mod item_presets;
 use super::name_operations::NewItem;
 use super::*;
@@ -14,6 +16,8 @@ pub(super) struct ContextMenu {
     /// Volume mount ID captured when the place context menu opened so a medium swap
     /// while the menu is open can never eject the newly mounted volume.
     place_volume_id: Option<platform::VolumeId>,
+    #[cfg(windows)]
+    drive_panel: Option<drive_settings::Panel>,
     active: usize,
     presets: Option<ItemPresets>,
     hover: Option<Rc<HoverTimer>>,
@@ -24,6 +28,10 @@ impl ContextMenu {
     pub(super) fn snapshot(&self) -> Self {
         let mut snapshot = self.clone();
         snapshot.hover = None;
+        #[cfg(windows)]
+        if let Some(panel) = &mut snapshot.drive_panel {
+            panel.pending = None;
+        }
         if let Some(panel) = &mut snapshot.presets {
             panel.pending = None;
         }
@@ -57,6 +65,10 @@ pub(super) enum Command {
     Share,
     Services,
     Eject,
+    #[cfg(windows)]
+    DriveSettings,
+    #[cfg(windows)]
+    SetDriveMode(crate::settings_data::DriveMode),
 }
 
 pub(crate) fn bind_keys(cx: &mut App) {
@@ -96,6 +108,10 @@ impl FolderView {
         let Some(menu) = self.context_menu.as_ref() else {
             return false;
         };
+        #[cfg(windows)]
+        if menu.drive_panel.is_some() && self.settings_drive_root().is_none() {
+            return true;
+        }
         let (Some(Location::Folder(path)), Some(expected_id)) = (&menu.place, menu.place_volume_id)
         else {
             return false;
@@ -132,6 +148,8 @@ impl FolderView {
                     target: None,
                     place: Some(location.clone()),
                     place_volume_id,
+                    #[cfg(windows)]
+                    drive_panel: None,
                     active: 0,
                     presets: None,
                     hover: None,
@@ -216,6 +234,8 @@ impl FolderView {
             item,
             place: None,
             place_volume_id: None,
+            #[cfg(windows)]
+            drive_panel: None,
             active: 0,
             presets: None,
             hover: None,
@@ -245,6 +265,8 @@ impl FolderView {
             item: self.selected,
             place: None,
             place_volume_id: None,
+            #[cfg(windows)]
+            drive_panel: None,
             active: 0,
             presets: None,
             hover: None,
@@ -283,10 +305,22 @@ impl FolderView {
 
     pub(super) fn menu_commands(&self) -> Vec<(&'static str, Command)> {
         if self.place_context_menu_open() {
+            #[cfg(windows)]
+            if let Some(panel) = self
+                .context_menu
+                .as_ref()
+                .and_then(|menu| menu.drive_panel.as_ref())
+            {
+                return panel.commands();
+            }
             let mut commands = vec![
                 ("新しいタブで開く", Command::NewTab),
                 ("新しいウィンドウで開く", Command::NewWindow),
             ];
+            #[cfg(windows)]
+            if self.settings_drive_root().is_some() {
+                commands.push(("ドライブ設定…", Command::DriveSettings));
+            }
             if self.context_menu.as_ref().is_some_and(|menu| {
                 menu.place
                     .as_ref()
@@ -391,6 +425,12 @@ impl FolderView {
         commands
     }
     fn execute_menu(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(windows)]
+        match command {
+            Command::DriveSettings => return self.check_settings_drive(None, cx),
+            Command::SetDriveMode(mode) => return self.check_settings_drive(Some(mode), cx),
+            _ => {}
+        }
         if let Some((location, expected_id)) = self
             .context_menu
             .as_ref()
@@ -536,6 +576,8 @@ impl FolderView {
             }
             Command::Refresh => self.refresh(&Refresh, window, cx),
             Command::Eject => (),
+            #[cfg(windows)]
+            Command::DriveSettings | Command::SetDriveMode(_) => unreachable!(),
             Command::Shell => {
                 let Some(path) = path else {
                     return;
@@ -592,6 +634,11 @@ impl FolderView {
         let key = event.keystroke.key.as_str();
         let command = commands.get(menu.active).map(|(_, cmd)| *cmd);
         match key {
+            #[cfg(windows)]
+            "left" if menu.drive_panel.is_some() => {
+                menu.drive_panel = None;
+                menu.active = 2;
+            }
             "escape" | "left" if menu.presets.is_some() => {
                 menu.active = menu.presets.take().unwrap().target.row;
             }
@@ -600,6 +647,11 @@ impl FolderView {
                 w.focus(&self.focus, cx);
             }
             "right" => {
+                #[cfg(windows)]
+                if matches!(command, Some(Command::DriveSettings)) {
+                    cx.stop_propagation();
+                    return self.check_settings_drive(None, cx);
+                }
                 if let Some(target) = command.and_then(|command| command.preset_target(menu.active))
                 {
                     self.open_presets(target, true, false, cx);
@@ -669,74 +721,86 @@ impl FolderView {
             .as_ref()
             .filter(|_| stacked)
             .map_or(commands.len(), |p| p.target.row + 1);
-        let main = menu_panel(layout.main, t).children(
-            commands
-                .iter()
-                .copied()
-                .enumerate()
-                .take(visible)
-                .map(|(ix, (label, command))| {
-                    let separator = ix > 0 && commands[ix - 1].1.group() != command.group();
-                    let active = ix == menu.active;
-                    let color = t.c(if active {
-                        "menu.highlight.fg"
-                    } else {
-                        "text.primary"
-                    });
-                    let target = command.preset_target(ix);
-                    div()
-                        .when(separator, |d| {
-                            d.child(
-                                div()
-                                    .h(px(1.))
-                                    .mx(px(8.))
-                                    .my(px(4.))
-                                    .bg(t.c("border.subtle")),
-                            )
-                        })
-                        .child(
+        #[cfg(windows)]
+        let settings = menu.drive_panel.as_ref();
+        #[cfg(windows)]
+        let width = if settings.is_some() {
+            px(316.).min(window.viewport_size().width)
+        } else {
+            layout.main
+        };
+        #[cfg(not(windows))]
+        let width = layout.main;
+        let main = menu_panel(width, t);
+        #[cfg(windows)]
+        let main = main.when_some(settings, |d, panel| d.child(panel.header(t)));
+        let main = main.children(commands.iter().copied().enumerate().take(visible).map(
+            |(ix, (label, command))| {
+                let separator = ix > 0 && commands[ix - 1].1.group() != command.group();
+                let active = ix == menu.active;
+                let color = t.c(if active {
+                    "menu.highlight.fg"
+                } else {
+                    "text.primary"
+                });
+                let target = command.preset_target(ix);
+                let row = div();
+                #[cfg(windows)]
+                let row = row.when_some(settings, |d, panel| d.child(panel.checkmark(command, cx)));
+                div()
+                    .when(separator, |d| {
+                        d.child(
                             div()
-                                .id(("menu-command", ix))
-                                .debug_selector(move || format!("context-menu-command-{ix}"))
-                                .h(row_height)
-                                .pl(px(10.))
-                                .when(target.is_none(), |d| d.pr(px(10.)))
-                                .flex()
-                                .items_center()
-                                .gap(px(8.))
-                                .rounded(px(4.))
-                                .text_color(color)
-                                .when(active, |d| d.bg(t.c("menu.highlight.bg")))
-                                .on_mouse_move(
-                                    cx.listener(move |this, _, _, cx| this.hover_command(ix, cx)),
-                                )
-                                .cursor_pointer()
-                                .child(div().flex_1().child(label))
-                                .child(
-                                    div()
-                                        .text_size(px(11.))
-                                        .text_color(t.c(if active {
-                                            "menu.highlight.kbd"
-                                        } else {
-                                            "text.muted"
-                                        }))
-                                        .child(command.shortcut()),
-                                )
-                                .when_some(target, |d, target| {
-                                    d.child(Self::preset_arrow(
-                                        target,
-                                        &layout,
-                                        color,
-                                        menu.presets.as_ref().is_some_and(|p| p.target == target),
-                                        cx,
-                                    ))
-                                })
-                                .on_click(cx.listener(move |this, _, w, cx| {
-                                    this.execute_menu(command, w, cx)
-                                })),
+                                .h(px(1.))
+                                .mx(px(8.))
+                                .my(px(4.))
+                                .bg(t.c("border.subtle")),
                         )
-                }),
-        );
+                    })
+                    .child(
+                        row.id(("menu-command", ix))
+                            .debug_selector(move || format!("context-menu-command-{ix}"))
+                            .h(row_height)
+                            .pl(px(10.))
+                            .when(target.is_none(), |d| d.pr(px(10.)))
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .rounded(px(4.))
+                            .text_color(color)
+                            .when(active, |d| d.bg(t.c("menu.highlight.bg")))
+                            .on_mouse_move(
+                                cx.listener(move |this, _, _, cx| this.hover_command(ix, cx)),
+                            )
+                            .cursor_pointer()
+                            .child(div().flex_1().child(label))
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(t.c(if active {
+                                        "menu.highlight.kbd"
+                                    } else {
+                                        "text.muted"
+                                    }))
+                                    .child(command.shortcut()),
+                            )
+                            .when_some(target, |d, target| {
+                                d.child(Self::preset_arrow(
+                                    target,
+                                    &layout,
+                                    color,
+                                    menu.presets.as_ref().is_some_and(|p| p.target == target),
+                                    cx,
+                                ))
+                            })
+                            .on_click(
+                                cx.listener(move |this, _, w, cx| {
+                                    this.execute_menu(command, w, cx)
+                                }),
+                            ),
+                    )
+            },
+        ));
         let popup = div()
             .id("context-menu")
             .debug_selector(|| "context-menu".into())
@@ -838,6 +902,8 @@ impl Command {
                 }
             }
             Self::Refresh => "F5",
+            #[cfg(windows)]
+            Self::SetDriveMode(mode) => drive_settings::limit_label(mode),
             Self::Copy => {
                 if cfg!(target_os = "macos") {
                     "⌘C"

@@ -1,6 +1,7 @@
-//! Warm pCloud's own cache through the mounted path, keeping Photos on the original file.
+//! Warm the drive provider's cache through the mounted path, keeping Photos on the original file.
 //! One lazy worker per shared media cache, one replaceable pending batch, no disk copies.
 use super::*;
+use crate::settings_data::DriveId;
 use async_channel::{Receiver, Sender};
 use std::{
     io::{self, Read},
@@ -31,6 +32,7 @@ impl Priority {
         }
         jobs.iter()
             .enumerate()
+            .filter(|(_, job)| job.key.drive == self.scope.drive)
             .filter_map(|(ix, job)| self.order.get(&job.key.path).map(|&rank| (rank, ix)))
             .min()
             .map(|(_, ix)| ix)
@@ -60,7 +62,7 @@ impl Prefetcher {
             let foreground = foreground.clone();
             // A failed spawn disconnects the channel and leaves explicit opens unaffected.
             let _ = std::thread::Builder::new()
-                .name("pcloud-prefetch".into())
+                .name("cloud-prefetch".into())
                 .spawn(move || run(rx, results, foreground));
             tx
         });
@@ -74,12 +76,14 @@ impl MediaCache {
         images: impl Iterator<Item = (&'a Entry, bool)>,
         scope: &MediaScope,
     ) {
+        let Some(drive) = scope.drive else { return };
         let generation = scope.generation.load(Ordering::Relaxed);
         let mut requests = Vec::new();
         let mut order = HashMap::new();
         for (entry, decode) in images {
             order.insert(entry.path.clone(), order.len());
             let key = Key {
+                drive: Some(drive),
                 path: entry.path.clone(),
                 modified: entry.modified,
                 len: entry.size,
@@ -124,7 +128,7 @@ impl MediaCache {
 }
 
 fn same_version(a: &Key, b: &Key) -> bool {
-    a.path == b.path && a.modified == b.modified && a.len == b.len
+    a.drive == b.drive && a.path == b.path && a.modified == b.modified && a.len == b.len
 }
 
 impl Queue {
@@ -176,6 +180,7 @@ impl WorkerQueue {
     pub(super) fn remember_source(&self, key: &Key, bytes: Vec<u8>) {
         let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(p) = &queue.priority
+            && key.drive == p.scope.drive
             && p.scope.generation.load(Ordering::Relaxed) == p.generation
             && p.order.contains_key(&key.path)
         {
@@ -218,6 +223,7 @@ fn run(rx: Receiver<Vec<Request>>, results: Sender<Completed>, foreground: Arc<W
                 break;
             }
             let key = &job.key;
+            let Some(drive) = key.drive else { continue };
             let warm = recent
                 .iter()
                 .any(|(k, at)| k == key && at.elapsed() < Duration::from_secs(60));
@@ -268,9 +274,15 @@ fn run(rx: Receiver<Vec<Request>>, results: Sender<Completed>, foreground: Arc<W
                         .any(|k| k.kind == Kind::Preview || same_version(k, key))
             };
             let read = if let Some(bytes) = saved {
-                Ok(Some(bytes))
+                // A drive can be swapped while the folder remains open.
+                // Revalidate its directory without re-reading the image.
+                if key.path.parent().and_then(crate::cloud_drive::probe) == Some(drive) {
+                    Ok(Some(bytes))
+                } else {
+                    Err(io::ErrorKind::PermissionDenied.into())
+                }
             } else {
-                read_source(key, decode, &mut scratch, needed)
+                read_source(drive, key, decode, &mut scratch, needed)
             };
             if read.is_ok() {
                 if recent.len() == REMEMBER {
@@ -296,6 +308,7 @@ fn run(rx: Receiver<Vec<Request>>, results: Sender<Completed>, foreground: Arc<W
 }
 
 fn read_source(
+    drive: DriveId,
     key: &Key,
     decode: bool,
     scratch: &mut [u8],
@@ -304,7 +317,7 @@ fn read_source(
     if !current() {
         return Err(io::ErrorKind::Interrupted.into());
     }
-    let file = crate::pcloud::open_regular(&key.path)?;
+    let file = crate::cloud_drive::open_regular(&key.path, drive)?;
     let size = key.len.ok_or(io::ErrorKind::InvalidData)?;
     if !valid_file(&file, key) {
         return Err(io::ErrorKind::InvalidData.into());
@@ -359,7 +372,7 @@ mod tests {
     use std::io::Cursor;
 
     #[test]
-    fn pcloud_warming_is_cancellable_bounded_and_does_not_keep_raw_data() {
+    fn cloud_warming_is_cancellable_bounded_and_does_not_keep_raw_data() {
         let data = vec![7; CHUNK + 19];
         let mut scratch = vec![0; CHUNK];
         let mut input = Cursor::new(&data);
@@ -409,6 +422,7 @@ mod tests {
     fn make_job(name: &str, kind: Kind, scope: &MediaScope) -> Job {
         Job {
             key: Key {
+                drive: scope.drive,
                 path: name.into(),
                 kind,
                 modified: None,
@@ -421,7 +435,34 @@ mod tests {
     }
 
     #[test]
-    fn pcloud_in_flight_preview_promotes_to_demand_and_retries_failures() {
+    fn cloud_replacement_cannot_inherit_sources_or_in_flight_previews() {
+        let volume = DriveId {
+            letter: b'P',
+            serial: 1,
+            fingerprint: 2,
+        };
+        let mut scope = MediaScope::new();
+        scope.drive = Some(volume);
+        let warm = make_job("same.png", Kind::Preview, &scope);
+        let mut queue = Queue::new(2);
+        queue.sources.insert(&warm.key, vec![1; 100]);
+        queue.preloading = Some(Flight {
+            key: warm.key.clone(),
+            demand: None,
+        });
+        scope.drive = Some(DriveId {
+            fingerprint: 3,
+            ..volume
+        });
+        let new = make_job("same.png", Kind::Preview, &scope);
+        assert!(queue.sources.take(&new.key).is_none());
+        queue.push(new.clone());
+        assert_eq!(queue.pop().unwrap().key, new.key);
+        assert!(queue.preloading.unwrap().demand.is_none());
+    }
+
+    #[test]
+    fn cloud_in_flight_preview_promotes_to_demand_and_retries_failures() {
         let worker = WorkerQueue::new();
         for success in [true, false] {
             let predicted = MediaScope::new();
@@ -454,7 +495,7 @@ mod tests {
     }
 
     #[test]
-    fn pcloud_sources_transfer_once_only_for_matching_versions_and_within_budget() {
+    fn cloud_sources_transfer_once_only_for_matching_versions_and_within_budget() {
         let mut sources = Sources::default();
         let mut k = make_job("a.jpg", Kind::Thumbnail(112), &MediaScope::new()).key;
         sources.insert(&k, vec![1; 100]);
@@ -476,7 +517,7 @@ mod tests {
     }
 
     #[test]
-    fn pcloud_queue_respects_explicit_demand_and_discards_stale_order() {
+    fn cloud_queue_respects_explicit_demand_and_discards_stale_order() {
         let predict = MediaScope::new();
         let demand = MediaScope::new();
         let mut q = Queue::new(20);
@@ -503,9 +544,10 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires a mounted pCloud Drive and SKYLIS_PCLOUD_TEST_FILE pointing to a small image"]
-    fn live_pcloud_predecode_uses_enumerated_version_and_preview_key() {
-        let path = PathBuf::from(std::env::var_os("SKYLIS_PCLOUD_TEST_FILE").unwrap());
+    #[ignore = "requires a mounted cloud drive and SKYLIS_CLOUD_TEST_FILE pointing to a small image"]
+    fn live_cloud_predecode_uses_enumerated_version_and_preview_key() {
+        let path = PathBuf::from(std::env::var_os("SKYLIS_CLOUD_TEST_FILE").unwrap());
+        let drive = crate::cloud_drive::probe(path.parent().unwrap()).unwrap();
         let entry = std::fs::read_dir(path.parent().unwrap())
             .unwrap()
             .flatten()
@@ -514,6 +556,7 @@ mod tests {
         let metadata = entry.metadata().unwrap();
         assert!(metadata.len() <= 1024 * 1024 && is_image_path(&path));
         let key = Key {
+            drive: Some(drive),
             path,
             kind: Kind::Preview,
             modified: metadata.modified().ok(),
