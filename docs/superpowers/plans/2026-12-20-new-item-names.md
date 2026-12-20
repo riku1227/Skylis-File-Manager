@@ -24,17 +24,17 @@ Keep existing names, .txt, inline rename and Escape behavior. Use local time onc
 
 ### 1. Defaults and atomic creation
 
-- [ ] Test expansion with fixed local time, literal parent, invalid tokens, overflow, legacy settings, malformed configuration, and collision retries in apps/explorer/src/naming.rs, settings_data.rs and folder/name_operations.rs. Expect missing generator before implementation.
-- [ ] Register naming in main.rs. Introduce NewItem, Templates and candidate(kind, pattern, parent, time, n) returning Result<String, String>. Share validation with rename. Store JSON on one version 1 settings line. Reject oversized edits before committing changes.
-- [ ] Pass a snapshot from folder/name_editor.rs into the worker. Run cargo test -p explorer naming and cargo test -p explorer name_operations. Expect all cases to pass. Commit the default naming support.
+- [x] Test expansion with fixed local time, literal parent, invalid tokens, overflow, legacy settings, malformed configuration, and collision retries in apps/explorer/src/naming.rs, settings_data.rs and folder/name_operations.rs. Expect missing generator before implementation.
+- [x] Register naming in main.rs. Introduce NewItem, Templates and candidate(kind, pattern, parent, time, n) returning Result<String, String>. Share validation with rename. Store JSON on one version 1 settings line. Reject oversized edits before committing changes.
+- [x] Pass a snapshot from folder/name_editor.rs into the worker. Run cargo test -p explorer naming and cargo test -p explorer name_operations. Expect all cases to pass. Commit the default naming support.
 
 ### 2. Settings editor
 
-- [ ] Use the settings window fixture in apps/explorer/src/explorer.rs to check independent defaults, typing and IME isolation. Confirm the category is missing initially.
-- [ ] Add explorer/naming_panel.rs and integrate with explorer/settings_panel.rs. Use TextInput and Preferences::change for valid edits. Keep the standard entry available and restore it if the default is deleted.
-- [ ] Run cargo test -p explorer settings. Verify the existing category and shortcut tests still pass. Commit the editor.
+- [x] Use the settings window fixture in apps/explorer/src/explorer.rs to check independent defaults, typing and IME isolation. Confirm the category is missing initially.
+- [x] Add explorer/naming_panel.rs and integrate with explorer/settings_panel.rs. Use TextInput and Preferences::change for valid edits. Keep the standard entry available and restore it if the default is deleted.
+- [x] Run cargo test -p explorer settings. Verify the existing category and shortcut tests still pass. Commit the editor.
 
 ### 3. One-off selection
 
-- [ ] Test a blank-area menu from apps/explorer/src/folder/context_menu.rs with a custom template. Check the created file and unchanged default.
-- [ ] Add a bounded template chooser, retain normal actions, and document the interaction in both READMEs. Run cargo test --workspace --locked and cargo fmt --all -- --check. Commit the one-off selection and usage notes.
+- [x] Test a blank-area menu from apps/explorer/src/folder/context_menu.rs with a custom template. Check the created file and unchanged default.
+- [x] Add a bounded template chooser, retain normal actions, and document the interaction in both READMEs. Run cargo test --workspace --locked and cargo fmt --all -- --check. Commit the one-off selection and usage notes.
