@@ -28,6 +28,7 @@ pub(super) struct NamingEditor {
     snapshot: Choices,
     popup: Option<Popup>,
     error: Option<String>,
+    dialog_error: Option<String>,
 }
 impl NamingEditor {
     pub(super) fn new(
@@ -72,6 +73,7 @@ impl NamingEditor {
             snapshot,
             popup: None,
             error: None,
+            dialog_error: None,
         }
     }
 
@@ -146,6 +148,7 @@ impl Explorer {
             return;
         }
         n.popup = Some(mode);
+        n.dialog_error = None;
         if matches!(mode, Add | Rename | Copy) {
             let item = &n.snapshot.items[n.index];
             let name = match mode {
@@ -197,8 +200,12 @@ impl Explorer {
             }
             _ => return,
         }
+        let draft_error = self.naming.error.take();
         if self.save_choices(choices, i, cx) {
             self.pick(kind, Some(i), w, cx)
+        } else {
+            self.naming.dialog_error = self.naming.error.take();
+            self.naming.error = draft_error;
         }
         cx.notify();
     }
@@ -364,6 +371,7 @@ impl Explorer {
         };
         div()
             .text_size(px(13.))
+            .line_height(px(19.))
             .child(tabs)
             .child(div().mt(px(16.)).child("テンプレート"))
             .child(
@@ -432,6 +440,7 @@ impl Explorer {
             .child(
                 row()
                     .id("naming-default")
+                    .debug_selector(|| "naming-default".into())
                     .mt(px(16.))
                     .cursor_pointer()
                     .child(
@@ -602,7 +611,7 @@ impl Explorer {
                 } else {
                     body = body.child(input(&n.name, t, cx));
                 }
-                body = body.when_some(n.error.clone(), |d, msg| {
+                body = body.when_some(n.dialog_error.clone(), |d, msg| {
                     d.child(div().text_color(t.c("danger.fg")).child(msg))
                 });
             }
@@ -635,14 +644,30 @@ impl Explorer {
                     )
                     .when(confirm, |d| {
                         d.child(
-                            button(if mode == Delete { "削除" } else { "保存" }, t)
+                            div()
+                                .id("naming-confirm")
+                                .debug_selector(move || {
+                                    if mode == Delete {
+                                        "削除".into()
+                                    } else {
+                                        "保存".into()
+                                    }
+                                })
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .h(px(30.))
+                                .px(px(14.))
+                                .rounded(px(6.))
+                                .cursor_pointer()
+                                .child(if mode == Delete { "削除" } else { "保存" })
                                 .bg(t.c(if mode == Delete {
                                     "danger.solid"
                                 } else {
                                     "button.primary.bg"
                                 }))
                                 .text_color(t.c("text.on-accent"))
-                                .hover(|s| s.bg(t.c("button.primary.hover.bg")))
+                                .hover(|s| s.opacity(0.88))
                                 .on_click(cx.listener(|view, _, w, cx| view.confirm_naming(w, cx))),
                         )
                     }),
@@ -674,7 +699,9 @@ fn row() -> gpui::Div {
     div().flex().items_center().gap(px(8.))
 }
 fn button(label: &'static str, t: Theme) -> gpui::Stateful<gpui::Div> {
-    button_base(label, t).child(label)
+    button_base(label, t)
+        .debug_selector(move || label.into())
+        .child(label)
 }
 fn button_base(id: impl Into<gpui::ElementId>, t: Theme) -> gpui::Stateful<gpui::Div> {
     div()

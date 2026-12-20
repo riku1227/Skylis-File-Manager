@@ -1260,6 +1260,66 @@ mod tests {
     }
 
     #[gpui::test]
+    fn settings_naming_add_default_and_delete_by_click(cx: &mut gpui::TestAppContext) {
+        let window = settings_key_window(cx);
+        window
+            .update(cx, |probe, _, cx| {
+                probe.explorer.update(cx, |view, cx| {
+                    view.select_settings_category(
+                        settings_panel::SettingsCategory::Naming.index(),
+                        cx,
+                    );
+                })
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.simulate_resize(gpui::size(px(960.), px(700.)));
+        click_setting(&mut visual, "＋ 追加");
+        visual.simulate_input("作業用");
+        click_setting(&mut visual, "保存");
+        let choices = |visual: &mut gpui::VisualTestContext| {
+            visual.update(|_, cx| {
+                cx.global::<crate::settings::SharedPreferences>()
+                    .0
+                    .read(cx)
+                    .value
+                    .naming
+                    .folders
+                    .clone()
+            })
+        };
+        assert_eq!(choices(&mut visual).items[1].name, "作業用");
+        assert_eq!(choices(&mut visual).default, 0);
+        // A rejected duplicate must not disable the underlying editor after cancellation.
+        click_setting(&mut visual, "＋ 追加");
+        visual.simulate_input("作業用");
+        click_setting(&mut visual, "保存");
+        click_setting(&mut visual, "キャンセル");
+        let area = visual.debug_bounds("settings-body").unwrap();
+        let toggle = visual.debug_bounds("naming-default").unwrap();
+        assert!(
+            area.contains(&toggle.center()),
+            "default toggle {toggle:?} clipped by {area:?}"
+        );
+        click_setting(&mut visual, "naming-default");
+        assert_eq!(choices(&mut visual).default, 1);
+        click_setting(&mut visual, "プリセットから選ぶ ⌄");
+        click_setting(&mut visual, "日本語の日付");
+        assert_eq!(
+            choices(&mut visual).items[1].pattern,
+            "{YYYY}年{MM}月{DD}日"
+        );
+        click_setting(&mut visual, "•••");
+        click_setting(&mut visual, "削除");
+        click_setting(&mut visual, "削除");
+        assert_eq!(
+            choices(&mut visual),
+            crate::naming::Templates::default().folders
+        );
+    }
+
+    #[gpui::test]
     fn settings_categories_only_change_visible_content(cx: &mut gpui::TestAppContext) {
         let window = settings_key_window(cx);
         let before = window

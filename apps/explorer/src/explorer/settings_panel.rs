@@ -249,8 +249,9 @@ impl Explorer {
                             .text_color(t.c("text.secondary")),
                     )
                     .child(*title)
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                    .on_click(cx.listener(move |this, _, window, cx| {
                         cx.stop_propagation();
+                        window.focus(&this.settings_focus, cx);
                         this.select_settings_category(index, cx);
                         this.settings_scroll.set_offset(gpui::point(px(0.), px(0.)));
                         cx.notify();
