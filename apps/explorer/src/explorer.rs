@@ -74,6 +74,7 @@ pub struct Explorer {
     settings_presence: crate::motion::Presence<()>,
     settings_content_generation: usize,
     settings_scroll: gpui::ScrollHandle,
+    settings_nav_scroll: gpui::ScrollHandle,
     settings_focus: FocusHandle,
     fallback_focus: FocusHandle,
     last_saved_theme: ThemeMode,
@@ -370,6 +371,7 @@ impl Explorer {
             settings_presence: Default::default(),
             settings_content_generation: 0,
             settings_scroll: gpui::ScrollHandle::new(),
+            settings_nav_scroll: gpui::ScrollHandle::new(),
             settings_focus: cx.focus_handle(),
             fallback_focus: cx.focus_handle(),
             tab_subscriptions: Default::default(),
@@ -421,7 +423,6 @@ impl Explorer {
         }
         if let Some(category) = category {
             self.select_settings_category(category, cx);
-            self.settings_scroll.set_offset(gpui::point(px(0.), px(0.)));
         }
         #[cfg(windows)]
         {
@@ -614,12 +615,8 @@ impl Render for Explorer {
                 }
             }))
             .on_action(cx.listener(|this, _: &crate::OpenPermissions, w, cx| {
-                if cfg!(target_os = "macos") {
-                    this.open_settings(
-                        Some(settings_panel::SettingsCategory::MacPermissions.index()),
-                        w,
-                        cx,
-                    );
+                if let Some(page) = settings_panel::SettingsCategory::MacPermissions.index() {
+                    this.open_settings(Some(page), w, cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &OpenSettings, w, cx| {
@@ -1006,7 +1003,7 @@ mod tests {
             .update(cx, |probe, w, cx| {
                 probe.explorer.update(cx, |view, cx| {
                     view.select_settings_category(
-                        settings_panel::SettingsCategory::Naming.index(),
+                        settings_panel::SettingsCategory::Naming.index().unwrap(),
                         cx,
                     );
                     view.choose_naming(true, crate::naming::Preset::Standard, w, cx);
@@ -1027,7 +1024,7 @@ mod tests {
             .update(cx, |probe, w, cx| {
                 assert_eq!(
                     probe.explorer.read(cx).settings_category,
-                    settings_panel::SettingsCategory::Naming.index()
+                    settings_panel::SettingsCategory::Naming.index().unwrap()
                 );
                 input.update(cx, |field, cx| {
                     field.replace_and_mark_text_in_range(Some(0..2), "編集中", None, w, cx)
@@ -1073,7 +1070,12 @@ mod tests {
             .read_with(cx, |probe, cx| {
                 let view = probe.explorer.read(cx);
                 assert!(view.settings_open);
-                assert_eq!(view.settings_category, 4);
+                assert_eq!(
+                    view.settings_category,
+                    settings_panel::SettingsCategory::MacPermissions
+                        .index()
+                        .unwrap()
+                );
                 assert_eq!(
                     view.tabs[view.active]
                         .read(cx)
@@ -1277,7 +1279,7 @@ mod tests {
             .update(cx, |probe, _, cx| {
                 probe.explorer.update(cx, |view, cx| {
                     view.select_settings_category(
-                        settings_panel::SettingsCategory::Naming.index(),
+                        settings_panel::SettingsCategory::Naming.index().unwrap(),
                         cx,
                     );
                 })
@@ -1348,9 +1350,10 @@ mod tests {
             "settings-theme-system",
             "settings-row-downloads",
             "settings-row-high-refresh",
-            "settings-row-performance",
+            "フォルダー",
+            "settings-row-restore-tabs",
         ];
-        for category in [1, 2, 3, 0] {
+        for category in [1, 2, 3, 4, 0] {
             click_setting(
                 &mut visual,
                 [
@@ -1358,6 +1361,7 @@ mod tests {
                     "settings-category-1",
                     "settings-category-2",
                     "settings-category-3",
+                    "settings-category-4",
                 ][category],
             );
             for (index, selector) in selectors.iter().enumerate() {
@@ -1401,7 +1405,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn tab_bar_left_spacer_can_be_toggled_in_appearance_settings(cx: &mut gpui::TestAppContext) {
+    fn tab_bar_left_spacer_can_be_toggled_in_startup_settings(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| cx.set_reduce_motion(true));
         let window = settings_key_window(cx);
         let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
@@ -1423,19 +1427,8 @@ mod tests {
         assert_eq!(spacer.size.width, px(40.));
         assert_eq!(spacer.size.height, px(38.));
         assert_eq!(strip_before.left() - spacer.right(), px(4.));
-        // The new row follows the theme/density sections (and the test-only
-        // load-error banner) in the scrollable body, so scroll it into view:
-        // children are title, error banner, theme, density, then this row.
-        window
-            .update(cx, |probe, _, cx| {
-                probe.explorer.update(cx, |view, cx| {
-                    view.settings_scroll.scroll_to_item(4);
-                    cx.notify();
-                });
-            })
-            .unwrap();
-        visual.update(|w, cx| w.draw(cx).clear(cx));
-
+        click_setting(&mut visual, "settings-category-4");
+        assert!(visual.debug_bounds("settings-row-restore-tabs").is_some());
         click_setting(&mut visual, "settings-row-tab-bar-left-spacer");
         window
             .read_with(cx, |p, cx| {
@@ -1481,7 +1474,7 @@ mod tests {
                 p.explorer.read(cx).preferences.read(cx).value.clone()
             })
             .unwrap();
-        let last_category = settings_panel::SettingsCategory::Startup.index();
+        let last_category = settings_panel::PAGES.len() - 1;
         for (key, category) in [("up", last_category), ("down", 0), ("down", 1)] {
             cx.simulate_keystrokes(window.into(), key);
             window
@@ -1494,8 +1487,12 @@ mod tests {
                 .unwrap();
         }
         for (key, category, selector) in [
-            ("9", last_category, "settings-row-restore-tabs"),
-            ("8", 3, "settings-row-performance"),
+            (
+                "9",
+                settings_panel::SettingsCategory::Startup.index().unwrap(),
+                "settings-row-restore-tabs",
+            ),
+            ("8", 2, "settings-row-performance"),
             ("7", 2, "settings-row-smooth-scroll"),
             ("6", 2, "settings-row-high-refresh"),
             ("5", 1, "settings-row-sizes"),
@@ -1561,16 +1558,17 @@ mod tests {
         let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
         for (width, height) in [(640., 360.), (900., 600.), (480., 360.)] {
             visual.simulate_resize(gpui::size(px(width), px(height)));
-            for category in 0..if cfg!(windows) { 5 } else { 4 } {
-                click_setting(
-                    &mut visual,
-                    [
-                        "settings-category-0",
-                        "settings-category-1",
-                        "settings-category-2",
-                        "settings-category-3",
-                        "settings-category-4",
-                    ][category],
+            for _ in settings_panel::PAGES {
+                visual.simulate_keystrokes("down");
+                visual.update(|w, cx| w.draw(cx).clear(cx));
+                let index = window
+                    .read_with(cx, |p, cx| p.explorer.read(cx).settings_category)
+                    .unwrap();
+                let navigation = visual.debug_bounds("settings-navigation").unwrap();
+                let selected = visual.debug_bounds("active-settings-category").unwrap();
+                assert!(
+                    selected.top() >= navigation.top() && selected.bottom() <= navigation.bottom(),
+                    "{width}x{height} page {index}: {selected:?} / {navigation:?}"
                 );
                 let panel = visual.debug_bounds("settings-panel").unwrap();
                 let body = visual.debug_bounds("settings-body").unwrap();
@@ -1933,7 +1931,10 @@ mod tests {
             cx.simulate_keystrokes(window.into(), key);
             window
                 .read_with(cx, |p, cx| {
-                    assert_eq!(p.explorer.read(cx).settings_category, 2)
+                    assert_eq!(
+                        p.explorer.read(cx).settings_category,
+                        settings_panel::SettingsCategory::Folders.index().unwrap()
+                    )
                 })
                 .unwrap();
         }

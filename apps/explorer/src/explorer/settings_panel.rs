@@ -1,69 +1,145 @@
 use super::*;
-use crate::motion;
-use gpui::{Animation, AnimationExt};
+use crate::{motion, settings_data::Settings};
+use gpui::{Animation, AnimationExt, Div, FontWeight, Role, SharedString, Toggled};
+
+mod integration;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum SettingsCategory {
     Appearance,
     Folders,
-    Motion,
-    Developer,
+    Performance,
+    Naming,
+    Startup,
     WindowsIntegration,
     MacFinderIntegration,
     MacPermissions,
-    Startup,
-    Naming,
 }
 
-fn categories() -> Vec<(
-    SettingsCategory,
-    &'static str,
-    &'static str,
-    std::ops::Range<usize>,
-)> {
-    use SettingsCategory::*;
-    let mut pages = vec![
-        (Appearance, "外観と表示", "icons/desktop.svg", 0..2),
-        (
-            Folders,
-            "フォルダーと一覧",
-            "icons/folder-outline.svg",
-            2..5,
-        ),
-        (Motion, "描画とスクロール", "icons/activity.svg", 5..7),
-        (Developer, "開発者向け", "icons/code.svg", 7..8),
-    ];
-    if cfg!(windows) {
-        pages.push((WindowsIntegration, "Windows連携", "icons/link.svg", 8..8));
-    }
-    if cfg!(target_os = "macos") {
-        pages.push((MacPermissions, "macOSアクセス権限", "icons/link.svg", 8..8));
-        pages.push((MacFinderIntegration, "Finder連携", "icons/link.svg", 8..8));
-    }
-    pages.push((Naming, "新規作成", "icons/edit.svg", 8..8));
-    pages.push((Startup, "起動", "icons/desktop.svg", 8..9));
-    pages
+#[derive(Clone, Copy)]
+enum Setting {
+    Theme,
+    Density,
+    Downloads,
+    Gallery,
+    Sizes,
+    LegacyIo,
+    HighRefresh,
+    SmoothScroll,
+    PerformanceOverlay,
+    RestoreTabs,
+    TabSpacer,
 }
+
+pub(super) struct Page {
+    category: SettingsCategory,
+    title: &'static str,
+    icon: &'static str,
+    rows: &'static [(Option<&'static str>, Setting)],
+}
+
+// Keep each shortcut next to its row. Moving a row also moves keyboard navigation.
+pub(super) const PAGES: &[Page] = {
+    use Setting::*;
+    use SettingsCategory::*;
+    &[
+        Page {
+            category: Appearance,
+            title: "外観と表示",
+            icon: "icons/desktop.svg",
+            rows: &[(Some("1"), Theme), (Some("2"), Density)],
+        },
+        Page {
+            category: Folders,
+            title: "一覧とファイル操作",
+            icon: "icons/folder-outline.svg",
+            rows: &[
+                (Some("3"), Downloads),
+                (Some("4"), Gallery),
+                (Some("5"), Sizes),
+                #[cfg(any(windows, target_os = "macos"))]
+                (None, LegacyIo),
+            ],
+        },
+        Page {
+            category: Performance,
+            title: "パフォーマンス",
+            icon: "icons/activity.svg",
+            rows: &[
+                (Some("6"), HighRefresh),
+                (Some("7"), SmoothScroll),
+                (Some("8"), PerformanceOverlay),
+            ],
+        },
+        Page {
+            category: Naming,
+            title: "新規作成",
+            icon: "icons/edit.svg",
+            rows: &[],
+        },
+        Page {
+            category: Startup,
+            title: "起動とタブ",
+            icon: "icons/restore.svg",
+            rows: &[(Some("9"), RestoreTabs), (None, TabSpacer)],
+        },
+        #[cfg(windows)]
+        Page {
+            category: WindowsIntegration,
+            title: "Windows 連携",
+            icon: "icons/link.svg",
+            rows: &[],
+        },
+        #[cfg(target_os = "macos")]
+        Page {
+            category: MacPermissions,
+            title: "macOS アクセス権限",
+            icon: "icons/eye.svg",
+            rows: &[],
+        },
+        #[cfg(target_os = "macos")]
+        Page {
+            category: MacFinderIntegration,
+            title: "Finder 連携",
+            icon: "icons/link.svg",
+            rows: &[],
+        },
+    ]
+};
 
 impl SettingsCategory {
-    pub(super) fn index(self) -> usize {
-        categories()
-            .iter()
-            .position(|(category, ..)| *category == self)
-            .expect("settings category available on this platform")
+    pub(super) fn index(self) -> Option<usize> {
+        PAGES.iter().position(|p| p.category == self)
+    }
+}
+
+impl Setting {
+    fn activate(self, s: &mut Settings) {
+        match self {
+            Self::Theme => s.theme = s.theme.next(),
+            Self::Density => s.compact = !s.compact,
+            Self::Downloads => s.group_downloads = !s.group_downloads,
+            Self::Gallery => s.auto_gallery = !s.auto_gallery,
+            Self::Sizes => s.automatic_sizes = !s.automatic_sizes,
+            Self::LegacyIo => s.use_legacy_os_io = !s.use_legacy_os_io,
+            Self::HighRefresh => s.high_refresh_rate = !s.high_refresh_rate,
+            Self::SmoothScroll => s.smooth_scroll = !s.smooth_scroll,
+            Self::PerformanceOverlay => s.performance_overlay = !s.performance_overlay,
+            Self::RestoreTabs => s.restore_tabs = !s.restore_tabs,
+            Self::TabSpacer => s.tab_bar_left_spacer = !s.tab_bar_left_spacer,
+        }
     }
 }
 
 impl Explorer {
-    pub(super) fn select_settings_category(&mut self, category: usize, cx: &mut Context<Self>) {
-        if self.settings_category != category {
-            self.settings_category = category;
+    pub(super) fn select_settings_category(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(page) = PAGES.get(index) else { return };
+        self.settings_nav_scroll.scroll_to_item(index);
+        self.settings_scroll.set_offset(gpui::point(px(0.), px(0.)));
+        if self.settings_category != index {
+            self.settings_category = index;
             self.settings_content_generation = self.settings_content_generation.wrapping_add(1);
-            if cfg!(target_os = "macos")
-                && categories()
-                    .get(category)
-                    .is_some_and(|(cat, ..)| *cat == SettingsCategory::MacFinderIntegration)
-            {
+            if page.category == SettingsCategory::MacFinderIntegration {
                 self.preferences.update(cx, |p, cx| {
                     if p.macos_finder_extension_state
                         == crate::macos_finder_integration::ExtensionState::Unknown
@@ -73,6 +149,118 @@ impl Explorer {
                 });
             }
         }
+        cx.notify();
+    }
+
+    fn settings_key(&mut self, event: &gpui::KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
+        let key = event.keystroke.key.as_str();
+        if event.keystroke.modifiers.modified()
+            || (PAGES[self.settings_category].category == SettingsCategory::Naming
+                && self.naming.editing(w, cx)
+                && (key != "escape" || self.naming.pattern.read(cx).is_composing()))
+        {
+            return;
+        }
+        match key {
+            "escape" => self.close_settings(w, cx),
+            "up" | "down" => {
+                let step = if key == "down" { 1 } else { PAGES.len() - 1 };
+                self.select_settings_category((self.settings_category + step) % PAGES.len(), cx);
+            }
+            _ => {
+                for (index, page) in PAGES.iter().enumerate() {
+                    if let Some((row, &(_, setting))) = page
+                        .rows
+                        .iter()
+                        .enumerate()
+                        .find(|(_, (shortcut, _))| *shortcut == Some(key))
+                    {
+                        self.select_settings_category(index, cx);
+                        // The title and any error message share a single scroll item.
+                        self.settings_scroll.scroll_to_item(row + 1);
+                        self.preferences
+                            .update(cx, |p, cx| p.change(|s| setting.activate(s), cx));
+                        cx.stop_propagation();
+                        return;
+                    }
+                }
+                return;
+            }
+        }
+        cx.stop_propagation();
+    }
+
+    fn settings_navigation(
+        &self,
+        narrow: bool,
+        t: Theme,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<Div> {
+        let mut nav = div()
+            .id("settings-navigation")
+            .debug_selector(|| "settings-navigation".into())
+            .track_scroll(&self.settings_nav_scroll)
+            .w(px(if narrow { 128. } else { 184. }))
+            .flex_shrink_0()
+            .h_full()
+            .overflow_y_scroll()
+            .p(px(8.))
+            .bg(t.c("surface.chrome"))
+            .border_r_1()
+            .border_color(t.c("border.subtle"));
+        for (index, page) in PAGES.iter().enumerate() {
+            let active = self.settings_category == index;
+            let color = t.c(if active {
+                "accent.fg"
+            } else {
+                "text.secondary"
+            });
+            nav = nav.child(
+                div()
+                    .id(("settings-category", index))
+                    .debug_selector(move || format!("settings-category-{index}"))
+                    .role(Role::Tab)
+                    .aria_label(page.title)
+                    .aria_selected(active)
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .px(px(9.))
+                    .py(px(10.))
+                    .mb(px(4.))
+                    .rounded(px(6.))
+                    .text_size(px(12.))
+                    .cursor_pointer()
+                    .when(active, |d| {
+                        d.bg(t.c("accent.soft"))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(color)
+                    })
+                    .when(!active, |d| d.hover(|s| s.bg(t.c("state.hover"))))
+                    .child(
+                        svg()
+                            .path(page.icon)
+                            .size(px(16.))
+                            .flex_shrink_0()
+                            .text_color(color),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .when(active, |d| {
+                                d.debug_selector(|| "active-settings-category".into())
+                            })
+                            .child(page.title),
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        window.focus(&this.settings_focus, cx);
+                        this.select_settings_category(index, cx);
+                    })),
+            );
+        }
+        nav
     }
     pub(super) fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settings_open = false;
@@ -101,171 +289,41 @@ impl Explorer {
         if let Some(dialog) = &self.drive_settings {
             return self.render_drive_settings(dialog, t, progress, live, cx);
         }
-        let narrow = window.viewport_size().width < px(560.);
+        let page = &PAGES[self.settings_category];
+        let narrow = window.viewport_size().width < px(600.);
         let session_error = crate::session::error(cx);
         let p = self.preferences.read(cx);
-        let value = p.value.clone();
-        let error = match (p.error.clone(), session_error) {
-            (Some(a), Some(b)) => Some(format!("{a}\n{b}")),
-            (a, b) => a.or(b),
-        };
-        let integration = p.folder_integration.clone();
-        let integration_busy = p.integration_busy;
-        let integration_error = p.integration_error.clone();
-        let refresh_description =
-            refresh_description(self.display_interval, value.high_refresh_rate);
-        let rows = [
-            (
-                "テーマ",
-                "システム設定に追従、ライト、ダークを切り替えます",
-                false,
-                "",
-            ),
-            (
-                "コンパクト表示",
-                "ファイル一覧とギャラリーの表示密度",
-                value.compact,
-                if value.compact {
-                    "コンパクト"
+        let mut heading = div().mb(px(16.)).child(
+            div()
+                .text_size(px(18.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(if page.category == SettingsCategory::Naming {
+                    "新規作成時の名前"
                 } else {
-                    "標準"
-                },
-            ),
-            (
-                "ダウンロードの日付グループ",
-                "ダウンロードを新しい順に日付でまとめます",
-                value.group_downloads,
-                if value.group_downloads {
-                    "有効"
-                } else {
-                    "無効"
-                },
-            ),
-            (
-                "画像フォルダーの自動ギャラリー",
-                "ファイルの80%以上が画像のときに切り替えます",
-                value.auto_gallery,
-                if value.auto_gallery {
-                    "有効"
-                } else {
-                    "無効"
-                },
-            ),
-            (
-                "フォルダーサイズの自動計算",
-                "手動は必要なときだけ計算。ネットワークは常に手動です",
-                value.automatic_sizes,
-                if value.automatic_sizes {
-                    "自動"
-                } else {
-                    "手動"
-                },
-            ),
-            (
-                "高リフレッシュレート対応",
-                refresh_description.as_str(),
-                value.high_refresh_rate,
-                if value.high_refresh_rate {
-                    "有効"
-                } else {
-                    "最大60fps"
-                },
-            ),
-            (
-                "滑らかなスクロール",
-                if crate::motion_preferences::reduce_motion_status(cx)
-                    == crate::motion_preferences::ReduceMotionStatus::Unknown
-                {
-                    "一覧とギャラリーに適用（OSの動作低減設定は取得できません）"
-                } else {
-                    "一覧とギャラリーのホイール操作を滑らかにします"
-                },
-                value.smooth_scroll,
-                if !value.smooth_scroll {
-                    "無効"
-                } else if cx.reduce_motion() {
-                    "OS設定により停止中"
-                } else {
-                    "有効"
-                },
-            ),
-            (
-                "パフォーマンス表示",
-                "FPSは描画送信回数（表示の更新分を除外）、メモリはアプリ全体の常駐量です",
-                value.performance_overlay,
-                if value.performance_overlay {
-                    "有効"
-                } else {
-                    "無効"
-                },
-            ),
-        ];
-
-        let mut rows = rows.to_vec();
-        rows.push((
-            "前回のタブを復元",
-            "起動時に前回のウィンドウとタブを開きます。サイズと位置は常に記憶します",
-            value.restore_tabs,
-            if value.restore_tabs {
-                "有効"
-            } else {
-                "無効"
-            },
-        ));
-        let categories = categories();
-        let category_count = categories.len();
-        let setting_count = rows.len();
-        let numbered_page = !categories[self.settings_category].3.is_empty();
-        let mut nav = div()
-            .id("settings-navigation")
-            .w(px(if narrow { 124. } else { 166. }))
-            .flex_shrink_0()
-            .h_full()
-            .overflow_y_scroll()
-            .p(px(8.))
-            .bg(t.c("surface.chrome"))
-            .border_r_1()
-            .border_color(t.c("border.subtle"));
-        for (index, (_, title, icon, _)) in categories.iter().enumerate() {
-            nav = nav.child(
+                    page.title
+                }),
+        );
+        for error in [p.error.as_ref(), session_error.as_ref()]
+            .into_iter()
+            .flatten()
+        {
+            heading = heading.child(
                 div()
-                    .id(("settings-category", index))
-                    .debug_selector(move || format!("settings-category-{index}").into())
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .px(px(8.))
-                    .py(px(12.))
-                    .mb(px(4.))
+                    .mt(px(10.))
+                    .p(px(10.))
                     .rounded(px(6.))
-                    .border_l_2()
-                    .border_color(gpui::transparent_black())
-                    .text_size(px(12.))
-                    .cursor_pointer()
-                    .when(index == self.settings_category, |d| {
-                        d.bg(t.c("surface.chip-selected"))
-                            .border_color(t.c("accent.fg"))
-                            .text_color(t.c("accent.fg"))
-                    })
-                    .hover(|s| s.bg(t.c("state.hover")))
-                    .child(
-                        svg()
-                            .path(*icon)
-                            .size(px(16.))
-                            .flex_shrink_0()
-                            .text_color(t.c("text.secondary")),
-                    )
-                    .child(*title)
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        cx.stop_propagation();
-                        window.focus(&this.settings_focus, cx);
-                        this.select_settings_category(index, cx);
-                        this.settings_scroll.set_offset(gpui::point(px(0.), px(0.)));
-                        cx.notify();
-                    })),
+                    .bg(t.c("danger.fg").opacity(0.12))
+                    .text_color(t.c("danger.fg"))
+                    .child(error.clone()),
             );
         }
-        let (category, title, _, range) = &categories[self.settings_category];
+        let help = if p.error.is_some() {
+            "設定の保存に問題があります"
+        } else if narrow {
+            "自動保存"
+        } else {
+            "変更は全ウィンドウに反映され、自動保存されます"
+        };
         let mut body = div()
             .id(("settings-body", self.settings_category))
             .track_scroll(&self.settings_scroll)
@@ -274,890 +332,513 @@ impl Explorer {
             .min_w_0()
             .h_full()
             .overflow_y_scroll()
-            .px(px(20.))
+            .px(px(if narrow { 12. } else { 22. }))
             .py(px(18.))
+            .child(heading);
+        for &(key, setting) in page.rows {
+            body = body.child(self.settings_row(setting, key, t, window, cx));
+        }
+        use SettingsCategory::*;
+        body = match page.category {
+            WindowsIntegration => self.windows_integration(body, t, cx),
+            MacFinderIntegration => self.finder_integration(body, t, cx),
+            MacPermissions => self.mac_permissions(body, t, cx),
+            Naming => body.child(self.naming_body(t, cx)),
+            Appearance | Folders | Performance | Startup => body,
+        };
+        let bar = || {
+            div()
+                .flex_shrink_0()
+                .px(px(18.))
+                .py(px(10.))
+                .bg(t.c("surface.chrome"))
+                .border_color(t.c("border.subtle"))
+                .flex()
+                .items_center()
+                .gap(px(12.))
+                .text_size(px(11.5))
+        };
+        let header = bar()
+            .border_b_1()
             .child(
                 div()
-                    .mb(px(20.))
-                    .text_size(px(20.))
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .child(if *category == SettingsCategory::Naming {
-                        "新規作成時の名前"
+                    .text_size(px(16.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("設定"),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_color(t.c("text.muted"))
+                    .child(help),
+            )
+            .child(
+                icon_button("close-settings", "icons/x.svg", true, t)
+                    .aria_label("設定を閉じる")
+                    .on_click(cx.listener(|this, _, w, cx| this.close_settings(w, cx))),
+            );
+        let footer = bar()
+            .border_t_1()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_color(t.c("text.muted"))
+                    .child(if page.rows.is_empty() {
+                        "↑↓ カテゴリ　 Esc 閉じる"
                     } else {
-                        *title
+                        "↑↓ カテゴリ　 1〜9 切り替え　 Esc 閉じる"
                     }),
             )
-            .when_some(error, |d, error| {
-                d.child(
-                    div()
-                        .mb(px(14.))
-                        .p(px(10.))
-                        .rounded(px(6.))
-                        .bg(t.c("danger.fg").opacity(0.12))
-                        .text_color(t.c("danger.fg"))
-                        .child(error),
-                )
-            });
-        if *category == SettingsCategory::WindowsIntegration {
-            use crate::folder_integration::Integration;
-            body = body.child(div().text_color(t.c("text.secondary")).child("現在のユーザーに適用します。それぞれ個別に元へ戻せます。登録後はSkylisの実行ファイルを移動しないでください。"))
-                .when_some(integration_error, |d, error| d.child(div().mt(px(12.)).text_color(t.c("danger.fg")).child(error)));
-            for (index, kind, title, description) in [
-                (
-                    0usize,
-                    Integration::Folders,
-                    "フォルダーをSkylisで開く",
-                    "ほかのアプリから通常のフォルダーを開く要求に対応します。explorer.exeを直接指定するアプリや特殊な場所は対象外です。",
-                ),
-                (
-                    1,
-                    Integration::WinE,
-                    "Win+EでSkylisを開く",
-                    "WindowsキーとEでSkylisのホームを開きます。フォルダーの関連付けとは独立した設定です。",
-                ),
-                (
-                    2,
-                    Integration::Switch,
-                    "Explorerに切り替えメニューを追加",
-                    "フォルダー背景の右クリック（Windows 11では「その他のオプション」）に「Skylisへ切り替え」を追加します。読み込み成功後、呼び出し元が単一タブと確認できたときだけ元のウィンドウを閉じます。確認できない場合は残します。",
-                ),
-            ] {
-                let status = integration.as_ref().map(|s| s.get(kind));
-                let enabled = status.is_some_and(|s| s.enabled);
-                let mut buttons = div().flex().flex_wrap().gap(px(8.)).mt(px(10.));
-                for (button, label, install, available) in [
-                    (0usize, "有効にする", true, !enabled),
-                    (
-                        1,
-                        "元の設定に戻す",
-                        false,
-                        status.is_some_and(|s| s.can_restore),
-                    ),
-                ] {
-                    buttons = buttons.child(
-                        div()
-                            .id(("shell-integration", index * 2 + button))
-                            .flex_shrink_0()
-                            .px(px(12.))
-                            .py(px(7.))
-                            .rounded(px(6.))
-                            .border_1()
-                            .border_color(t.c(if install {
-                                "button.primary.border"
-                            } else {
-                                "button.border"
-                            }))
-                            .bg(t.c(if install {
-                                "button.primary.bg"
-                            } else {
-                                "button.bg"
-                            }))
-                            .text_color(t.c(if install {
-                                "text.on-accent"
-                            } else {
-                                "button.fg"
-                            }))
-                            .when(!integration_busy && available, |d| {
-                                d.cursor_pointer().hover(|s| {
-                                    s.bg(t.c(if install {
-                                        "button.primary.hover.bg"
-                                    } else {
-                                        "button.hover.bg"
-                                    }))
-                                })
-                            })
-                            .opacity(if integration_busy || !available {
-                                0.45
-                            } else {
-                                1.
-                            })
-                            .child(label)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if !integration_busy && available {
-                                    this.preferences.update(cx, |p, cx| {
-                                        p.set_folder_integration(kind, install, cx)
-                                    });
-                                }
-                            })),
-                    );
-                }
-                body = body.child(
-                    div()
-                        .mt(px(12.))
-                        .p(px(12.))
-                        .rounded(px(8.))
-                        .bg(t.c("surface.card"))
-                        .border_1()
-                        .border_color(t.c("border.card"))
-                        .child(
-                            div()
-                                .flex()
-                                .items_start()
-                                .gap(px(10.))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .child(
-                                            div()
-                                                .text_size(px(13.))
-                                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                .child(title),
-                                        )
-                                        .child(
-                                            div()
-                                                .mt(px(5.))
-                                                .text_size(px(11.5))
-                                                .text_color(t.c("text.secondary"))
-                                                .child(description),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .flex_shrink_0()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(5.))
-                                        .px(px(7.))
-                                        .py(px(3.))
-                                        .rounded(px(10.))
-                                        .text_size(px(12.))
-                                        .bg(t.c(if enabled {
-                                            "accent.soft"
-                                        } else {
-                                            "surface.field"
-                                        }))
-                                        .text_color(t.c(if enabled {
-                                            "accent.fg"
-                                        } else {
-                                            "text.secondary"
-                                        }))
-                                        .when(enabled, |d| {
-                                            d.child(
-                                                div()
-                                                    .size(px(5.))
-                                                    .rounded_full()
-                                                    .bg(t.c("accent.fg")),
-                                            )
-                                        })
-                                        .child(if integration_busy {
-                                            "確認・変更中…"
-                                        } else if enabled {
-                                            "有効"
-                                        } else {
-                                            "無効"
-                                        }),
-                                ),
-                        )
-                        .child(buttons),
-                );
-            }
-        }
-        if *category == SettingsCategory::MacFinderIntegration {
-            use crate::macos_finder_integration::ExtensionState;
-            let state = p.macos_finder_extension_state;
-            let finder_busy = p.macos_finder_busy;
-            let close_on_switch = value.macos_close_finder_on_switch;
-            let (badge_label, badge_active) = if finder_busy {
-                ("確認・変更中…", false)
-            } else {
-                match state {
-                    ExtensionState::Enabled => ("有効", true),
-                    ExtensionState::Disabled => ("無効", false),
-                    ExtensionState::NotInstalled => ("未登録", false),
-                    ExtensionState::Unknown => ("未確認", false),
-                }
-            };
-            let enable_action = !matches!(state, ExtensionState::Enabled);
-            let toggle_ext_label = if enable_action {
-                "Finder拡張を有効化"
-            } else {
-                "Finder拡張を無効化"
-            };
-            body = body
-                .child(
-                    div()
-                        .mt(px(4.))
-                        .p(px(12.))
-                        .rounded(px(8.))
-                        .bg(t.c("surface.card"))
-                        .border_1()
-                        .border_color(t.c("border.card"))
-                        .child(
-                            div()
-                                .flex()
-                                .items_start()
-                                .gap(px(10.))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .child(
-                                            div()
-                                                .text_size(px(13.))
-                                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                .child("Finder拡張機能（Skylisで開く）"),
-                                        )
-                                        .child(
-                                            div()
-                                                .mt(px(5.))
-                                                .text_size(px(11.5))
-                                                .text_color(t.c("text.secondary"))
-                                                .child("Finderの右クリックメニュー（背景・フォルダー・ファイル）およびFinderツールバーからSkylisで開けます。初回は有効化が必要です。iCloud Drive内ではFinderの仕様上ツールバーボタンを利用してください。"),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .flex_shrink_0()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(5.))
-                                        .px(px(7.))
-                                        .py(px(3.))
-                                        .rounded(px(10.))
-                                        .text_size(px(12.))
-                                        .bg(t.c(if badge_active {
-                                            "accent.soft"
-                                        } else {
-                                            "surface.field"
-                                        }))
-                                        .text_color(t.c(if badge_active {
-                                            "accent.fg"
-                                        } else {
-                                            "text.secondary"
-                                        }))
-                                        .when(badge_active, |d| {
-                                            d.child(
-                                                div()
-                                                    .size(px(5.))
-                                                    .rounded_full()
-                                                    .bg(t.c("accent.fg")),
-                                            )
-                                        })
-                                        .child(badge_label),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .mt(px(10.))
-                                .flex()
-                                .flex_wrap()
-                                .gap(px(8.))
-                                .child(
-                                    div()
-                                        .id("macos-finder-toggle-ext")
-                                        .px(px(12.))
-                                        .py(px(7.))
-                                        .rounded(px(6.))
-                                        .bg(t.c("button.bg"))
-                                        .border_1()
-                                        .border_color(t.c("button.border"))
-                                        .hover(|style| style.bg(t.c("button.hover.bg")))
-                                        .opacity(if finder_busy { 0.45 } else { 1. })
-                                        .cursor_pointer()
-                                        .text_size(px(12.))
-                                        .child(toggle_ext_label)
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.preferences.update(cx, |p, cx| {
-                                                p.set_macos_finder_extension(enable_action, cx)
-                                            });
-                                        })),
-                                )
-                                .child(
-                                    div()
-                                        .id("macos-finder-refresh-ext")
-                                        .px(px(12.))
-                                        .py(px(7.))
-                                        .rounded(px(6.))
-                                        .bg(t.c("button.bg"))
-                                        .border_1()
-                                        .border_color(t.c("button.border"))
-                                        .hover(|style| style.bg(t.c("button.hover.bg")))
-                                        .opacity(if finder_busy { 0.45 } else { 1. })
-                                        .cursor_pointer()
-                                        .text_size(px(12.))
-                                        .child("状態を再確認")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.preferences.update(cx, |p, cx| {
-                                                p.refresh_macos_finder_extension(cx)
-                                            });
-                                        })),
-                                )
-                                .child(
-                                    div()
-                                        .id("macos-finder-open-login-items")
-                                        .px(px(12.))
-                                        .py(px(7.))
-                                        .rounded(px(6.))
-                                        .bg(t.c("button.bg"))
-                                        .border_1()
-                                        .border_color(t.c("button.border"))
-                                        .hover(|style| style.bg(t.c("button.hover.bg")))
-                                        .opacity(if finder_busy { 0.45 } else { 1. })
-                                        .cursor_pointer()
-                                        .text_size(px(12.))
-                                        .child("ログイン項目と機能拡張を開く")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.preferences.update(cx, |p, cx| {
-                                                p.open_macos_finder_settings(false, cx)
-                                            });
-                                        })),
-                                ),
-                        ),
-                )
-                .child(
-                    div()
-                        .mt(px(12.))
-                        .p(px(12.))
-                        .rounded(px(8.))
-                        .bg(t.c("surface.card"))
-                        .border_1()
-                        .border_color(t.c("border.card"))
-                        .child(
-                            div()
-                                .flex()
-                                .items_start()
-                                .gap(px(10.))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .child(
-                                            div()
-                                                .text_size(px(13.))
-                                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                .child("切り替え時に元のFinderタブを閉じる"),
-                                        )
-                                        .child(
-                                            div()
-                                                .mt(px(5.))
-                                                .text_size(px(11.5))
-                                                .text_color(t.c("text.secondary"))
-                                                .child("Skylisでフォルダーの読み込みに成功した後、元のFinderのアクティブなタブだけを閉じます（複数タブ時は他のタブを残します）。初回はオートメーション権限の許可が必要です。"),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .id("macos-finder-close-on-switch")
-                                        .flex_shrink_0()
-                                        .px(px(10.))
-                                        .py(px(4.))
-                                        .rounded(px(10.))
-                                        .text_size(px(12.))
-                                        .cursor_pointer()
-                                        .bg(t.c(if close_on_switch {
-                                            "accent.soft"
-                                        } else {
-                                            "surface.field"
-                                        }))
-                                        .text_color(t.c(if close_on_switch {
-                                            "accent.fg"
-                                        } else {
-                                            "text.secondary"
-                                        }))
-                                        .child(if close_on_switch { "オン" } else { "オフ" })
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.preferences.update(cx, |p, cx| {
-                                                p.toggle_macos_close_finder_on_switch(cx)
-                                            });
-                                        })),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .mt(px(10.))
-                                .flex()
-                                .child(
-                                    div()
-                                        .id("macos-finder-open-automation")
-                                        .px(px(12.))
-                                        .py(px(7.))
-                                        .rounded(px(6.))
-                                        .bg(t.c("button.bg"))
-                                        .border_1()
-                                        .border_color(t.c("button.border"))
-                                        .hover(|style| style.bg(t.c("button.hover.bg")))
-                                        .opacity(if finder_busy { 0.45 } else { 1. })
-                                        .cursor_pointer()
-                                        .text_size(px(12.))
-                                        .child("オートメーション設定を開く")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.preferences.update(cx, |p, cx| {
-                                                p.open_macos_finder_settings(true, cx)
-                                            });
-                                        })),
-                                ),
-                        ),
-                );
-            if let Some(message) = &p.macos_finder_message {
-                body = body.child(
-                    div()
-                        .mt(px(10.))
-                        .text_size(px(12.))
-                        .text_color(t.c("text.secondary"))
-                        .child(message.clone()),
-                );
-            }
-        }
-        if *category == SettingsCategory::MacPermissions {
-            use crate::macos_permissions::{Action, Observation};
-            let observation = self.tabs[self.active]
-                .read(cx)
-                .permission_observation
-                .observation;
-            let status = match observation {
-                Observation::Unknown => {
-                    "未確認：フルディスクアクセスの許可状態は自動判定できません。"
-                }
-                Observation::Denied => {
-                    "このフォルダーへのアクセスが拒否されました。下の手順でアクセス権限を確認できます。"
-                }
-                Observation::Accessible => {
-                    "このフォルダーは開けます。フルディスクアクセスの許可状態は未確認です。"
-                }
-                Observation::OtherFailure => {
-                    "このフォルダーで別のエラーが発生しました。フルディスクアクセスの許可状態は未確認です。"
-                }
-            };
-            body = body.child(div().id("permission-status").debug_selector(|| "permission-status".into()).mb(px(16.)).child(status))
-                .child(div().mb(px(16.)).child("「ファイルとフォルダ」は書類・デスクトップなどの場所ごとの許可です。「フルディスクアクセス」は保護されたデータにもアクセスできる広い権限なので、必要な場合だけ許可してください。フォルダーの所有者や読み取り権限が原因の場合は、この設定だけでは開けません。"))
-                .child(div().mb(px(16.)).child("システム設定 → プライバシーとセキュリティ → フルディスクアクセスで、＋からSkylis.appを追加し、スイッチをオンにします。下のFinderボタンで、いま実行中のアプリを確認して追加してください。debug版とrelease版は保存場所が異なります。変更後はSkylisを終了して再起動し、対象フォルダーを開いてください。F5でそのフォルダーを再読み込みできます。"))
-                .child(div().mb(px(16.)).child("署名方式を変更した後は、一度だけ現在のSkylis.appを追加し直す必要がある場合があります。証明書による安定した署名を使わない開発版では、更新後にも再追加が必要になることがあります。macOSの確認がすべて不要になるわけではありません。"));
-            for (index, label, action) in [
-                (0, "システム設定を開く", Action::OpenPrivacy),
-                (1, "実行中の.appをFinderに表示", Action::RevealBundle),
-            ] {
-                body = body.child(
-                    div()
-                        .id(("macos-permission-action", index as usize))
-                        .p(px(12.))
-                        .mb(px(8.))
-                        .rounded(px(6.))
-                        .bg(t.c("button.bg"))
-                        .border_1()
-                        .border_color(t.c("button.border"))
-                        .hover(|style| style.bg(t.c("button.hover.bg")))
-                        .opacity(if p.permission_busy { 0.45 } else { 1. })
-                        .cursor_pointer()
-                        .child(label)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.preferences
-                                .update(cx, |p, cx| p.permission_action(action, cx));
-                        })),
-                );
-            }
-            if let Some(message) = &p.permission_message {
-                body = body.child(div().mt(px(8.)).child(message.clone()));
-            }
-        }
-        if *category == SettingsCategory::Naming {
-            body = body.child(self.naming_body(t, cx));
-        }
-        for i in range.clone() {
-            let (label, description, enabled, state) = rows[i];
-            if i < 2 {
-                let mut choices = div()
-                    .flex()
-                    .gap(px(8.))
-                    .w_full()
-                    .when(narrow, |d| d.flex_col());
-                let count = if i == 0 { 3 } else { 2 };
-                for index in 0..count {
-                    let mode = [ThemeMode::System, ThemeMode::Light, ThemeMode::Dark][index];
-                    let selected = if i == 0 {
-                        value.theme == mode
-                    } else {
-                        value.compact == (index == 1)
-                    };
-                    let caption = if i == 0 {
-                        mode.label()
-                    } else if index == 0 {
-                        "標準"
-                    } else {
-                        "コンパクト"
-                    };
-                    let preview = if i == 0 {
-                        theme_preview(mode, window.appearance()).into_any_element()
-                    } else {
-                        density_preview(index == 1, t).into_any_element()
-                    };
-                    choices = choices.child(
-                        div()
-                            .id(("settings-choice", i * 3 + index))
-                            .debug_selector(move || {
-                                match (i, index) {
-                                    (0, 0) => "settings-theme-system",
-                                    (0, 1) => "settings-theme-light",
-                                    (0, _) => "settings-theme-dark",
-                                    (_, 0) => "settings-density-standard",
-                                    _ => "settings-density-compact",
-                                }
-                                .into()
-                            })
-                            .flex_1()
-                            .min_w_0()
-                            .p(px(5.))
-                            .rounded(px(7.))
-                            .border_2()
-                            .border_color(t.c(if selected {
-                                "accent.fg"
-                            } else {
-                                "border.subtle"
-                            }))
-                            .cursor_pointer()
-                            .hover(|s| s.bg(t.c("state.hover")))
-                            .child(preview)
-                            .child(
-                                div()
-                                    .mt(px(8.))
-                                    .mb(px(3.))
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .text_size(px(11.))
-                                    .child(caption)
-                                    .child(
-                                        div()
-                                            .size(px(10.))
-                                            .flex_shrink_0()
-                                            .rounded(px(5.))
-                                            .border_2()
-                                            .border_color(t.c(if selected {
-                                                "accent.fg"
-                                            } else {
-                                                "border.default"
-                                            }))
-                                            .when(selected, |d| d.bg(t.c("accent.fg"))),
-                                    ),
-                            )
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.preferences.update(cx, |p, cx| {
-                                    p.change(
-                                        |s| {
-                                            if i == 0 {
-                                                s.theme = mode;
-                                            } else {
-                                                s.compact = index == 1;
-                                            }
-                                        },
-                                        cx,
-                                    )
-                                });
-                            })),
-                    );
-                }
-                body = body.child(
-                    div()
-                        .id(("settings-section", i))
-                        .debug_selector(move || {
-                            if i == 0 {
-                                "settings-row-theme".into()
-                            } else {
-                                "settings-row-density".into()
-                            }
-                        })
-                        .mb(px(22.))
-                        .child(
-                            div()
-                                .mb(px(10.))
-                                .text_size(px(13.))
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .child(if i == 0 { "テーマ" } else { "表示密度" }),
-                        )
-                        .child(choices)
-                        .child(
-                            div()
-                                .mt(px(8.))
-                                .text_size(px(11.))
-                                .text_color(t.c("text.muted"))
-                                .child(description.to_owned()),
-                        ),
-                );
-            } else {
-                body = body.child(
-                    div()
-                        .id(("preference", i))
-                        .debug_selector(move || {
-                            match i {
-                                2 => "settings-row-downloads",
-                                3 => "settings-row-gallery",
-                                4 => "settings-row-sizes",
-                                5 => "settings-row-high-refresh",
-                                6 => "settings-row-smooth-scroll",
-                                7 => "settings-row-performance",
-                                _ => "settings-row-restore-tabs",
-                            }
-                            .into()
-                        })
-                        .py(px(14.))
-                        .px(px(10.))
-                        .rounded(px(6.))
-                        .flex()
-                        .items_center()
-                        .gap(px(12.))
-                        .border_b_1()
-                        .border_color(t.c("border.subtle"))
-                        .cursor_pointer()
-                        .hover(|s| s.bg(t.c("state.hover")))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .child(
-                                    div()
-                                        .text_size(px(13.))
-                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .child(label),
-                                )
-                                .child(
-                                    div()
-                                        .mt(px(6.))
-                                        .text_size(px(11.5))
-                                        .text_color(t.c("text.muted"))
-                                        .child(description.to_owned()),
-                                )
-                                .child(
-                                    div()
-                                        .mt(px(6.))
-                                        .text_size(px(11.))
-                                        .text_color(t.c("accent.fg"))
-                                        .child(state),
-                                ),
-                        )
-                        .child(motion::switch(
-                            ("settings-switch", i),
-                            enabled,
-                            34.,
-                            t.c("surface.field"),
-                            t.c("button.primary.bg"),
-                            t.c("text.secondary"),
-                            t.c("text.on-accent"),
-                        ))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.change_preference(i, cx);
-                        })),
-                );
-            }
-        }
-        if cfg!(any(windows, target_os = "macos")) && *category == SettingsCategory::Folders {
-            let legacy_io = value.use_legacy_os_io;
-            body = body.child(
-                div()
-                    .id("preference-legacy-os-io")
-                    .debug_selector(|| "settings-row-legacy-os-io".into())
-                    .py(px(14.))
-                    .px(px(10.))
-                    .rounded(px(6.))
-                    .flex()
-                    .items_center()
-                    .gap(px(12.))
-                    .border_b_1()
-                    .border_color(t.c("border.subtle"))
-                    .cursor_pointer()
-                    .hover(|s| s.bg(t.c("state.hover")))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .text_size(px(13.))
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .child("旧来のOS標準ファイル操作を使用"),
-                            )
-                            .child(
-                                div()
-                                    .mt(px(6.))
-                                    .text_size(px(11.5))
-                                    .text_color(t.c("text.muted"))
-                                    .child(if cfg!(target_os = "macos") {
-                                        "既定では内蔵の高速Rustファイル操作を使用します。有効にするとFinder委譲へ切り替えます（ゴミ箱は常にOS標準、旧来方式では完全削除非対応）"
-                                    } else {
-                                        "既定では内蔵の高速Rustファイル操作を使用します。有効にするとOS標準のコピー・移動・完全削除へ切り替えます（ゴミ箱は常にOS標準です）"
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .mt(px(6.))
-                                    .text_size(px(11.))
-                                    .text_color(t.c("accent.fg"))
-                                    .child(if legacy_io { "OS標準を使用" } else { "内蔵エンジン（既定）" }),
-                            ),
-                    )
-                    .child(motion::switch(
-                        "settings-switch-legacy-os-io",
-                        legacy_io,
-                        34.,
-                        t.c("surface.field"),
-                        t.c("button.primary.bg"),
-                        t.c("text.secondary"),
-                        t.c("text.on-accent"),
-                    ))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.preferences.update(cx, |p, cx| {
-                            p.change(|s| s.use_legacy_os_io = !s.use_legacy_os_io, cx);
-                        });
-                    })),
+            .child(
+                button("settings-done", "完了", false, true, t)
+                    .debug_selector(|| "settings-done".into())
+                    .on_click(cx.listener(|this, _, w, cx| this.close_settings(w, cx))),
             );
-        }
-        if *category == SettingsCategory::Appearance {
-            let tab_bar_left_spacer = value.tab_bar_left_spacer;
-            body = body.child(
+        let content = div()
+            .id("settings-panel-content")
+            .role(Role::Dialog)
+            .aria_label("設定")
+            .when(live, |d| d.track_focus(&self.settings_focus))
+            .size_full()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .rounded(px(12.))
+            .border_1()
+            .border_color(t.c("border.dialog"))
+            .bg(t.c("surface.dialog"))
+            .shadow_lg()
+            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(gpui::MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .on_key_down(cx.listener(Self::settings_key))
+            .child(header)
+            .child(
                 div()
-                    .id("preference-tab-bar-left-spacer")
-                    .debug_selector(|| "settings-row-tab-bar-left-spacer".into())
-                    .py(px(14.))
-                    .px(px(10.))
-                    .rounded(px(6.))
+                    .flex_1()
+                    .min_h_0()
                     .flex()
-                    .items_center()
-                    .gap(px(12.))
-                    .border_b_1()
-                    .border_color(t.c("border.subtle"))
-                    .cursor_pointer()
-                    .hover(|s| s.bg(t.c("state.hover")))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .text_size(px(13.))
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .child("タブ左側にウィンドウ移動スペースを表示"),
-                            )
-                            .child(
-                                div()
-                                    .mt(px(6.))
-                                    .text_size(px(11.5))
-                                    .text_color(t.c("text.muted"))
-                                    .child("タブバーの左側にウィンドウをドラッグ移動できる余白を確保します"),
-                            )
-                            .child(
-                                div()
-                                    .mt(px(6.))
-                                    .text_size(px(11.))
-                                    .text_color(t.c("accent.fg"))
-                                    .child(if tab_bar_left_spacer {
-                                        "有効"
-                                    } else {
-                                        "無効"
-                                    }),
-                            ),
-                    )
-                    .child(motion::switch(
-                        "settings-switch-tab-bar-left-spacer",
-                        tab_bar_left_spacer,
-                        34.,
-                        t.c("surface.field"),
-                        t.c("button.primary.bg"),
-                        t.c("text.secondary"),
-                        t.c("text.on-accent"),
-                    ))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.preferences.update(cx, |p, cx| {
-                            p.change(|s| s.tab_bar_left_spacer = !s.tab_bar_left_spacer, cx);
-                        });
-                    })),
-            );
-        }
-        div().id("settings-backdrop").absolute().inset_0().occlude()
-            .flex().items_center().justify_center().px(px(16.)).py(px(24.))
-            .child(div().absolute().inset_0().bg(t.c("surface.backdrop")).opacity(progress))
-            .on_mouse_down(gpui::MouseButton::Left, cx.listener(|this, _, w, cx| { cx.stop_propagation(); this.close_settings(w, cx); }))
-            .child(div().id("settings-panel").debug_selector(|| "settings-panel".into())
-                .w(px(880.)).h(px(620.)).max_w_full().max_h_full()
-                .child(div().id("settings-panel-content").when(live, |d| d.track_focus(&self.settings_focus)).size_full().flex().flex_col().overflow_hidden()
-                .rounded(px(12.)).border_1().border_color(t.c("border.dialog")).bg(t.c("surface.dialog")).shadow_lg()
-                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_mouse_down(gpui::MouseButton::Right, |_, _, cx| cx.stop_propagation())
-                .on_key_down(cx.listener(move |this, event: &gpui::KeyDownEvent, w, cx| {
-                    if event.keystroke.modifiers.modified() { return; }
-                    if this.settings_category == SettingsCategory::Naming.index()
-                        && this.naming.editing(w,cx)
-                        && (event.keystroke.key != "escape" || this.naming.pattern.read(cx).is_composing()) {
-                        return;
-                    }
-                    if event.keystroke.key == "escape" {
-                        this.close_settings(w, cx); cx.stop_propagation();
-                    } else if matches!(event.keystroke.key.as_str(), "up" | "down") {
-                        this.select_settings_category((this.settings_category + if event.keystroke.key == "down" { 1 } else { category_count - 1 }) % category_count, cx);
-                        this.settings_scroll.set_offset(gpui::point(px(0.), px(0.)));
-                        cx.notify(); cx.stop_propagation();
-                    } else if let Ok(number) = event.keystroke.key.parse::<usize>() && (1..=setting_count).contains(&number) {
-                        this.change_preference(number - 1, cx); cx.stop_propagation();
-                    }
-                }))
-                .child(div().flex_shrink_0().px(px(20.)).py(px(14.)).bg(t.c("surface.chrome"))
-                    .border_b_1().border_color(t.c("border.subtle")).flex().items_center().justify_between()
-                    .child(div().flex_1().min_w_0()
-                        .child(div().text_size(px(16.)).font_weight(gpui::FontWeight::SEMIBOLD).child("設定"))
-                        .child(div().mt(px(4.)).text_size(px(11.5)).text_color(t.c("text.muted")).child("変更はすべてのウィンドウに反映され、自動保存されます。")))
-                    .child(icon_button("close-settings", "icons/x.svg", true, t).on_click(cx.listener(|this, _, w, cx| this.close_settings(w, cx)))))
-                .child(div().flex_1().min_h_0().flex().overflow_hidden().child(nav).child(body.with_animation(("settings-content", self.settings_content_generation), Animation::new(motion::CATEGORY_REVEAL), |d, p| d.opacity(motion::ease_out_cubic(p)))))
-                .child(div().flex_shrink_0().px(px(20.)).py(px(10.)).bg(t.c("surface.chrome"))
-                    .border_t_1().border_color(t.c("border.subtle")).flex().items_center().justify_between()
-                    .child(div().text_size(px(11.)).text_color(t.c("text.muted")).child(if numbered_page { format!("↑↓ カテゴリ · 1〜{setting_count} 設定を切替 · Esc 閉じる") } else { "↑↓ カテゴリ · Esc 閉じる".into() }))
-                    .child(div().flex_shrink_0().id("settings-done").debug_selector(|| "settings-done".into()).h(px(28.)).px(px(14.)).rounded(px(6.)).flex().items_center()
-                        .border_1().border_color(t.c("button.border")).bg(t.c("button.bg")).hover(|s| s.bg(t.c("state.hover")))
-                        .cursor_pointer().child("完了").on_click(cx.listener(|this, _, w, cx| this.close_settings(w, cx)))))
-                .opacity(progress).relative().top(px(-motion::MODAL_OFFSET * (1. - progress)))))
-            // A closing modal absorbs pointer input for its last few frames.
+                    .overflow_hidden()
+                    .child(self.settings_navigation(narrow, t, cx))
+                    .child(body.with_animation(
+                        ("settings-content", self.settings_content_generation),
+                        Animation::new(motion::CATEGORY_REVEAL),
+                        |d, p| d.opacity(motion::ease_out_cubic(p)),
+                    )),
+            )
+            .child(footer)
+            .opacity(progress)
+            .relative()
+            .top(px(-motion::MODAL_OFFSET * (1. - progress)));
+        div()
+            .id("settings-backdrop")
+            .absolute()
+            .inset_0()
+            .occlude()
+            .flex()
+            .items_center()
+            .justify_center()
+            .px(px(16.))
+            .py(px(24.))
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .bg(t.c("surface.backdrop"))
+                    .opacity(progress),
+            )
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(|this, _, w, cx| {
+                    cx.stop_propagation();
+                    this.close_settings(w, cx);
+                }),
+            )
+            .child(
+                div()
+                    .id("settings-panel")
+                    .debug_selector(|| "settings-panel".into())
+                    .w(px(880.))
+                    .h(px(620.))
+                    .max_w_full()
+                    .max_h_full()
+                    .child(content),
+            )
             .when(!live, |d| d.child(motion::ghost_shield()))
             .into_any_element()
     }
 
-    fn change_preference(&mut self, index: usize, cx: &mut Context<Self>) {
-        use SettingsCategory::*;
-        let (category, first) = match index {
-            0..=1 => (Appearance, 0),
-            2..=4 => (Folders, 2),
-            5..=6 => (Motion, 5),
-            7 => (Developer, 7),
-            8 => (Startup, 8),
-            _ => return,
-        };
-        self.select_settings_category(category.index(), cx);
-        let session_error = crate::session::error(cx).is_some();
-        let error_row = usize::from(self.preferences.read(cx).error.is_some() || session_error);
-        self.settings_scroll
-            .scroll_to_item(1 + error_row + index - first);
-        cx.notify();
-        self.preferences.update(cx, |p, cx| {
-            p.change(
-                |s| match index {
-                    0 => s.theme = s.theme.next(),
-                    1 => s.compact = !s.compact,
-                    2 => s.group_downloads = !s.group_downloads,
-                    3 => s.auto_gallery = !s.auto_gallery,
-                    4 => s.automatic_sizes = !s.automatic_sizes,
-                    5 => s.high_refresh_rate = !s.high_refresh_rate,
-                    6 => s.smooth_scroll = !s.smooth_scroll,
-                    7 => s.performance_overlay = !s.performance_overlay,
-                    8 => s.restore_tabs = !s.restore_tabs,
-                    _ => (),
+    fn settings_row(
+        &self,
+        setting: Setting,
+        key: Option<&'static str>,
+        t: Theme,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let s = &self.preferences.read(cx).value;
+        let narrow = window.viewport_size().width < px(600.);
+        let refresh;
+        let (id, title, detail, enabled, state) = match setting {
+            Setting::Theme => {
+                return choices(
+                    "settings-row-theme",
+                    "テーマ",
+                    key,
+                    narrow,
+                    t,
+                    [
+                        (ThemeMode::System, "settings-theme-system"),
+                        (ThemeMode::Light, "settings-theme-light"),
+                        (ThemeMode::Dark, "settings-theme-dark"),
+                    ]
+                    .map(|(mode, id)| {
+                        choice(
+                            id,
+                            mode.label(),
+                            s.theme == mode,
+                            theme_preview(mode, window.appearance()),
+                            t,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.preferences
+                                .update(cx, |p, cx| p.change(|s| s.theme = mode, cx));
+                        }))
+                    }),
+                );
+            }
+            Setting::Density => {
+                return choices(
+                    "settings-row-density",
+                    "一覧とギャラリーの表示密度",
+                    key,
+                    narrow,
+                    t,
+                    [
+                        (false, "標準", "settings-density-standard"),
+                        (true, "コンパクト", "settings-density-compact"),
+                    ]
+                    .map(|(compact, label, id)| {
+                        choice(
+                            id,
+                            label,
+                            s.compact == compact,
+                            density_preview(compact, t),
+                            t,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.preferences
+                                .update(cx, |p, cx| p.change(|s| s.compact = compact, cx));
+                        }))
+                    }),
+                );
+            }
+            Setting::Downloads => (
+                "settings-row-downloads",
+                "ダウンロードを日付でグループ化",
+                "ダウンロードフォルダーの項目を新しい順にまとめます",
+                s.group_downloads,
+                None,
+            ),
+            Setting::Gallery => (
+                "settings-row-gallery",
+                "画像フォルダーをギャラリー表示",
+                "ファイルの80%以上が画像のときに自動で切り替えます",
+                s.auto_gallery,
+                None,
+            ),
+            Setting::Sizes => (
+                "settings-row-sizes",
+                "フォルダーサイズを自動計算",
+                "オフのときは必要に応じて手動で計算できます。ネットワーク上では常に手動です",
+                s.automatic_sizes,
+                None,
+            ),
+            Setting::LegacyIo => (
+                "settings-row-legacy-os-io",
+                "OS 標準のファイル操作を使う",
+                if cfg!(target_os = "macos") {
+                    "コピーと移動を Finder に任せます。この場合、完全削除は使えません。ゴミ箱への移動は常に OS が処理します"
+                } else {
+                    "コピー、移動、完全削除を Windows に任せます。ゴミ箱への移動は常に OS が処理します"
                 },
-                cx,
+                s.use_legacy_os_io,
+                Some(if s.use_legacy_os_io {
+                    "OS 標準"
+                } else {
+                    "内蔵エンジン（既定）"
+                }),
+            ),
+            Setting::HighRefresh => {
+                refresh = refresh_description(self.display_interval, s.high_refresh_rate);
+                (
+                    "settings-row-high-refresh",
+                    "高リフレッシュレート対応",
+                    refresh.as_str(),
+                    s.high_refresh_rate,
+                    None,
+                )
+            }
+            Setting::SmoothScroll => (
+                "settings-row-smooth-scroll",
+                "滑らかなスクロール",
+                if crate::motion_preferences::reduce_motion_status(cx)
+                    == crate::motion_preferences::ReduceMotionStatus::Unknown
+                {
+                    "一覧とギャラリーに適用します。OS の動作低減設定は取得できません"
+                } else {
+                    "一覧とギャラリーのホイール操作を滑らかにします"
+                },
+                s.smooth_scroll,
+                (s.smooth_scroll && cx.reduce_motion()).then_some("OS 設定により停止中"),
+            ),
+            Setting::PerformanceOverlay => (
+                "settings-row-performance",
+                "FPS とメモリ使用量を表示",
+                "FPS は表示自体の更新を除いた描画送信回数、メモリはアプリ全体の常駐量です",
+                s.performance_overlay,
+                None,
+            ),
+            Setting::RestoreTabs => (
+                "settings-row-restore-tabs",
+                "起動時に前回のタブを復元",
+                "前回のウィンドウとタブを開きます。ウィンドウのサイズと位置は常に記憶します",
+                s.restore_tabs,
+                None,
+            ),
+            Setting::TabSpacer => (
+                "settings-row-tab-bar-left-spacer",
+                "タブの左に移動用の余白を表示",
+                "タブバーの左端をドラッグしてウィンドウを移動できます",
+                s.tab_bar_left_spacer,
+                None,
+            ),
+        };
+        div()
+            .id(id)
+            .debug_selector(move || id.into())
+            .role(Role::Switch)
+            .aria_label(title)
+            .aria_toggled(toggled(enabled))
+            .when_some(key, |d, key| d.aria_keyshortcuts(key))
+            .py(px(14.))
+            .px(px(10.))
+            .mb(px(6.))
+            .rounded(px(8.))
+            .flex()
+            .items_center()
+            .gap(px(12.))
+            .border_1()
+            .border_color(t.c("border.card"))
+            .bg(t.c("surface.card"))
+            .cursor_pointer()
+            .hover(|s| s.bg(t.c("state.hover")))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(row_title(title, key, t))
+                    .child(caption(detail.to_owned(), t))
+                    .when_some(state, |d, status| {
+                        d.child(caption(status, t).text_color(t.c("accent.fg")))
+                    }),
             )
-        });
+            .child(motion::switch(
+                ("settings-switch", setting as usize),
+                enabled,
+                34.,
+                t.c("surface.field"),
+                t.c("button.primary.bg"),
+                t.c("text.secondary"),
+                t.c("text.on-accent"),
+            ))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                this.preferences
+                    .update(cx, |p, cx| p.change(|s| setting.activate(s), cx));
+            }))
+            .into_any_element()
     }
+}
+
+fn toggled(value: bool) -> Toggled {
+    if value { Toggled::True } else { Toggled::False }
+}
+
+fn caption(text: impl Into<SharedString>, t: Theme) -> Div {
+    div()
+        .mt(px(5.))
+        .text_size(px(12.))
+        .text_color(t.c("text.secondary"))
+        .child(text.into())
+}
+
+fn row_title(title: &'static str, key: Option<&'static str>, t: Theme) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .text_size(px(13.))
+        .child(
+            div()
+                .min_w_0()
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(title),
+        )
+        .when_some(key, |d, key| {
+            d.child(
+                div()
+                    .flex_shrink_0()
+                    .min_w(px(19.))
+                    .py(px(1.))
+                    .text_center()
+                    .rounded(px(4.))
+                    .border_1()
+                    .border_color(t.c("border.default"))
+                    .bg(t.c("surface.field"))
+                    .text_size(px(11.))
+                    .text_color(t.c("text.secondary"))
+                    .child(key),
+            )
+        })
+}
+
+fn choices(
+    id: &'static str,
+    label: &'static str,
+    key: Option<&'static str>,
+    narrow: bool,
+    t: Theme,
+    options: impl IntoIterator<Item = gpui::Stateful<Div>>,
+) -> gpui::AnyElement {
+    div()
+        .id(id)
+        .debug_selector(move || id.into())
+        .mb(px(22.))
+        .role(Role::RadioGroup)
+        .aria_label(label)
+        .when_some(key, |d, key| d.aria_keyshortcuts(key))
+        .child(row_title(label, key, t).mb(px(10.)))
+        .child(
+            div()
+                .flex()
+                .gap(px(8.))
+                .w_full()
+                .when(narrow, |d| d.flex_col())
+                .children(options),
+        )
+        .into_any_element()
+}
+
+fn choice(
+    id: &'static str,
+    label: &'static str,
+    selected: bool,
+    preview: impl IntoElement,
+    t: Theme,
+) -> gpui::Stateful<Div> {
+    div()
+        .id(id)
+        .debug_selector(move || id.into())
+        .role(Role::RadioButton)
+        .aria_label(label)
+        .aria_toggled(toggled(selected))
+        .flex_1()
+        .min_w_0()
+        .p(px(6.))
+        .rounded(px(8.))
+        .border_2()
+        .border_color(t.c(if selected {
+            "accent.fg"
+        } else {
+            "border.subtle"
+        }))
+        .when(selected, |d| d.bg(t.c("accent.soft")))
+        .cursor_pointer()
+        .hover(|s| s.bg(t.c("state.hover")))
+        .child(preview)
+        .child(
+            div()
+                .mt(px(8.))
+                .mb(px(2.))
+                .flex()
+                .items_center()
+                .justify_between()
+                .text_size(px(12.))
+                .child(label)
+                .child(
+                    div()
+                        .size(px(12.))
+                        .flex_shrink_0()
+                        .rounded_full()
+                        .border_2()
+                        .border_color(t.c(if selected {
+                            "accent.fg"
+                        } else {
+                            "border.default"
+                        }))
+                        .when(selected, |d| d.bg(t.c("accent.fg"))),
+                ),
+        )
+}
+
+fn button(
+    id: impl Into<gpui::ElementId>,
+    label: &'static str,
+    primary: bool,
+    enabled: bool,
+    t: Theme,
+) -> gpui::Stateful<Div> {
+    div()
+        .id(id)
+        .role(Role::Button)
+        .aria_label(label)
+        .flex_shrink_0()
+        .px(px(14.))
+        .py(px(6.))
+        .rounded(px(6.))
+        .border_1()
+        .text_size(px(12.))
+        .border_color(t.c(if primary {
+            "button.primary.border"
+        } else {
+            "button.border"
+        }))
+        .bg(t.c(if primary {
+            "button.primary.bg"
+        } else {
+            "button.bg"
+        }))
+        .text_color(t.c(if primary {
+            "text.on-accent"
+        } else {
+            "button.fg"
+        }))
+        .when(enabled, |d| {
+            d.cursor_pointer().hover(move |s| {
+                s.bg(t.c(if primary {
+                    "button.primary.hover.bg"
+                } else {
+                    "button.hover.bg"
+                }))
+            })
+        })
+        .when(!enabled, |d| d.opacity(0.45))
+        .child(label)
 }
 
 fn refresh_description(interval: Option<std::time::Duration>, enabled: bool) -> String {
     let display = interval
         .filter(|interval| !interval.is_zero())
-        .map(|interval| format!("画面: 約{:.0}Hz", 1.0 / interval.as_secs_f64()))
-        .unwrap_or_else(|| "画面: 取得できません".into());
+        .map(|interval| format!("画面 約{:.0} Hz", 1.0 / interval.as_secs_f64()))
+        .unwrap_or_else(|| "画面の更新頻度を取得できません".into());
     format!(
         "{display} / {}",
         if enabled {
             "OSの描画タイミングに追従"
         } else {
-            "描画上限: 60fps"
+            "描画上限 60 fps"
         }
     )
 }
@@ -1198,29 +879,32 @@ fn density_preview(compact: bool, t: Theme) -> impl IntoElement {
         .rounded(px(4.))
         .bg(t.c("surface.field"))
         .children(
-            ["Documents", "報告書.pdf", "メモ.txt"]
-                .into_iter()
-                .map(move |label| {
-                    div()
-                        .h(px(if compact { 23. } else { 30. }))
-                        .flex()
-                        .items_center()
-                        .gap(px(6.))
-                        .border_b_1()
-                        .border_color(t.c("border.subtle"))
-                        .child(
-                            div()
-                                .w(px(8.))
-                                .h(px(10.))
-                                .border_1()
-                                .border_color(t.c("text.muted")),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(10.))
-                                .text_color(t.c("text.secondary"))
-                                .child(label),
-                        )
-                }),
+            [
+                ("書類", "icons/folder-outline.svg"),
+                ("報告書.pdf", "icons/file.svg"),
+                ("メモ.txt", "icons/file.svg"),
+            ]
+            .into_iter()
+            .map(move |(label, icon)| {
+                div()
+                    .h(px(if compact { 23. } else { 30. }))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .border_b_1()
+                    .border_color(t.c("border.subtle"))
+                    .child(
+                        svg()
+                            .path(icon)
+                            .size(px(13.))
+                            .text_color(t.c("text.secondary")),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(t.c("text.secondary"))
+                            .child(label),
+                    )
+            }),
         )
 }
