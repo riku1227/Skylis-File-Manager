@@ -236,6 +236,20 @@ impl Settings {
         }
     }
 
+    /// Resolve both pins at drop time. Another window may have edited the list.
+    pub fn reorder_pin(&mut self, source: &Path, target: &Path, after: bool) {
+        let index = |path: &Path| self.pinned_folders.iter().position(|p| same_pin(p, path));
+        let (Some(from), Some(anchor)) = (index(source), index(target)) else {
+            return;
+        };
+        let gap = anchor + usize::from(after);
+        let to = gap - usize::from(from < gap);
+        if from != to {
+            let pin = self.pinned_folders.remove(from);
+            self.pinned_folders.insert(to, pin);
+        }
+    }
+
     pub fn toggle_pin(&mut self, path: &Path) -> Result<(), String> {
         if let Some(index) = self.pinned_folders.iter().position(|p| same_pin(p, path)) {
             self.pinned_folders.remove(index);
@@ -490,6 +504,32 @@ mod tests {
         assert!(settings.pinned_folders.is_empty());
         assert!(settings.toggle_pin(Path::new("relative")).is_err());
         assert!(Settings::decode("version=1\npin=ff\n").is_err());
+    }
+    #[test]
+    fn pin_reorder_preserves_paths_and_round_trips_in_display_order() {
+        let root = Path::new(if cfg!(windows) { "C:/" } else { "/" });
+        let [a, b, c, d] = ["資料", "b", "c", "d"].map(|name| root.join(name));
+        let mut settings = Settings::default();
+        for pin in [&a, &b, &c, &d] {
+            settings.toggle_pin(pin).unwrap();
+        }
+        settings.reorder_pin(&a, &c, true);
+        assert_eq!(
+            settings.pinned_folders,
+            [b.clone(), c.clone(), a.clone(), d.clone()]
+        );
+        settings.reorder_pin(&d, &c, false);
+        assert_eq!(
+            settings.pinned_folders,
+            [b.clone(), d.clone(), c.clone(), a.clone()]
+        );
+        let saved = Settings::decode(&settings.encode()).unwrap();
+        settings.reorder_pin(&c, &d, true);
+        settings.reorder_pin(&c, &a, false);
+        settings.reorder_pin(&b, &b, true);
+        settings.reorder_pin(&root.join("gone"), &b, false);
+        settings.reorder_pin(&b, &root.join("gone"), true);
+        assert_eq!(settings, saved);
     }
     #[test]
     fn pins_limit_is_enforced_before_mutation() {
