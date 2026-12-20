@@ -58,8 +58,9 @@ impl Choices {
             if self.items[..i].iter().any(|other| other.name == item.name) {
                 return Err("同じ名前のテンプレートがあります".into());
             }
-            // Use a minimal parent here. A real parent can be longer and is checked on creation.
-            candidate(kind, &item.pattern, Some("A"), NaiveDateTime::default(), 1)?;
+            // A neutral placeholder cannot accidentally form a reserved device name.
+            // Always revalidate with the real parent on creation.
+            candidate(kind, &item.pattern, Some("_"), NaiveDateTime::default(), 1)?;
         }
         Ok(())
     }
@@ -195,6 +196,15 @@ mod tests {
             .unwrap();
         candidate(Text, pattern, Some("親{NUMBER}"), now, n)
     }
+    #[test]
+    fn naming_validation_does_not_invent_reserved_parent_names() {
+        let mut choices = Choices::new(Folder);
+        choices.items[0].pattern = "{PARENT}UX".into();
+        assert!(choices.validate(Folder).is_ok());
+        assert!(candidate(Folder, "{PARENT}UX", Some("A"), NaiveDateTime::default(), 1).is_err());
+        assert!(candidate(Folder, "{PARENT}UX", None, NaiveDateTime::default(), 1).is_err());
+    }
+
     #[test]
     fn naming_expands_once_and_numbers_before_extension() {
         assert_eq!(
