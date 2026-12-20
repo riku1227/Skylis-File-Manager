@@ -76,7 +76,7 @@ To create an archive, right-click the selected files or folders and choose **Com
 ### 🔎 Quick navigation and search
 Click the breadcrumb to type a path, type in the list to jump to a name, or press <kbd>Ctrl</kbd>+<kbd>F</kbd> to filter by name. The Home screen shows drive usage, common folders and your pinned places.
 
-Right-click a result from a subfolder or press <kbd>Shift</kbd>+<kbd>F10</kbd> to open it or copy its path. Choose **Show in parent folder** (親フォルダーで表示) to rename or delete it there.
+Copy a result from a subfolder with <kbd>Ctrl</kbd>+<kbd>C</kbd> (<kbd>Cmd</kbd>+<kbd>C</kbd> on Mac). Right-click and choose **Show in parent folder** (親フォルダーで表示), then use Back to restore the search criteria. Choose **Open parent folder in new tab** (親フォルダーを新しいタブで開く) to keep the results in the original tab.
 
 </td>
 <td valign="top">
@@ -161,6 +161,13 @@ skylis.exe "D:\Photos"                  # open a folder
 skylis.exe --select "D:\Photos\a.jpg"   # open the parent folder and select the item
 skylis.exe --theme dark                 # light / dark / system
 ```
+
+## Navigating and organizing folders
+
+- **Complete a path.** Press <kbd>Ctrl</kbd>+<kbd>L</kbd> and start typing. Use the arrow keys to select a suggestion, <kbd>Tab</kbd> to complete it, and <kbd>Enter</kbd> to navigate. Entering a file path selects the file in its parent folder without launching it. The address bar shows up to six suggestions and skips automatic completion on network shares and known cloud locations.
+- **Reorder pins.** Drag a sidebar pin to the insertion line, or focus its unpin button and press <kbd>Ctrl</kbd>+<kbd>↑</kbd> or <kbd>Ctrl</kbd>+<kbd>↓</kbd>. Home and other windows follow the saved order, including after a restart.
+- **Move items together.** Select multiple items in a local folder, right-click and choose **Group in a new folder** (選択項目を新しいフォルダーにまとめる). Edit the name and choose **Create and move** (作成して移動) to confirm. Skylis won't merge into an existing folder. If some moves fail, check File operations for details.
+- **Open a terminal.** Right-click a blank area in the list or gallery, or a single folder. Choose **Open in terminal** (ターミナルで開く) to start Windows PowerShell or macOS Terminal in that directory.
 
 ## Names for new items
 
