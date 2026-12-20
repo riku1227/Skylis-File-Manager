@@ -43,23 +43,22 @@ impl InspectorState {
     }
 
     pub(super) fn any_focused(&self, window: &Window, cx: &App) -> bool {
+        self.fields()
+            .iter()
+            .any(|entity| entity.read(cx).focus_handle(cx).is_focused(window))
+    }
+
+    fn fields(&self) -> [&Entity<SelectableText>; 4] {
         [
             &self.name_text,
             &self.size_text,
             &self.modified_text,
             &self.location_text,
         ]
-        .iter()
-        .any(|entity| entity.read(cx).focus_handle(cx).is_focused(window))
     }
 
     pub(super) fn clear_selections(&self, cx: &mut App) {
-        for entity in [
-            &self.name_text,
-            &self.size_text,
-            &self.modified_text,
-            &self.location_text,
-        ] {
+        for entity in self.fields() {
             entity.update(cx, |text, cx| text.clear_selection(cx));
         }
     }
@@ -79,59 +78,64 @@ enum DockTone {
     Danger,
 }
 
+#[derive(Default)]
+struct SelectionSummary {
+    files: usize,
+    folders: usize,
+    // A selection includes logical sizes, which can exceed the size of a volume.
+    bytes: Option<u128>,
+}
+
+impl SelectionSummary {
+    fn count(&self) -> usize {
+        self.files + self.folders
+    }
+
+    fn size_label(&self) -> Option<String> {
+        let bytes = self.bytes?;
+        let mut label = u64::try_from(bytes)
+            .map(format::size)
+            .unwrap_or_else(|_| format!("{bytes} B"));
+        if self.folders > 0 {
+            label.push_str("（フォルダー除く）");
+        }
+        Some(label)
+    }
+}
+
 impl FolderView {
-    /// Selectable fields actually mounted in the current inspector state.
-    /// An unmounted field can keep a stale focus handle after the pane,
-    /// selection, or location changes, so `input_focused` must only count
-    /// fields that are on screen now. Mirrors the render branches in
-    /// `render_inspector`, `render_inspector_single`, and
-    /// `render_descendant_inspector_shell`.
-    pub(super) fn mounted_inspector_texts(&self) -> Vec<&Entity<SelectableText>> {
+    /// Unmounted fields can keep stale focus. Check focus before computing a
+    /// selection summary so normal list shortcuts never need to scan the list.
+    pub(super) fn inspector_mounted_focused(&self, window: &Window, cx: &App) -> bool {
         if !self.pane || self.is_home() {
-            return Vec::new();
+            return false;
+        }
+        let focused =
+            |entity: &Entity<SelectableText>| entity.read(cx).focus_handle(cx).is_focused(window);
+        let inspector = &self.inspector;
+        if !inspector.any_focused(window, cx) {
+            return false;
         }
         if self.descendants.selected.is_some() {
-            return if self.descendant().is_some() {
-                vec![&self.inspector.name_text, &self.inspector.location_text]
-            } else {
-                Vec::new()
-            };
+            return self.descendant().is_some()
+                && (focused(&inspector.name_text) || focused(&inspector.location_text));
         }
-        if self.multi_selection.len() > 1 {
-            let (files, folders, _, any_size) = self.visible_selection_summary();
-            if files + folders > 1 {
-                return if any_size {
-                    vec![&self.inspector.size_text]
-                } else {
-                    Vec::new()
-                };
-            }
+        if let Some(summary) = self.multi_selection_summary() {
+            return summary.bytes.is_some() && focused(&inspector.size_text);
         }
         let Some(entry) = self.selected_entry() else {
-            return Vec::new();
+            return false;
         };
         let rename_active = self.name_editor.as_ref().is_some_and(|editor| {
             editor.placement == super::name_editor::RenamePlacement::Inspector
         }) && self.inline_name_target() == Some(entry.path.as_path());
-        let size_mounted = !entry.is_dir_like()
-            || self.is_archive()
-            || matches!(self.inspector_folder_size(&entry.path), Some((_, false)));
-        let mut mounted = Vec::with_capacity(4);
-        if !rename_active {
-            mounted.push(&self.inspector.name_text);
-        }
-        if size_mounted {
-            mounted.push(&self.inspector.size_text);
-        }
-        mounted.push(&self.inspector.modified_text);
-        mounted.push(&self.inspector.location_text);
-        mounted
-    }
-
-    pub(super) fn inspector_mounted_focused(&self, window: &Window, cx: &App) -> bool {
-        self.mounted_inspector_texts()
-            .iter()
-            .any(|entity| entity.read(cx).focus_handle(cx).is_focused(window))
+        focused(&inspector.modified_text)
+            || focused(&inspector.location_text)
+            || (!rename_active && focused(&inspector.name_text))
+            || (focused(&inspector.size_text)
+                && (!entry.is_dir_like()
+                    || self.is_archive()
+                    || matches!(self.inspector_folder_size(&entry.path), Some((_, false)))))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -872,64 +876,43 @@ impl FolderView {
         (content.into_any_element(), dock)
     }
 
-    fn visible_selection_summary(&self) -> (usize, usize, u64, bool) {
-        let mut files = 0usize;
-        let mut folders = 0usize;
-        let mut total: u64 = 0;
-        let mut any_size = false;
+    fn multi_selection_summary(&self) -> Option<SelectionSummary> {
+        if self.multi_selection.len() <= 1 {
+            return None;
+        }
+        let mut summary = SelectionSummary::default();
         for &ix in self.visible.iter() {
             let entry = &self.entries[ix];
             if !self.multi_selection.contains(&entry.path) {
                 continue;
             }
             if entry.is_dir_like() {
-                folders += 1;
+                summary.folders += 1;
             } else {
-                files += 1;
+                summary.files += 1;
             }
             if let Some(size) = entry.size {
-                total += size;
-                any_size = true;
+                *summary.bytes.get_or_insert(0) += u128::from(size);
             }
         }
-        (files, folders, total, any_size)
+        (summary.count() > 1).then_some(summary)
     }
 
     fn render_inspector_multi(
         &self,
-        files: usize,
-        folders: usize,
-        total: u64,
-        any_size: bool,
+        summary: SelectionSummary,
         t: Theme,
         cx: &mut Context<Self>,
     ) -> (AnyElement, AnyElement) {
         let archive = self.is_archive();
-        let count = files + folders;
-        let mut breakdown = match (files, folders) {
+        let count = summary.count();
+        let mut breakdown = match (summary.files, summary.folders) {
             (f, 0) => format!("ファイル {f}"),
             (0, d) => format!("フォルダー {d}"),
             (f, d) => format!("ファイル {f} · フォルダー {d}"),
         };
         if archive {
             breakdown.push_str(" · 書庫内（読み取り専用）");
-        }
-        if any_size {
-            let size_label = if folders > 0 {
-                format!("{}（フォルダー除く）", format::size(total))
-            } else {
-                format::size(total)
-            };
-            self.sync_inspector_text(
-                &self.inspector.size_text,
-                &size_label,
-                t,
-                px(12.),
-                px(17.),
-                FontWeight::NORMAL,
-                t.c("text.primary"),
-                cx,
-            );
         }
         let mut content = div().flex().flex_col().child(
             div()
@@ -975,7 +958,17 @@ impl FolderView {
                     .text_color(t.c("text.muted"))
                     .child(breakdown),
             );
-        if any_size {
+        if let Some(size_label) = summary.size_label() {
+            self.sync_inspector_text(
+                &self.inspector.size_text,
+                &size_label,
+                t,
+                px(12.),
+                px(17.),
+                FontWeight::NORMAL,
+                t.c("text.primary"),
+                cx,
+            );
             content = content.child(
                 div()
                     .mt(px(16.))
@@ -1298,15 +1291,10 @@ impl FolderView {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        if self.multi_selection.len() > 1 {
-            let (files, folders, total, any_size) = self.visible_selection_summary();
-            let visible_count = files + folders;
-            if visible_count > 1 {
-                let title = format!("詳細 · {visible_count} 件選択");
-                let (content, dock) =
-                    self.render_inspector_multi(files, folders, total, any_size, t, cx);
-                return self.inspector_shell(title, t, cx, content, Some(dock));
-            }
+        if let Some(summary) = self.multi_selection_summary() {
+            let title = format!("詳細 · {} 件選択", summary.count());
+            let (content, dock) = self.render_inspector_multi(summary, t, cx);
+            return self.inspector_shell(title, t, cx, content, Some(dock));
         }
         if let Some(e) = self.selected_entry() {
             let (content, dock) = self.render_inspector_single(e, t, window, cx);
@@ -1681,6 +1669,25 @@ mod tests {
         visual.simulate_click(close, gpui::Modifiers::none());
         window
             .read_with(&visual, |view, _| assert!(view.name_editor.is_none()))
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn selection_totals_handle_large_logical_sizes_and_hidden_items(cx: &mut gpui::TestAppContext) {
+        let window = inspector_window(cx, false);
+        window
+            .update(cx, |view, _, _| {
+                view.entries[0].size = Some(u64::MAX);
+                view.multi_selection.insert(view.entries[1].path.clone());
+                let summary = view.multi_selection_summary().unwrap();
+                assert_eq!(summary.count(), 2);
+                assert_eq!(
+                    summary.size_label().unwrap(),
+                    format!("{} B", u128::from(u64::MAX) + 100)
+                );
+                view.visible.truncate(1);
+                assert!(view.multi_selection_summary().is_none());
+            })
             .unwrap();
     }
 
