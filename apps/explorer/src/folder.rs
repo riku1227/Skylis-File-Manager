@@ -64,6 +64,8 @@ const SIDEBAR_WIDTH: Pixels = px(200.);
 pub enum FolderEvent {
     OpenInTab(Location),
     OpenInWindow(Location),
+    #[cfg(windows)]
+    DriveSettings(PathBuf),
     SetPane(bool),
 }
 impl gpui::EventEmitter<FolderEvent> for FolderView {}

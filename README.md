@@ -52,7 +52,9 @@ Open, duplicate and reorder tabs, and bring back closed ones. Drag a tab out int
 ### 🖼️ Gallery and preview
 Image-heavy folders switch to a tile gallery automatically. Press <kbd>Space</kbd> for a quick-look window, and check thumbnails and metadata in the details pane.
 
-On Windows, right-click a drive in the sidebar or Home and choose **Drive settings**. Drives start in normal mode. For a mounted cloud drive, choose no image prefetch, Standard (up to 10 images or 32 MiB per batch), or Extended (50 images or 256 MiB). Cloud modes make folder size calculations and searches inside subfolders manual. Gallery and details thumbnails remain enabled.
+On Windows, right-click a drive in the sidebar or Home and choose **Drive settings**. Turn on **Treat as a cloud drive**, choose no image prefetch, Standard (up to 10 images or 32 MiB per batch), or Extended (50 images or 256 MiB), then click **Save**. Press <kbd>Esc</kbd> to discard changes.
+
+Cloud mode is off by default. Enabling it makes folder size calculations and searches inside subfolders manual. Gallery and details thumbnails remain enabled.
 
 Prefetch reads original images up to 32 MiB each near the start of an image folder or around your selection. This uses network data. Double-click still opens the original path, and <kbd>Space</kbd> prepares nearby previews. Cache reuse depends on the provider. Skylis cannot follow navigation inside Photos.
 

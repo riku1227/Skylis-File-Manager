@@ -353,6 +353,46 @@ mod tests {
     }
 
     #[gpui::test]
+    fn cloud_preferences_apply_to_the_current_folder_when_settings_close(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::settings::{Preferences, SharedPreferences};
+        let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let id = crate::cloud_drive::probe(&folder).unwrap();
+        let prefs = cx.update(|cx| {
+            let settings = crate::settings_data::Settings {
+                automatic_sizes: true,
+                ..Default::default()
+            };
+            let prefs = cx.new(|cx| Preferences::new((settings, Some("memory-only".into())), cx));
+            cx.set_global(SharedPreferences(prefs.clone()));
+            prefs
+        });
+        let window = crate::folder::tests::workflow_window(cx);
+        for mode in [DriveMode::Nearby, DriveMode::Local] {
+            window
+                .update(cx, |view, _, cx| view.deactivate_for_switch(true, cx))
+                .unwrap();
+            prefs.update(cx, |prefs, cx| {
+                prefs.change(|s| s.set_drive_mode(id, mode), cx)
+            });
+            window
+                .update(cx, |view, _, cx| view.activate_session(cx))
+                .unwrap();
+            cx.run_until_parked();
+            window
+                .read_with(cx, |view, cx| {
+                    assert_eq!(
+                        view.prefetch.mounted,
+                        (mode == DriveMode::Nearby).then_some(id)
+                    );
+                    assert_eq!(view.automatic_sizes_enabled(cx), mode == DriveMode::Local);
+                })
+                .unwrap();
+        }
+    }
+
+    #[gpui::test]
     fn cloud_view_preserves_early_open_through_sort_and_stops_on_tab_switch(
         cx: &mut gpui::TestAppContext,
     ) {
