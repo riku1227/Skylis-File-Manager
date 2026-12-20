@@ -649,7 +649,10 @@ impl FolderView {
                             return;
                         }
                         let name = path.file_name().map(|n| n.to_string_lossy().into_owned());
-                        view.load(origin, name, cx);
+                        view.load(origin, name.clone(), cx);
+                        // On macOS a custom template can produce a hidden dotfile. Keep
+                        // just that item visible for inline editing until the next load.
+                        view.launch_reveal = name.filter(|name| name.starts_with('.'));
                         view.pending_rename = Some(path);
                     }
                     Err(error) => view.notice = Some(error),

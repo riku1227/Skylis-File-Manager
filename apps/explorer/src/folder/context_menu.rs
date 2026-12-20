@@ -66,6 +66,8 @@ pub(crate) fn bind_keys(cx: &mut App) {
         [
             "up",
             "down",
+            "left",
+            "right",
             "home",
             "end",
             "enter",
@@ -637,7 +639,7 @@ impl FolderView {
                     .debug_selector(|| "context-menu".into())
                     .occlude()
                     .when(
-                        live && (menu.place.is_some() || menu.choosing.is_some()),
+                        live && (menu.place.is_some() || menu.naming.is_some()),
                         |d| d.key_context("PlaceContextMenu"),
                     )
                     .when(live, |d| d.track_focus(&self.menu_focus))
@@ -669,6 +671,13 @@ impl FolderView {
                                     w.focus(&this.focus, cx);
                                 }
                                 "home" => menu.active = 0,
+                                "right" => {
+                                    if let Some((_, command @ Command::Templates(Some(_)))) =
+                                        commands.get(menu.active)
+                                    {
+                                        this.execute_menu(*command, w, cx);
+                                    }
+                                }
                                 "end" => menu.active = commands.len().saturating_sub(1),
                                 "down" => menu.active = (menu.active + 1) % commands.len().max(1),
                                 "up" => {
@@ -834,10 +843,17 @@ mod tests {
         use crate::settings::{Preferences, SharedPreferences};
         let dir = tempfile::tempdir().unwrap();
         cx.update(|cx| {
+            cx.set_reduce_motion(true);
+            cx.bind_keys([
+                gpui::KeyBinding::new("down", SelectNext, Some("Explorer")),
+                gpui::KeyBinding::new("enter", OpenSelected, Some("Explorer")),
+                gpui::KeyBinding::new("left", SelectLeft, Some("Explorer")),
+            ]);
+            bind_keys(cx);
             let mut settings = crate::settings_data::Settings::default();
             settings.naming.text.items.push(crate::naming::Template {
                 name: "議事録".into(),
-                pattern: "議事録_{NUMBER}".into(),
+                pattern: ".議事録_{NUMBER}".into(),
             });
             let prefs = cx.new(|cx| Preferences::new((settings, Some("memory only".into())), cx));
             cx.set_global(SharedPreferences(prefs));
@@ -847,16 +863,30 @@ mod tests {
             .update(cx, |view, w, cx| {
                 view.history = History::new(Location::Folder(dir.path().to_owned()));
                 view.keyboard_context_menu(&ShowContextMenu, w, cx);
-                let command = view
-                    .menu_commands()
-                    .into_iter()
-                    .find(|(label, _)| *label == "テキストのテンプレート")
-                    .unwrap()
-                    .1;
-                view.execute_menu(command, w, cx);
-                let choices = view.menu_commands();
-                assert_eq!(choices.len(), 3);
-                view.execute_menu(choices[2].1, w, cx);
+                assert_eq!(view.menu_commands()[2].0, "テキストのテンプレート");
+            })
+            .unwrap();
+        cx.update_window(window.into(), |_, w, cx| w.draw(cx).clear(cx))
+            .unwrap();
+        cx.simulate_keystrokes(window.into(), "down down enter");
+        window
+            .read_with(cx, |view, _| {
+                assert_eq!(
+                    view.context_menu.as_ref().unwrap().choosing,
+                    Some(NewItem::Text)
+                );
+                assert_eq!(view.menu_commands().len(), 3);
+            })
+            .unwrap();
+        cx.simulate_keystrokes(window.into(), "left");
+        window
+            .read_with(cx, |view, _| {
+                assert_eq!(view.context_menu.as_ref().unwrap().choosing, None);
+            })
+            .unwrap();
+        cx.simulate_keystrokes(window.into(), "down down enter down enter");
+        window
+            .read_with(cx, |_, cx| {
                 assert_eq!(
                     cx.global::<SharedPreferences>()
                         .0
@@ -879,7 +909,21 @@ mod tests {
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        assert!(dir.path().join("議事録_001.txt").is_file());
+        assert!(dir.path().join(".議事録_001.txt").is_file());
+        window
+            .update(cx, |view, _, _| {
+                // Simulate macOS dotfile filtering even on Windows.
+                let target = view
+                    .entries
+                    .iter_mut()
+                    .find(|entry| entry.name == ".議事録_001.txt")
+                    .unwrap();
+                target.hidden = true;
+                view.rebuild_visible(None);
+                assert!(!view.show_hidden);
+                assert_eq!(view.visible.len(), 1);
+            })
+            .unwrap();
         assert!(
             window
                 .read_with(cx, |view, _| view.name_editor.is_some())
