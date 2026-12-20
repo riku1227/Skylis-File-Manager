@@ -580,6 +580,15 @@ impl FolderView {
             return;
         };
         menu.hover = None;
+        // The old panel may still be visible while the pointer crosses the menu.
+        // Keyboard navigation belongs to the highlighted command immediately.
+        if menu
+            .presets
+            .as_ref()
+            .is_some_and(|p| p.target.row != menu.active)
+        {
+            menu.presets = None;
+        }
         let key = event.keystroke.key.as_str();
         let command = commands.get(menu.active).map(|(_, cmd)| *cmd);
         match key {
@@ -852,6 +861,43 @@ impl Command {
 mod tests {
     use super::*;
     use std::cell::RefCell;
+
+    #[gpui::test]
+    fn naming_keys_follow_the_hovered_command_during_submenu_close_delay(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            cx.set_reduce_motion(true);
+            bind_keys(cx);
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let window = super::super::tests::workflow_window(cx);
+        let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.simulate_resize(gpui::size(px(1100.), px(680.)));
+        visual.run_until_parked();
+        window
+            .update(&mut visual, |view, w, cx| {
+                view.history = History::new(Location::Folder(dir.path().to_owned()));
+                view.keyboard_context_menu(&ShowContextMenu, w, cx);
+            })
+            .unwrap();
+        visual.update(|w, cx| w.draw(cx).clear(cx));
+        visual.simulate_keystrokes("right");
+        visual.run_until_parked();
+        visual.update(|w, cx| w.draw(cx).clear(cx));
+        assert!(visual.debug_bounds("folder-preset-0").is_some());
+        let text = visual
+            .debug_bounds("context-menu-command-1")
+            .unwrap()
+            .center();
+        visual.update(|w, cx| w.simulate_mouse_move(text, cx));
+        visual.run_until_parked();
+        // Navigate away and back before the pointer grace period expires.
+        visual.simulate_keystrokes("down up enter");
+        visual.run_until_parked();
+        assert!(dir.path().join("新しいテキスト ドキュメント.txt").is_file());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
 
     #[gpui::test]
     fn naming_split_menu_clicks_use_default_or_one_preview(cx: &mut gpui::TestAppContext) {
