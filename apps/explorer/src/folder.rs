@@ -337,12 +337,14 @@ impl FolderView {
         let pinned = preferences.as_ref().map_or_else(Vec::new, |p| {
             home::pinned_places(&p.read(cx).value.pinned_folders)
         });
-        let show_hidden = preferences.as_ref().is_some_and(|p| p.read(cx).show_hidden);
+        let show_hidden = preferences
+            .as_ref()
+            .is_some_and(|p| p.read(cx).value.show_hidden);
         if let Some(preferences) = preferences {
             cx.observe(&preferences, |this, preferences, cx| {
                 #[cfg(windows)]
                 this.sync_cloud_drive(cx);
-                this.set_hidden_visibility(preferences.read(cx).show_hidden, cx);
+                this.set_hidden_visibility(preferences.read(cx).value.show_hidden, cx);
                 this.compact = preferences.read(cx).value.compact;
                 let paths = &preferences.read(cx).value.pinned_folders;
                 if this.pinned.len() != paths.len()
@@ -1407,7 +1409,7 @@ impl FolderView {
     fn toggle_hidden(&mut self, _: &ToggleHidden, _: &mut Window, cx: &mut Context<Self>) {
         let enabled = !cx
             .try_global::<crate::settings::SharedPreferences>()
-            .map_or(self.show_hidden, |p| p.0.read(cx).show_hidden);
+            .map_or(self.show_hidden, |p| p.0.read(cx).value.show_hidden);
         if let Some(preferences) = cx
             .try_global::<crate::settings::SharedPreferences>()
             .map(|p| p.0.clone())

@@ -4,11 +4,22 @@ use std::path::{Path, PathBuf};
 pub const MAX_PINS: usize = 32;
 pub const MAX_SETTINGS_BYTES: usize = 16_384;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum ThemePreference {
+pub enum ThemeMode {
     Light,
     Dark,
     #[default]
     System,
+}
+
+impl ThemeMode {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "light" => Some(Self::Light),
+            "dark" => Some(Self::Dark),
+            "system" => Some(Self::System),
+            _ => None,
+        }
+    }
 }
 
 /// The letter locates a candidate. Only a matching volume may use its settings.
@@ -44,7 +55,7 @@ pub struct Settings {
     pub naming: crate::naming::Naming,
     pub show_hidden: bool,
     pub restore_tabs: bool,
-    pub theme: ThemePreference,
+    pub theme: ThemeMode,
     pub compact: bool,
     pub group_downloads: bool,
     pub auto_gallery: bool,
@@ -64,7 +75,7 @@ impl Default for Settings {
             naming: Default::default(),
             show_hidden: false,
             restore_tabs: true,
-            theme: ThemePreference::System,
+            theme: ThemeMode::System,
             compact: false,
             group_downloads: true,
             auto_gallery: true,
@@ -103,12 +114,7 @@ impl Settings {
                 "version" if value == "1" => version = true,
                 "version" => return Err("未対応の設定バージョンです".into()),
                 "theme" => {
-                    settings.theme = match value {
-                        "light" => ThemePreference::Light,
-                        "dark" => ThemePreference::Dark,
-                        "system" => ThemePreference::System,
-                        _ => return Err("テーマ設定が不正です".into()),
-                    }
+                    settings.theme = ThemeMode::parse(value).ok_or("テーマ設定が不正です")?;
                 }
                 "compact" => settings.compact = boolean()?,
                 "group_downloads" => settings.group_downloads = boolean()?,
@@ -148,9 +154,9 @@ impl Settings {
     }
     pub fn encode(&self) -> String {
         let theme = match self.theme {
-            ThemePreference::Light => "light",
-            ThemePreference::Dark => "dark",
-            ThemePreference::System => "system",
+            ThemeMode::Light => "light",
+            ThemeMode::Dark => "dark",
+            ThemeMode::System => "system",
         };
         let mut text = format!(
             "version=1\ntheme={theme}\ncompact={}\ngroup_downloads={}\nauto_gallery={}\nautomatic_sizes={}\nhigh_refresh_rate={}\nsmooth_scroll={}\nperformance_overlay={}\n",
@@ -543,7 +549,7 @@ mod tests {
         assert!(initial.group_downloads);
         assert!(!initial.automatic_sizes);
         let changed = Settings {
-            theme: ThemePreference::Dark,
+            theme: ThemeMode::Dark,
             compact: true,
             ..initial
         };

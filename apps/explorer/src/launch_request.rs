@@ -5,18 +5,13 @@ use std::{
     sync::OnceLock,
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ThemeArgument {
-    Light,
-    Dark,
-    System,
-}
+use crate::settings_data::ThemeMode;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LaunchRequest {
     pub path: Option<PathBuf>,
     pub selected_name: Option<String>,
-    pub theme: Option<ThemeArgument>,
+    pub theme: Option<ThemeMode>,
     pub switch_explorer: bool,
     pub handoff_token: Option<String>,
     pub shell_command_server: bool,
@@ -107,12 +102,14 @@ pub fn parse(
             continue;
         }
         if !positional && arg == "--theme" {
-            request.theme = Some(match args.next().as_deref().and_then(|v| v.to_str()) {
-                Some("light") => ThemeArgument::Light,
-                Some("dark") => ThemeArgument::Dark,
-                Some("system") => ThemeArgument::System,
-                _ => return Err("--theme は light / dark / system を指定してください".into()),
-            });
+            let theme = args.next();
+            request.theme = Some(
+                theme
+                    .as_deref()
+                    .and_then(|v| v.to_str())
+                    .and_then(ThemeMode::parse)
+                    .ok_or("--theme は light / dark / system を指定してください")?,
+            );
             continue;
         }
         if !positional && arg == "--handoff-token" {
@@ -181,6 +178,20 @@ mod tests {
     }
     fn request(args: &[&str]) -> Result<LaunchRequest, String> {
         parse(args.iter().map(OsString::from), &cwd())
+    }
+
+    #[test]
+    fn theme_argument_uses_the_same_modes_as_saved_settings() {
+        for name in ["light", "dark", "system"] {
+            let saved = crate::settings_data::Settings::decode(&format!("version=1\ntheme={name}"))
+                .unwrap();
+            assert_eq!(
+                request(&["--theme", name]).unwrap().theme,
+                Some(saved.theme)
+            );
+        }
+        assert!(request(&["--theme", "auto"]).is_err());
+        assert!(request(&["--theme"]).is_err());
     }
 
     #[test]

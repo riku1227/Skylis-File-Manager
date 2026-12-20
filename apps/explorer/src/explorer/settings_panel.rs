@@ -765,7 +765,7 @@ impl Explorer {
                 for index in 0..count {
                     let mode = [ThemeMode::System, ThemeMode::Light, ThemeMode::Dark][index];
                     let selected = if i == 0 {
-                        ThemeMode::from(value.theme) == mode
+                        value.theme == mode
                     } else {
                         value.compact == (index == 1)
                     };
@@ -836,7 +836,7 @@ impl Explorer {
                                     p.change(
                                         |s| {
                                             if i == 0 {
-                                                s.theme = mode.into();
+                                                s.theme = mode;
                                             } else {
                                                 s.compact = index == 1;
                                             }
@@ -1130,7 +1130,7 @@ impl Explorer {
         self.preferences.update(cx, |p, cx| {
             p.change(
                 |s| match index {
-                    0 => s.theme = ThemeMode::from(s.theme).next().into(),
+                    0 => s.theme = s.theme.next(),
                     1 => s.compact = !s.compact,
                     2 => s.group_downloads = !s.group_downloads,
                     3 => s.auto_gallery = !s.auto_gallery,

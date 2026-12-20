@@ -76,7 +76,7 @@ pub struct Explorer {
     settings_scroll: gpui::ScrollHandle,
     settings_focus: FocusHandle,
     fallback_focus: FocusHandle,
-    last_saved_theme: crate::settings_data::ThemePreference,
+    last_saved_theme: ThemeMode,
     tab_subscriptions: std::collections::HashMap<gpui::EntityId, Vec<gpui::Subscription>>,
     tab_scroll: gpui::ScrollHandle,
     tab_motion: tab_motion::TabStripMotion,
@@ -147,12 +147,9 @@ impl Explorer {
         cx: &mut Context<Self>,
     ) -> Self {
         let preferences = cx.global::<crate::settings::SharedPreferences>().0.read(cx);
-        let mode = match crate::launch_request::current().theme {
-            Some(crate::launch_request::ThemeArgument::Light) => ThemeMode::Light,
-            Some(crate::launch_request::ThemeArgument::Dark) => ThemeMode::Dark,
-            Some(crate::launch_request::ThemeArgument::System) => ThemeMode::System,
-            None => preferences.value.theme.into(),
-        };
+        let mode = crate::launch_request::current()
+            .theme
+            .unwrap_or(preferences.value.theme);
         let compact = preferences.value.compact;
         let icons = cx.new(ShellIcons::new);
         let displays = saved.tab_display;
@@ -191,12 +188,7 @@ impl Explorer {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let request = crate::launch_request::current();
         let preferences = cx.global::<crate::settings::SharedPreferences>().0.clone();
-        let mode = match request.theme {
-            Some(crate::launch_request::ThemeArgument::Light) => ThemeMode::Light,
-            Some(crate::launch_request::ThemeArgument::Dark) => ThemeMode::Dark,
-            Some(crate::launch_request::ThemeArgument::System) => ThemeMode::System,
-            None => preferences.read(cx).value.theme.into(),
-        };
+        let mode = request.theme.unwrap_or(preferences.read(cx).value.theme);
         let compact = preferences.read(cx).value.compact;
         let icons = cx.new(ShellIcons::new);
         let start = request
@@ -233,7 +225,7 @@ impl Explorer {
         let (mode, compact, close_finder) = {
             let prefs = preferences.read(cx);
             (
-                ThemeMode::from(prefs.value.theme),
+                prefs.value.theme,
                 prefs.value.compact,
                 prefs.value.macos_close_finder_on_switch,
             )
@@ -312,7 +304,7 @@ impl Explorer {
             this.naming.sync(&value.naming, window, cx);
             apply_frame_limit(window, value.high_refresh_rate);
             if this.last_saved_theme != value.theme {
-                this.mode = value.theme.into();
+                this.mode = value.theme;
                 this.last_saved_theme = value.theme;
             }
             this.compact = value.compact;
@@ -476,7 +468,7 @@ impl Explorer {
     fn cycle_theme(&mut self, _: &CycleTheme, _: &mut Window, cx: &mut Context<Self>) {
         let mode = self.mode.next();
         self.preferences
-            .update(cx, |p, cx| p.change(|s| s.theme = mode.into(), cx));
+            .update(cx, |p, cx| p.change(|s| s.theme = mode, cx));
     }
     fn density(&mut self, _: &ToggleDensity, _: &mut Window, cx: &mut Context<Self>) {
         let compact = !self.compact;
@@ -1136,10 +1128,7 @@ mod tests {
                 let explorer = probe.explorer.read(cx);
                 assert!(explorer.settings_open);
                 assert!(explorer.preferences.read(cx).value.compact);
-                assert_eq!(
-                    ThemeMode::from(explorer.preferences.read(cx).value.theme),
-                    ThemeMode::Dark
-                );
+                assert_eq!(explorer.preferences.read(cx).value.theme, ThemeMode::Dark);
             })
             .unwrap();
         cx.dispatch_action(window.into(), NewTab);
@@ -1542,10 +1531,7 @@ mod tests {
                 assert_eq!(value.smooth_scroll, !before.smooth_scroll);
                 assert_eq!(value.performance_overlay, !before.performance_overlay);
                 assert_eq!(value.restore_tabs, !before.restore_tabs);
-                assert_eq!(
-                    ThemeMode::from(value.theme),
-                    ThemeMode::from(before.theme).next()
-                );
+                assert_eq!(value.theme, before.theme.next());
             })
             .unwrap();
     }

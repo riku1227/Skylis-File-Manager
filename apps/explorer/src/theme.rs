@@ -1,11 +1,7 @@
 use gpui::{Rgba, WindowAppearance};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ThemeMode {
-    Light,
-    Dark,
-    System,
-}
+pub use crate::settings_data::ThemeMode;
+
 impl ThemeMode {
     pub fn next(self) -> Self {
         match self {

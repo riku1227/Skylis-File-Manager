@@ -1,7 +1,4 @@
-use crate::{
-    settings_data::{Settings, ThemePreference},
-    theme::ThemeMode,
-};
+use crate::settings_data::Settings;
 use gpui::{Context, Entity, Global, Task};
 use std::{
     io::Read,
@@ -15,8 +12,6 @@ struct SaveSettings {
 }
 pub struct Preferences {
     pub value: Settings,
-    /// Shared by all windows; mirrors the persisted setting for existing UI readers.
-    pub show_hidden: bool,
     pub error: Option<String>,
     writable: bool,
     revision: u64,
@@ -60,7 +55,7 @@ mod tests {
             preferences.update(cx, |p, cx| {
                 p.change(|s| s.restore_tabs = false, cx);
                 p.set_show_hidden(true, cx);
-                assert!(p.value.show_hidden && p.show_hidden);
+                assert!(p.value.show_hidden);
             });
             cx.set_global(SharedPreferences(preferences));
             cx.shutdown();
@@ -140,25 +135,6 @@ mod tests {
 #[derive(Clone)]
 pub struct SharedPreferences(pub Entity<Preferences>);
 impl Global for SharedPreferences {}
-
-impl From<ThemePreference> for ThemeMode {
-    fn from(value: ThemePreference) -> Self {
-        match value {
-            ThemePreference::Light => Self::Light,
-            ThemePreference::Dark => Self::Dark,
-            ThemePreference::System => Self::System,
-        }
-    }
-}
-impl From<ThemeMode> for ThemePreference {
-    fn from(value: ThemeMode) -> Self {
-        match value {
-            ThemeMode::Light => Self::Light,
-            ThemeMode::Dark => Self::Dark,
-            ThemeMode::System => Self::System,
-        }
-    }
-}
 
 pub(crate) fn settings_path() -> PathBuf {
     #[cfg(windows)]
@@ -345,10 +321,8 @@ impl Preferences {
         #[cfg(not(windows))]
         let (integration_busy, integration_error) = (false, None);
         // Keep a receiver only to replace the pending snapshot without growing the queue.
-        let show_hidden = initial.0.show_hidden;
         Self {
             value: initial.0,
-            show_hidden,
             error,
             writable,
             revision: 0,
@@ -568,7 +542,6 @@ impl Preferences {
     pub fn change(&mut self, edit: impl FnOnce(&mut Settings), cx: &mut Context<Self>) {
         let before = self.value.clone();
         edit(&mut self.value);
-        self.show_hidden = self.value.show_hidden;
         if self.value == before {
             return;
         }
