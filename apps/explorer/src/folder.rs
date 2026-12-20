@@ -16,6 +16,8 @@ mod sizes;
 use sizes::SizeState;
 mod grouping;
 mod media_view;
+#[cfg(windows)]
+mod prefetch;
 #[cfg(not(target_os = "macos"))]
 mod preview_window;
 mod wsl;
@@ -62,6 +64,8 @@ const SIDEBAR_WIDTH: Pixels = px(200.);
 pub enum FolderEvent {
     OpenInTab(Location),
     OpenInWindow(Location),
+    #[cfg(windows)]
+    DriveSettings(PathBuf),
     SetPane(bool),
 }
 impl gpui::EventEmitter<FolderEvent> for FolderView {}
@@ -85,6 +89,8 @@ pub struct FolderView {
     selection_anchor: Option<PathBuf>,
     sizes: SizeState,
     media: Entity<MediaCache>,
+    #[cfg(windows)]
+    prefetch: prefetch::State,
     media_scope: MediaScope,
     preview_scope: MediaScope,
     inspector_scope: MediaScope,
@@ -266,6 +272,9 @@ impl FolderView {
             self.refresh_drives(cx);
             self.discover_wsl(cx);
             self.load(self.history.current().clone(), None, cx);
+        } else {
+            #[cfg(windows)]
+            self.sync_cloud_drive(cx);
         }
     }
 
@@ -331,6 +340,8 @@ impl FolderView {
         let show_hidden = preferences.as_ref().is_some_and(|p| p.read(cx).show_hidden);
         if let Some(preferences) = preferences {
             cx.observe(&preferences, |this, preferences, cx| {
+                #[cfg(windows)]
+                this.sync_cloud_drive(cx);
                 this.set_hidden_visibility(preferences.read(cx).show_hidden, cx);
                 this.compact = preferences.read(cx).value.compact;
                 let paths = &preferences.read(cx).value.pinned_folders;
@@ -351,7 +362,7 @@ impl FolderView {
                 if !preferences.read(cx).value.smooth_scroll {
                     this.cancel_scroll_motion();
                 }
-                let automatic = preferences.read(cx).value.automatic_sizes;
+                let automatic = this.automatic_sizes_enabled(cx);
                 this.update_size_mode(automatic, cx);
                 this.choose_auto_gallery(cx);
                 let enabled = preferences.read(cx).value.group_downloads;
@@ -374,7 +385,14 @@ impl FolderView {
         };
         cx.observe(&media, |_, _, cx| cx.notify()).detach();
         let operations = crate::operation_center::init(cx);
-        cx.observe(&operations, |_, _, cx| cx.notify()).detach();
+        cx.observe(&operations, |_view, _operations, cx| {
+            #[cfg(windows)]
+            if _view.prefetch.mounted.is_some() && _operations.read(cx).has_active() {
+                _view.prefetch.stop();
+            }
+            cx.notify();
+        })
+        .detach();
         let volumes = crate::macos_volumes::init(cx);
         let (initial_drives, initial_space, volume_snapshot_version, volume_seq) = {
             let monitor = volumes.read(cx);
@@ -405,6 +423,8 @@ impl FolderView {
             selection_anchor: None,
             sizes: SizeState::default(),
             media,
+            #[cfg(windows)]
+            prefetch: Default::default(),
             media_scope: MediaScope::new(),
             preview_scope: MediaScope::new(),
             inspector_scope: MediaScope::new(),
@@ -862,6 +882,11 @@ impl FolderView {
     }
 
     fn load(&mut self, location: Location, select: Option<String>, cx: &mut Context<Self>) {
+        #[cfg(windows)]
+        {
+            self.prefetch = prefetch::State::default();
+            self.set_media_drive(None, false);
+        }
         self.reset_name_search();
         self.pending_select_path = None;
         self.pending_rename = None;
@@ -932,6 +957,8 @@ impl FolderView {
         };
 
         let (tx, rx) = async_channel::bounded::<ListingEvent>(16);
+        #[cfg(windows)]
+        self.sync_cloud_drive(cx);
         let (listing_guard, listing_waiter) = crate::directory_watch::completion_pair();
         let token = self.cancel.clone();
         let list_path = path.clone();
@@ -1053,6 +1080,8 @@ impl FolderView {
     }
 
     fn rebuild_filtered(&mut self, keep: Option<&Path>, previous: Option<&str>) {
+        #[cfg(windows)]
+        self.prefetch.rebuild();
         let show_hidden = self.show_hidden;
         let revealed = self.launch_reveal.as_deref();
         let query = self.query.to_lowercase();
@@ -1208,6 +1237,11 @@ impl FolderView {
                 cx.notify();
             }
             return;
+        }
+        #[cfg(windows)]
+        if entry.kind == EntryKind::File && crate::media::is_image_path(&path) {
+            self.prefetch.open_external(&path);
+            cx.notify();
         }
         self.open_filesystem_target(path, entry.kind, window, cx);
     }
@@ -1629,6 +1663,8 @@ impl FolderView {
     }
     pub(crate) fn deactivate_for_switch(&mut self, changing: bool, cx: &mut Context<Self>) {
         if changing {
+            #[cfg(windows)]
+            self.prefetch.stop();
             self.pause_name_search(cx);
         }
         self.cancel_address(cx);
@@ -2384,6 +2420,10 @@ impl Render for FolderView {
         self.sync_pin_remove_focus(cx);
         self.reset_blocked_typeahead(window, cx);
         self.flush_directory_refresh(cx);
+        #[cfg(windows)]
+        if self.prefetch.mounted.is_some() {
+            self.sync_prefetch(cx);
+        }
         let t = self.theme(window);
         self.sync_presence(window, cx);
         self.check_motion_layout();

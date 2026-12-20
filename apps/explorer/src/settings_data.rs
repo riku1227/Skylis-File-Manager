@@ -2,12 +2,41 @@
 use std::path::{Path, PathBuf};
 
 pub const MAX_PINS: usize = 32;
+pub const MAX_SETTINGS_BYTES: usize = 16_384;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ThemePreference {
     Light,
     Dark,
     #[default]
     System,
+}
+
+/// The letter locates a candidate. Only a matching volume may use its settings.
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+pub struct DriveId {
+    pub letter: u8,
+    pub serial: u32,
+    pub fingerprint: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DriveMode {
+    #[default]
+    Local,
+    Cloud,
+    Nearby,
+    Extended,
+}
+
+#[cfg(windows)]
+impl DriveMode {
+    pub fn prefetch_limits(self) -> Option<(usize, u64)> {
+        match self {
+            Self::Local | Self::Cloud => None,
+            Self::Nearby => Some((10, 32 * 1024 * 1024)),
+            Self::Extended => Some((50, 256 * 1024 * 1024)),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -19,6 +48,7 @@ pub struct Settings {
     pub compact: bool,
     pub group_downloads: bool,
     pub auto_gallery: bool,
+    pub cloud_drives: Vec<(DriveId, DriveMode)>,
     pub automatic_sizes: bool,
     pub high_refresh_rate: bool,
     pub smooth_scroll: bool,
@@ -38,6 +68,7 @@ impl Default for Settings {
             compact: false,
             group_downloads: true,
             auto_gallery: true,
+            cloud_drives: Vec::new(),
             automatic_sizes: false,
             high_refresh_rate: true,
             smooth_scroll: true,
@@ -51,7 +82,7 @@ impl Default for Settings {
 }
 impl Settings {
     pub fn decode(text: &str) -> Result<Self, String> {
-        if text.len() > 16_384 {
+        if text.len() > MAX_SETTINGS_BYTES {
             return Err("設定ファイルが大きすぎます".into());
         }
         let mut settings = Self::default();
@@ -82,6 +113,11 @@ impl Settings {
                 "compact" => settings.compact = boolean()?,
                 "group_downloads" => settings.group_downloads = boolean()?,
                 "auto_gallery" => settings.auto_gallery = boolean()?,
+                "cloud_drive" => {
+                    if let Some((id, mode)) = decode_drive(value) {
+                        settings.set_drive_mode(id, mode);
+                    }
+                }
                 "automatic_sizes" => settings.automatic_sizes = boolean()?,
                 "high_refresh_rate" => settings.high_refresh_rate = boolean()?,
                 "smooth_scroll" => settings.smooth_scroll = boolean()?,
@@ -126,6 +162,20 @@ impl Settings {
             self.smooth_scroll,
             self.performance_overlay
         );
+        for (id, mode) in &self.cloud_drives {
+            let name = match mode {
+                DriveMode::Local => continue,
+                DriveMode::Cloud => "off",
+                DriveMode::Nearby => "nearby",
+                DriveMode::Extended => "extended",
+            };
+            text.push_str(&format!(
+                "cloud_drive={},{:08x},{:016x},{name}\n",
+                char::from(id.letter),
+                id.serial,
+                id.fingerprint
+            ));
+        }
         text.push_str(&format!("restore_tabs={}\n", self.restore_tabs));
         text.push_str(&format!("use_legacy_os_io={}\n", self.use_legacy_os_io));
         text.push_str(&format!(
@@ -155,6 +205,31 @@ impl Settings {
         }
         text
     }
+    #[cfg(any(windows, test))]
+    pub fn drive_mode(&self, id: DriveId) -> DriveMode {
+        self.cloud_drives
+            .iter()
+            .find(|(saved, _)| *saved == id)
+            .map_or(DriveMode::Local, |(_, mode)| *mode)
+    }
+
+    pub fn set_drive_mode(&mut self, id: DriveId, mode: DriveMode) {
+        if !id.letter.is_ascii_uppercase() {
+            return;
+        }
+        self.cloud_drives.retain(|(saved, _)| {
+            if mode == DriveMode::Local {
+                *saved != id
+            } else {
+                saved.letter != id.letter
+            }
+        });
+        if mode != DriveMode::Local {
+            self.cloud_drives.push((id, mode));
+            self.cloud_drives.sort_unstable_by_key(|(id, _)| id.letter);
+        }
+    }
+
     pub fn toggle_pin(&mut self, path: &Path) -> Result<(), String> {
         if let Some(index) = self.pinned_folders.iter().position(|p| same_pin(p, path)) {
             self.pinned_folders.remove(index);
@@ -171,7 +246,7 @@ impl Settings {
             return Err("ピン留めは32件までです".into());
         }
         self.pinned_folders.push(path.to_path_buf());
-        if self.encode().len() > 16_384 {
+        if self.encode().len() > MAX_SETTINGS_BYTES {
             self.pinned_folders.pop();
             return Err("ピン留めするパスが長すぎます".into());
         }
@@ -190,6 +265,39 @@ pub fn same_pin(a: &Path, b: &Path) -> bool {
     {
         a == b
     }
+}
+
+fn decode_drive(value: &str) -> Option<(DriveId, DriveMode)> {
+    let mut parts = value.split(',');
+    let [letter] = *parts.next()?.as_bytes() else {
+        return None;
+    };
+    let serial = parts.next()?;
+    let fingerprint = parts.next()?;
+    let mode = match parts.next()? {
+        "off" => DriveMode::Cloud,
+        "nearby" => DriveMode::Nearby,
+        "extended" => DriveMode::Extended,
+        _ => return None,
+    };
+    if parts.next().is_some()
+        || serial.len() != 8
+        || fingerprint.len() != 16
+        || !serial
+            .bytes()
+            .chain(fingerprint.bytes())
+            .all(|b| b.is_ascii_hexdigit())
+    {
+        return None;
+    }
+    Some((
+        DriveId {
+            letter,
+            serial: u32::from_str_radix(serial, 16).ok()?,
+            fingerprint: u64::from_str_radix(fingerprint, 16).ok()?,
+        },
+        mode,
+    ))
 }
 
 fn decode_pin(value: &str) -> Result<PathBuf, String> {
@@ -211,6 +319,65 @@ fn decode_pin(value: &str) -> Result<PathBuf, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cloud_drives_require_explicit_opt_in_and_a_matching_volume() {
+        use DriveMode::*;
+        let mut settings =
+            Settings::decode("version=1\nauto_gallery=false\npcloud_prefetch=extended\n").unwrap();
+        let p = DriveId {
+            letter: b'P',
+            serial: 0,
+            fingerprint: 42,
+        };
+        let g = DriveId {
+            letter: b'G',
+            serial: u32::MAX,
+            fingerprint: u64::MAX,
+        };
+        assert!(!settings.auto_gallery);
+        assert_eq!(settings.drive_mode(p), Local);
+        settings.set_drive_mode(p, Nearby);
+        for mode in [Extended, Nearby, Cloud, Local] {
+            settings.set_drive_mode(g, mode);
+            settings = Settings::decode(&settings.encode()).unwrap();
+            assert_eq!(settings.drive_mode(p), Nearby);
+            assert_eq!(settings.drive_mode(g), mode);
+            assert_eq!(settings.drive_mode(DriveId { serial: 1, ..p }), Local);
+            assert_eq!(
+                settings.drive_mode(DriveId {
+                    fingerprint: 1,
+                    ..p
+                }),
+                Local
+            );
+        }
+        let replacement = DriveId {
+            fingerprint: 9,
+            ..p
+        };
+        settings.set_drive_mode(replacement, Cloud);
+        assert_eq!(settings.cloud_drives, [(replacement, Cloud)]);
+        assert_eq!(settings.drive_mode(p), Local);
+    }
+
+    #[test]
+    fn invalid_cloud_settings_cannot_enable_reads_or_reset_other_options() {
+        for line in [
+            "C,12345678,aaaaaaaaaaaaaaaa,unknown",
+            "G,12345678,aaaaaaaaaaaaaaaa,nearby,more",
+            "G:,12345678,aaaaaaaaaaaaaaaa,nearby",
+            "1,12345678,aaaaaaaaaaaaaaaa,nearby",
+            "P,12345678,+123456789abcdef,extended",
+            "C,0,0,extended",
+        ] {
+            let s = Settings::decode(&format!(
+                "version=1\nshow_hidden=true\ncloud_drive={line}\n"
+            ))
+            .unwrap();
+            assert!(s.show_hidden && s.cloud_drives.is_empty(), "{line}");
+        }
+    }
+
     #[test]
     fn naming_roundtrips_and_bad_data_preserves_other_preferences() {
         let mut value = Settings::decode("version=1\nshow_hidden=true\nnaming=bad\n").unwrap();

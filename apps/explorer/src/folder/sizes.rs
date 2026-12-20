@@ -50,6 +50,17 @@ impl SizeState {
 }
 
 impl FolderView {
+    pub(super) fn automatic_sizes_enabled(&self, cx: &App) -> bool {
+        // A virtual drive can report DRIVE_FIXED. Avoid starting a recursive
+        // scan while its identity is pending, or when it is marked as cloud.
+        #[cfg(windows)]
+        if self.prefetch.cloud_or_pending() {
+            return false;
+        }
+        cx.try_global::<crate::settings::SharedPreferences>()
+            .is_some_and(|preferences| preferences.0.read(cx).value.automatic_sizes)
+    }
+
     pub(super) fn update_size_mode(&mut self, automatic: bool, cx: &mut Context<Self>) {
         if self
             .sizes
@@ -177,9 +188,7 @@ impl FolderView {
         t: Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let automatic = cx
-            .try_global::<crate::settings::SharedPreferences>()
-            .is_some_and(|preferences| preferences.0.read(cx).value.automatic_sizes);
+        let automatic = self.automatic_sizes_enabled(cx);
         self.update_size_mode(automatic, cx);
         if automatic && !self.sizes.suspended && !self.sizes.results.contains_key(path) {
             self.start_size(path.to_path_buf(), true, cx);

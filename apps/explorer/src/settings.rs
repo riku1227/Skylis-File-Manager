@@ -160,7 +160,7 @@ pub fn load() -> (Settings, Option<String>) {
             Err(e) => return Err(e.to_string()),
         };
         let mut text = String::new();
-        file.take(16_385)
+        file.take(crate::settings_data::MAX_SETTINGS_BYTES as u64 + 1)
             .read_to_string(&mut text)
             .map_err(|e| e.to_string())?;
         Settings::decode(&text)

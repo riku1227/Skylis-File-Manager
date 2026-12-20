@@ -76,8 +76,12 @@ impl Explorer {
     }
     pub(super) fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settings_open = false;
+        #[cfg(windows)]
+        if let Some(dialog) = &mut self.drive_settings {
+            dialog.pending = None;
+        }
         if let Some(active) = self.tabs.get(self.active) {
-            active.update(cx, |tab, _| tab.activate_name_search());
+            active.update(cx, |tab, cx| tab.activate_session(cx));
         }
         window.focus(&self.focus_handle(cx), cx);
         cx.notify();
@@ -88,11 +92,15 @@ impl Explorer {
         t: Theme,
         window: &Window,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    ) -> gpui::AnyElement {
         let (progress, live) = self
             .settings_presence
             .shown()
             .map_or((1., true), |shown| (shown.progress, shown.live));
+        #[cfg(windows)]
+        if let Some(dialog) = &self.drive_settings {
+            return self.render_drive_settings(dialog, t, progress, live, cx);
+        }
         let narrow = window.viewport_size().width < px(560.);
         let session_error = crate::session::error(cx);
         let p = self.preferences.read(cx);
@@ -1100,6 +1108,7 @@ impl Explorer {
                 .opacity(progress).relative().top(px(-motion::MODAL_OFFSET * (1. - progress)))))
             // A closing modal absorbs pointer input for its last few frames.
             .when(!live, |d| d.child(motion::ghost_shield()))
+            .into_any_element()
     }
 
     fn change_preference(&mut self, index: usize, cx: &mut Context<Self>) {

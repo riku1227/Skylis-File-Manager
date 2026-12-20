@@ -57,6 +57,8 @@ pub(super) enum Command {
     Share,
     Services,
     Eject,
+    #[cfg(windows)]
+    DriveSettings,
 }
 
 pub(crate) fn bind_keys(cx: &mut App) {
@@ -281,12 +283,25 @@ impl FolderView {
             }))
     }
 
+    #[cfg(windows)]
+    fn settings_drive_root(&self) -> Option<&Path> {
+        let path = self.context_menu.as_ref()?.place.as_ref()?.path()?;
+        (path.parent().is_none()
+            && crate::cloud_drive::drive_letter(path).is_some()
+            && self.drives.iter().any(|d| d.place.path == path))
+        .then_some(path)
+    }
+
     pub(super) fn menu_commands(&self) -> Vec<(&'static str, Command)> {
         if self.place_context_menu_open() {
             let mut commands = vec![
                 ("新しいタブで開く", Command::NewTab),
                 ("新しいウィンドウで開く", Command::NewWindow),
             ];
+            #[cfg(windows)]
+            if self.settings_drive_root().is_some() {
+                commands.push(("ドライブ設定…", Command::DriveSettings));
+            }
             if self.context_menu.as_ref().is_some_and(|menu| {
                 menu.place
                     .as_ref()
@@ -423,6 +438,13 @@ impl FolderView {
             let event = match command {
                 Command::NewTab => FolderEvent::OpenInTab(location),
                 Command::NewWindow => FolderEvent::OpenInWindow(location),
+                #[cfg(windows)]
+                Command::DriveSettings => {
+                    let Some(root) = self.settings_drive_root() else {
+                        return;
+                    };
+                    FolderEvent::DriveSettings(root.to_owned())
+                }
                 _ => return,
             };
             self.context_menu = None;
@@ -536,6 +558,8 @@ impl FolderView {
             }
             Command::Refresh => self.refresh(&Refresh, window, cx),
             Command::Eject => (),
+            #[cfg(windows)]
+            Command::DriveSettings => (),
             Command::Shell => {
                 let Some(path) = path else {
                     return;
@@ -1212,6 +1236,8 @@ mod tests {
                             captured.borrow_mut().push((true, location.clone()))
                         }
                         FolderEvent::SetPane(_) => (),
+                        #[cfg(windows)]
+                        FolderEvent::DriveSettings(_) => panic!("not a drive root"),
                     },
                 )
             })

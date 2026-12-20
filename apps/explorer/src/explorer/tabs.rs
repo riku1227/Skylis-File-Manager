@@ -198,6 +198,10 @@ impl Explorer {
                 crate::folder::FolderEvent::OpenInWindow(location) => {
                     this.open_window_at(location.clone(), w, cx)
                 }
+                #[cfg(windows)]
+                crate::folder::FolderEvent::DriveSettings(root) => {
+                    this.open_drive_settings(root, w, cx)
+                }
                 crate::folder::FolderEvent::SetPane(enabled) => {
                     this.pane = *enabled;
                     for tab in &this.tabs {

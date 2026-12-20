@@ -7,6 +7,8 @@ use crate::{
 use explorer_core::location::Location;
 use gpui::{App, Context, Entity, FocusHandle, Focusable, Window, div, prelude::*, px, svg};
 pub(crate) mod activity;
+#[cfg(windows)]
+mod drive_settings;
 mod naming_panel;
 mod settings_panel;
 mod tab_motion;
@@ -64,6 +66,8 @@ pub struct Explorer {
     icons: Entity<ShellIcons>,
     preferences: Entity<crate::settings::Preferences>,
     settings_open: bool,
+    #[cfg(windows)]
+    drive_settings: Option<drive_settings::Dialog>,
     naming: naming_panel::NamingEditor,
     activity: activity::ActivityState,
     settings_category: usize,
@@ -367,6 +371,8 @@ impl Explorer {
             naming: naming_panel::NamingEditor::new(&preferences, window, cx),
             preferences,
             settings_open: false,
+            #[cfg(windows)]
+            drive_settings: None,
             activity: activity::ActivityState::new(window, cx),
             settings_category: 0,
             settings_presence: Default::default(),
@@ -424,6 +430,10 @@ impl Explorer {
         if let Some(category) = category {
             self.select_settings_category(category, cx);
             self.settings_scroll.set_offset(gpui::point(px(0.), px(0.)));
+        }
+        #[cfg(windows)]
+        {
+            self.drive_settings = None;
         }
         self.settings_open = true;
         self.tab_menu = None;
@@ -514,11 +524,20 @@ impl Render for Explorer {
             window.request_animation_frame();
         }
         self.sync_activity(window, cx);
+        let tab_keys = !self.activity.modal();
+        #[cfg(windows)]
+        let tab_keys = {
+            // Keep the last draft painted during the shared modal exit.
+            if !self.settings_presence.mounted() {
+                self.drive_settings = None;
+            }
+            tab_keys && !(self.settings_open && self.drive_settings.is_some())
+        };
         let tabs = self.render_tab_strip(t, window, cx);
         div()
             .id("explorer")
             .relative()
-            .when(!self.activity.modal(), |d| d.key_context("ExplorerTabs"))
+            .when(tab_keys, |d| d.key_context("ExplorerTabs"))
             .on_action(cx.listener(Self::toggle_activity))
             .size_full()
             .flex()
