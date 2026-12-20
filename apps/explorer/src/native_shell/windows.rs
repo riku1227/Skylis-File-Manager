@@ -352,10 +352,10 @@ unsafe extern "system" fn window_proc(
     // Only CreateWindowExW supplies WM_NCCREATE, with a CREATESTRUCTW pointer. All subsequent
     // messages borrow HostState until DestroyWindow returns; the procedure never owns it.
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
-        if message == WM_NCCREATE {
-            if let Some(create) = (lparam.0 as *const CREATESTRUCTW).as_ref() {
-                SetWindowLongPtrW(hwnd, GWLP_USERDATA, create.lpCreateParams as isize);
-            }
+        if message == WM_NCCREATE
+            && let Some(create) = (lparam.0 as *const CREATESTRUCTW).as_ref()
+        {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, create.lpCreateParams as isize);
         }
         if message == WM_NCDESTROY {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
@@ -381,14 +381,14 @@ unsafe extern "system" fn window_proc(
                         return result;
                     }
                 }
-                if let Some(menu) = state.menu2.get() {
-                    if menu.HandleMenuMsg(message, wparam, lparam).is_ok() {
-                        return LRESULT(if matches!(message, WM_DRAWITEM | WM_MEASUREITEM) {
-                            1
-                        } else {
-                            0
-                        });
-                    }
+                if let Some(menu) = state.menu2.get()
+                    && menu.HandleMenuMsg(message, wparam, lparam).is_ok()
+                {
+                    return LRESULT(if matches!(message, WM_DRAWITEM | WM_MEASUREITEM) {
+                        1
+                    } else {
+                        0
+                    });
                 }
             }
         }

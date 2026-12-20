@@ -27,17 +27,15 @@ impl PreviewWindow {
         if matches!(content, PreviewContent::Loading) {
             return;
         }
-        if let Some((previous, PreviewContent::Image(old))) = &self.displayed {
-            if previous.path == self.entry.path
-                && previous.modified == self.entry.modified
-                && previous.size == self.entry.size
-                && let PreviewContent::Image(new) = &content
-                && (Arc::ptr_eq(old, new)
-                    || new.as_bytes(0).map_or(0, <[u8]>::len)
-                        < old.as_bytes(0).map_or(0, <[u8]>::len))
-            {
-                return;
-            }
+        if let Some((previous, PreviewContent::Image(old))) = &self.displayed
+            && previous.path == self.entry.path
+            && previous.modified == self.entry.modified
+            && previous.size == self.entry.size
+            && let PreviewContent::Image(new) = &content
+            && (Arc::ptr_eq(old, new)
+                || new.as_bytes(0).map_or(0, <[u8]>::len) < old.as_bytes(0).map_or(0, <[u8]>::len))
+        {
+            return;
         }
         if let Some((_, PreviewContent::Image(old_image))) =
             self.displayed.replace((self.entry.clone(), content))

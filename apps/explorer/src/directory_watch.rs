@@ -245,13 +245,13 @@ fn check_local_drive(path: &Path) -> Result<(), String> {
     {
         use std::path::{Component, Prefix};
         use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
-        if let Some(Component::Prefix(prefix)) = path.components().next() {
-            if let Prefix::Disk(drive) | Prefix::VerbatimDisk(drive) = prefix.kind() {
-                let root = [drive as u16, b':' as u16, b'\\' as u16, 0];
-                // DRIVE_REMOTE = 4. This query and any native setup stay on the worker.
-                if unsafe { GetDriveTypeW(root.as_ptr()) } == 4 {
-                    return Err("ネットワークドライブはF5で更新してください".into());
-                }
+        if let Some(Component::Prefix(prefix)) = path.components().next()
+            && let Prefix::Disk(drive) | Prefix::VerbatimDisk(drive) = prefix.kind()
+        {
+            let root = [drive as u16, b':' as u16, b'\\' as u16, 0];
+            // DRIVE_REMOTE = 4. This query and any native setup stay on the worker.
+            if unsafe { GetDriveTypeW(root.as_ptr()) } == 4 {
+                return Err("ネットワークドライブはF5で更新してください".into());
             }
         }
     }

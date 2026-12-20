@@ -189,7 +189,8 @@ fn no_overwrite_and_parent_child_selection_is_deduplicated() {
         )
         .unwrap();
         let before = fs::read(&archive).unwrap();
-        assert!(create(&[source.clone()], &archive, format, &cancel, |_| {}).is_err());
+        let sources = std::slice::from_ref(&source);
+        assert!(create(sources, &archive, format, &cancel, |_| {}).is_err());
         assert_eq!(before, fs::read(&archive).unwrap());
         let index = inspect(&archive, &cancel).unwrap();
         assert_eq!(index.entries.iter().filter(|e| !e.is_dir).count(), 1);

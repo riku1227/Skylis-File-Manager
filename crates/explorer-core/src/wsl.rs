@@ -125,7 +125,10 @@ pub fn installed_distributions() -> io::Result<Vec<WslDistribution>> {
                 &mut bytes,
             )
         };
-        if status != ERROR_SUCCESS || bytes % 2 != 0 || bytes as usize > size_of_val(&value) {
+        if status != ERROR_SUCCESS
+            || !bytes.is_multiple_of(2)
+            || bytes as usize > size_of_val(&value)
+        {
             // A distro may be unregistered while this snapshot is being taken.
             continue;
         }

@@ -267,15 +267,14 @@ impl FolderView {
                         }
                         view.entries = entries;
                         view.rebuild_visible(None);
-                        if let Some(name) = view.pending_select.take() {
-                            if let Some(ix) = view
+                        if let Some(name) = view.pending_select.take()
+                            && let Some(ix) = view
                                 .visible
                                 .iter()
                                 .position(|&i| view.entries[i].name == name)
-                            {
-                                view.select(ix, cx);
-                                view.scroll_to_entry(ix, ScrollStrategy::Center);
-                            }
+                        {
+                            view.select(ix, cx);
+                            view.scroll_to_entry(ix, ScrollStrategy::Center);
                         }
                     }
                     Err(error) => {

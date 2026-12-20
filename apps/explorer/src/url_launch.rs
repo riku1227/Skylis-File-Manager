@@ -161,20 +161,19 @@ pub fn resolve_target(mut request: ExternalOpenRequest) -> ExternalOpenRequest {
         Ok(meta) => !meta.is_dir() || is_macos_package_path(&request.path),
         Err(_) => false,
     };
-    if treat_as_item {
-        if let (Some(parent), Some(name)) = (
+    if treat_as_item
+        && let (Some(parent), Some(name)) = (
             request.path.parent().map(Path::to_path_buf),
             request
                 .path
                 .file_name()
                 .and_then(|n| n.to_str())
                 .map(str::to_owned),
-        ) {
-            if !name.is_empty() {
-                request.path = parent;
-                request.selected_name = Some(name);
-            }
-        }
+        )
+        && !name.is_empty()
+    {
+        request.path = parent;
+        request.selected_name = Some(name);
     }
     request
 }

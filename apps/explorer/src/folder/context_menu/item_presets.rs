@@ -427,11 +427,10 @@ impl FolderView {
                     .on_mouse_move(cx.listener(move |this, _, _, cx| {
                         if let Some(panel) =
                             this.context_menu.as_mut().and_then(|m| m.presets.as_mut())
+                            && panel.active != Some(ix)
                         {
-                            if panel.active != Some(ix) {
-                                panel.active = Some(ix);
-                                cx.notify();
-                            }
+                            panel.active = Some(ix);
+                            cx.notify();
                         }
                     }))
                     .on_click(cx.listener(move |this, _, w, cx| this.choose_preset(ix, w, cx)))

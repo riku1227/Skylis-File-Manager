@@ -194,10 +194,10 @@ mod platform {
         lparam: LPARAM,
     ) -> LRESULT {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
-            if message == WM_NCCREATE {
-                if let Some(create) = (lparam.0 as *const CREATESTRUCTW).as_ref() {
-                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, create.lpCreateParams as isize);
-                }
+            if message == WM_NCCREATE
+                && let Some(create) = (lparam.0 as *const CREATESTRUCTW).as_ref()
+            {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, create.lpCreateParams as isize);
             }
             if message == WM_NCDESTROY {
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);

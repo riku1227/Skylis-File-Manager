@@ -549,7 +549,7 @@ impl FolderView {
                     .focus(|s| s.border_color(t.c("focus.ring")))
                     .tooltip(move |_, cx| {
                         cx.new(|_| Tip {
-                            text: tooltip.clone().into(),
+                            text: tooltip.clone(),
                             theme: t,
                         })
                         .into()
@@ -617,7 +617,7 @@ impl FolderView {
         for (index, (kind, label)) in KINDS.into_iter().enumerate() {
             kinds = kinds.child(
                 filter_choice(("search-kind", index), label, t)
-                    .debug_selector(move || format!("search-kind-{index}").into())
+                    .debug_selector(move || format!("search-kind-{index}"))
                     .when(criteria.kind() == kind, |d| {
                         d.bg(t.c("accent.soft")).text_color(t.c("accent.fg"))
                     })
@@ -798,7 +798,7 @@ impl FolderView {
         for (index, (period, label)) in MODIFIED_PERIODS.into_iter().enumerate() {
             choices = choices.child(
                 filter_choice(("search-modified", index), label, t)
-                    .debug_selector(move || format!("search-modified-{index}").into())
+                    .debug_selector(move || format!("search-modified-{index}"))
                     .w(gpui::relative(0.49))
                     .min_w_0()
                     .px(px(4.))

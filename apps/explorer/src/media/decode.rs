@@ -118,6 +118,6 @@ mod tests {
     #[test]
     fn image_dimension_budget_rejects_before_full_decode() {
         assert!(decode_bytes(png(8193, 1), 16).is_err());
-        assert!(decode_bytes(b"not an image".to_vec(), 16).is_err());
+        assert!(decode_bytes(b"not an image", 16).is_err());
     }
 }

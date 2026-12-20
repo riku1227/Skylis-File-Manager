@@ -74,8 +74,7 @@ fn preflight(reader: &mut (impl Read + Seek)) -> Result<usize, String> {
         reader.read_exact(&mut record).map_err(error)?;
         let record_len = u64_at(&record, 4);
         if record[..4] != [0x50, 0x4b, 6, 6]
-            || record_len < 44
-            || record_len > 1024 * 1024
+            || !(44..=1024 * 1024).contains(&record_len)
             || offset
                 .checked_add(record_len)
                 .and_then(|n| n.checked_add(12))

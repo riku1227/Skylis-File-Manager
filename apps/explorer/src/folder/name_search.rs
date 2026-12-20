@@ -970,7 +970,7 @@ impl FolderView {
         };
         div()
             .id(("descendant", index))
-            .debug_selector(move || format!("descendant-{index}").into())
+            .debug_selector(move || format!("descendant-{index}"))
             .h(px(if self.compact { 24. } else { 28. }))
             .px(px(12.))
             .w_full()
@@ -994,9 +994,7 @@ impl FolderView {
                             .child(
                                 div()
                                     .id(("descendant-name", index))
-                                    .debug_selector(move || {
-                                        format!("descendant-name-{index}").into()
-                                    })
+                                    .debug_selector(move || format!("descendant-name-{index}"))
                                     .flex_1()
                                     .min_w_0()
                                     .truncate()
@@ -1071,7 +1069,7 @@ impl FolderView {
                         .child("パスをコピー")
                         .on_click(cx.listener(|v, _, _, cx| {
                             if let Some(h) = v.descendant() {
-                                v.copy_path_list(&[h.path.clone()], cx);
+                                v.copy_path_list(std::slice::from_ref(&h.path), cx);
                             }
                         })),
                 )

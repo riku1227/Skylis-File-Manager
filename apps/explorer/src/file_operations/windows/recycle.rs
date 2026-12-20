@@ -141,7 +141,7 @@ impl RecyclePrecheck {
                     .filter(|&limit| limit > 0)
                     .and_then(|_| {
                         let metadata = fs::symlink_metadata(path).ok()?;
-                        metadata.is_file().then(|| metadata.len())
+                        metadata.is_file().then_some(metadata.len())
                     });
                 blocked(Drive::Fixed, settings, file_bytes)
             }

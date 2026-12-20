@@ -752,9 +752,7 @@ impl Explorer {
                             };
                             button("activity-confirm-action", label, t)
                                 .id(("confirm-action", index))
-                                .debug_selector(move || {
-                                    format!("activity-confirm-action-{index}").into()
-                                })
+                                .debug_selector(move || format!("activity-confirm-action-{index}"))
                                 .when(action == PromptAction::Confirm, |d| {
                                     d.bg(t.c("danger.solid")).text_color(t.c("text.on-accent"))
                                 })
@@ -1024,7 +1022,7 @@ impl ActivityList {
         let status = div()
             .id(("activity-job-status", id.0 as usize))
             .when(completed, |d| {
-                d.debug_selector(move || format!("activity-completed-status-{}", id.0).into())
+                d.debug_selector(move || format!("activity-completed-status-{}", id.0))
             })
             .text_color(t.c("text.secondary"))
             .when_some(tone, |d, tone| {

@@ -65,17 +65,15 @@ pub(crate) fn classify_capture_result(
     if status_ok {
         let trimmed = stdout.trim();
         if let Some(rest) = trimmed.strip_prefix("id:") {
-            if let Some((id_str, count_str)) = rest.split_once(':') {
-                if let (Ok(window_id), Ok(match_count)) =
+            if let Some((id_str, count_str)) = rest.split_once(':')
+                && let (Ok(window_id), Ok(match_count)) =
                     (id_str.parse::<i64>(), count_str.parse::<usize>())
-                {
-                    if match_count >= 1 {
-                        return CaptureOutcome::Identified {
-                            window_id,
-                            match_count,
-                        };
-                    }
-                }
+                && match_count >= 1
+            {
+                return CaptureOutcome::Identified {
+                    window_id,
+                    match_count,
+                };
             }
             return CaptureOutcome::Uncertain;
         }

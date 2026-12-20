@@ -136,10 +136,9 @@ impl FolderView {
         if let Some(preferences) = cx
             .try_global::<crate::settings::SharedPreferences>()
             .map(|p| p.0.clone())
+            && preferences.read(cx).value.compact != compact
         {
-            if preferences.read(cx).value.compact != compact {
-                preferences.update(cx, |p, cx| p.change(|s| s.compact = compact, cx));
-            }
+            preferences.update(cx, |p, cx| p.change(|s| s.compact = compact, cx));
         }
         self.compact = compact;
         cx.notify();

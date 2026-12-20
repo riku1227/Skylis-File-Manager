@@ -938,7 +938,7 @@ mod tests {
         let renamed_path = test_volume_path("DiskB");
         // Final mount table has neither DiskA nor DiskB (unmounted right after rename).
         let transitions = reconcile_volumes(
-            &[old.clone()],
+            std::slice::from_ref(&old),
             &[],
             &[(old.place.path.clone(), renamed_path)],
         );

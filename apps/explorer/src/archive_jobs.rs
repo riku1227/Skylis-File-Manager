@@ -157,7 +157,7 @@ mod tests {
         std::fs::write(&source, b"source").unwrap();
         let cancel = CancelToken::new();
         archive::create(
-            &[source.clone()],
+            std::slice::from_ref(&source),
             &output,
             ArchiveFormat::Zip,
             &cancel,

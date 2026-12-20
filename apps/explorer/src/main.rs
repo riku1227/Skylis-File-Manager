@@ -271,7 +271,7 @@ fn main() {
                         verified
                     })
                     .await;
-                let _ = cx.update(|cx| {
+                cx.update(|cx| {
                     for request in resolved {
                         let target_window = cx
                             .active_window()

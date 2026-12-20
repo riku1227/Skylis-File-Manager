@@ -1,5 +1,5 @@
 use super::*;
-use std::time::Duration;
+use std::{slice::from_ref, time::Duration};
 
 impl OperationCenter {
     pub(crate) fn test_job(&mut self, origin: AnyWindowHandle, cx: &mut Context<Self>) -> JobId {
@@ -651,7 +651,7 @@ fn path_leases_serialize_both_lanes_in_submission_order(cx: &mut gpui::TestAppCo
         let archive = center
             .submit_archive_with_lease(
                 JobKind::ArchiveCreate(ArchiveFormat::Zip),
-                PathLease::archive(&[source.clone()], Some(&output)),
+                PathLease::archive(from_ref(&source), Some(&output)),
                 None,
                 window,
                 move |_| {
@@ -666,7 +666,7 @@ fn path_leases_serialize_both_lanes_in_submission_order(cx: &mut gpui::TestAppCo
                 JobKind::Move,
                 PathLease::transfer(
                     JobKind::Move,
-                    &[child.clone()],
+                    from_ref(&child),
                     Some(&root.join("destination")),
                 ),
                 None,
@@ -682,7 +682,7 @@ fn path_leases_serialize_both_lanes_in_submission_order(cx: &mut gpui::TestAppCo
         let extract = center
             .submit_archive_with_lease(
                 JobKind::ArchiveExtract,
-                PathLease::archive(&[output.clone()], Some(&child)),
+                PathLease::archive(from_ref(&output), Some(&child)),
                 None,
                 window,
                 |_| Ok("child".into()),
@@ -738,8 +738,8 @@ fn unrelated_jobs_and_shared_copy_sources_do_not_conflict() {
     let root = PathBuf::from("work");
     let source = root.join("source");
     let child = source.join("file");
-    let archive = PathLease::archive(&[source.clone()], Some(&root.join("archive.zip")));
-    let copy = PathLease::transfer(JobKind::Copy, &[child.clone()], Some(&root.join("copy")));
+    let archive = PathLease::archive(from_ref(&source), Some(&root.join("archive.zip")));
+    let copy = PathLease::transfer(JobKind::Copy, from_ref(&child), Some(&root.join("copy")));
     let unrelated = PathLease::transfer(JobKind::PermanentDelete, &[root.join("unrelated")], None);
     let remove_parent = PathLease::transfer(JobKind::Trash, &[root], None);
     assert!(!archive.conflicts(&copy));
@@ -754,11 +754,7 @@ fn unrelated_jobs_and_shared_copy_sources_do_not_conflict() {
         JobKind::Trash,
         JobKind::PermanentDelete,
     ] {
-        assert!(archive.conflicts(&PathLease::transfer(
-            kind,
-            std::slice::from_ref(&child),
-            None
-        )));
+        assert!(archive.conflicts(&PathLease::transfer(kind, from_ref(&child), None)));
     }
 }
 
@@ -901,7 +897,7 @@ fn failed_archive_send_releases_lease_and_wakes_queued_transfer(cx: &mut gpui::T
         let failed_archive = center
             .submit_archive_with_lease(
                 JobKind::ArchiveCreate(ArchiveFormat::Zip),
-                PathLease::archive(std::slice::from_ref(&shared), None),
+                PathLease::archive(from_ref(&shared), None),
                 None,
                 window,
                 |_| Ok("unused.zip".into()),
@@ -911,7 +907,7 @@ fn failed_archive_send_releases_lease_and_wakes_queued_transfer(cx: &mut gpui::T
         let (transfer_id, transfer_rx) = center
             .submit_transfer(
                 JobKind::Trash,
-                PathLease::transfer(JobKind::Trash, std::slice::from_ref(&shared), None),
+                PathLease::transfer(JobKind::Trash, from_ref(&shared), None),
                 None,
                 window,
                 |_| Ok(TransferOutcome::Completed),

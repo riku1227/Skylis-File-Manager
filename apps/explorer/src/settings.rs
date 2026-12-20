@@ -551,10 +551,10 @@ impl Preferences {
         }
         if self.writable {
             let mut done = None;
-            if self.writer.is_full() {
-                if let Ok(evicted) = self.pending.try_recv() {
-                    done = evicted.done;
-                }
+            if self.writer.is_full()
+                && let Ok(evicted) = self.pending.try_recv()
+            {
+                done = evicted.done;
             }
             if let Err(e) = self.writer.try_send(SaveSettings {
                 value: self.value.clone(),

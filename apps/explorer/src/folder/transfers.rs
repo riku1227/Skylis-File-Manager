@@ -607,7 +607,7 @@ impl FolderView {
                 }
                 Err(error) => error,
             };
-            let _ = events.update(cx, |_, cx| {
+            events.update(cx, |_, cx| {
                 cx.emit(FileTransferCompleted {
                     directories,
                     possibly_removed: paths.into_iter().collect(),
@@ -786,7 +786,7 @@ impl FolderView {
                         possibly_removed: context.sources,
                         notice: Some(TransferNotice { initiator, origin: context.origin, listing: context.listing, text }),
                     };
-                    let _ = events.update(cx, |_, cx| {
+                    events.update(cx, |_, cx| {
                         cx.emit(completion);
                     });
                 }).detach();
@@ -957,7 +957,7 @@ impl FolderView {
                         drop(_lease);
                         drop(_payload);
                         // Escapeや外へのドロップでも、元ウィンドウの半透明表示を解除する。
-                        let _ = cx.update(|cx| cx.refresh_windows());
+                        cx.update(|cx| cx.refresh_windows());
                         let completion = match result {
                             Ok(Some(kind))
                                 if !NATIVE_DROP_ACCEPTED
@@ -985,7 +985,7 @@ impl FolderView {
                                 }),
                             },
                         };
-                        let _ = events.update(cx, |_, cx| {
+                        events.update(cx, |_, cx| {
                             cx.emit(completion);
                         });
                     })

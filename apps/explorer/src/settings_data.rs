@@ -307,7 +307,7 @@ fn decode_drive(value: &str) -> Option<(DriveId, DriveMode)> {
 }
 
 fn decode_pin(value: &str) -> Result<PathBuf, String> {
-    if value.len() % 2 != 0 || value.len() > 8192 || !value.is_ascii() {
+    if !value.len().is_multiple_of(2) || value.len() > 8192 || !value.is_ascii() {
         return Err("ピン留め設定が不正です".into());
     }
     let bytes: Result<Vec<_>, _> = (0..value.len())

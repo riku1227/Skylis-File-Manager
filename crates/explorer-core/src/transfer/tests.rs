@@ -692,7 +692,7 @@ fn permanent_delete_removes_over_1000_files_and_reports_item_totals_only() {
 
     let gate = ControlGate::new(CancelToken::new());
     let mut obs = MockObserver::new(|_| None);
-    let summary = run_permanent_delete(&[target.clone()], &gate, &mut obs).unwrap();
+    let summary = run_permanent_delete(std::slice::from_ref(&target), &gate, &mut obs).unwrap();
     assert_eq!(summary.status, TransferStatus::Completed);
     assert!(!target.exists());
     let last = obs.progress.last().expect("progress emitted");
@@ -716,7 +716,7 @@ fn permanent_delete_removes_nested_readonly_tree_and_rejects_relative_or_root_pa
     let mut obs = MockObserver::new(|_| None);
     assert!(run_permanent_delete(&[PathBuf::from("relative_path")], &gate, &mut obs).is_err());
 
-    let summary = run_permanent_delete(&[target.clone()], &gate, &mut obs).unwrap();
+    let summary = run_permanent_delete(std::slice::from_ref(&target), &gate, &mut obs).unwrap();
     assert_eq!(summary.status, TransferStatus::Completed);
     assert!(!target.exists());
 }

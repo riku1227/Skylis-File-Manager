@@ -333,7 +333,7 @@ impl FolderView {
             .map(|p| p.0.clone());
         let group_downloads = preferences
             .as_ref()
-            .map_or(true, |p| p.read(cx).value.group_downloads);
+            .is_none_or(|p| p.read(cx).value.group_downloads);
         let pinned = preferences.as_ref().map_or_else(Vec::new, |p| {
             home::pinned_places(&p.read(cx).value.pinned_folders)
         });
@@ -825,7 +825,7 @@ impl FolderView {
                     .unwrap_or_else(|_| Err("取り出し処理が中断されました".into())),
                 Err(error) => Err(error.to_string()),
             };
-            let _ = volumes.update(cx, |monitor, cx| monitor.finish_eject(&path, cx));
+            volumes.update(cx, |monitor, cx| monitor.finish_eject(&path, cx));
             let _ = view.update(cx, |view, cx| {
                 view.notice = Some(match result {
                     Ok(()) => format!("{label} を取り出しました"),
@@ -1012,27 +1012,25 @@ impl FolderView {
                 self.rebuild_visible(selected_path.as_deref());
                 self.restore_search_anchor(anchor);
 
-                if let Some(path) = &self.pending_select_path {
-                    if let Some(ix) = self
+                if let Some(path) = &self.pending_select_path
+                    && let Some(ix) = self
                         .visible
                         .iter()
                         .position(|&i| &self.entries[i].path == path)
-                    {
-                        self.select(ix, cx);
-                        self.pending_select_path = None;
-                    }
+                {
+                    self.select(ix, cx);
+                    self.pending_select_path = None;
                 }
 
-                if let Some(name) = &self.pending_select {
-                    if let Some(ix) = self
+                if let Some(name) = &self.pending_select
+                    && let Some(ix) = self
                         .visible
                         .iter()
                         .position(|&i| &self.entries[i].name == name)
-                    {
-                        self.select(ix, cx);
-                        self.scroll_to_entry(ix, ScrollStrategy::Center);
-                        self.pending_select = None;
-                    }
+                {
+                    self.select(ix, cx);
+                    self.scroll_to_entry(ix, ScrollStrategy::Center);
+                    self.pending_select = None;
                 }
                 self.begin_pending_rename(cx);
             }
@@ -2020,7 +2018,7 @@ impl FolderView {
                 let name_cell = self.render_inline_name(&e.path, t, cx).unwrap_or_else(|| {
                     div()
                         .id(("entry-name", ix))
-                        .debug_selector(move || format!("entry-name-{ix}").into())
+                        .debug_selector(move || format!("entry-name-{ix}"))
                         .truncate()
                         .text_color(name_color)
                         .when(selected, |d| d.font_weight(gpui::FontWeight::SEMIBOLD))
@@ -2589,7 +2587,7 @@ impl Render for FolderView {
             .on_action(cx.listener(|this, _: &CopySelectedPaths, w, cx| {
                 if !this.input_focused(w, cx) && this.path().is_some() {
                     if let Some(hit) = this.descendant() {
-                        this.copy_path_list(&[hit.path.clone()], cx);
+                        this.copy_path_list(std::slice::from_ref(&hit.path), cx);
                         return;
                     }
                     let paths = this.selected_paths();

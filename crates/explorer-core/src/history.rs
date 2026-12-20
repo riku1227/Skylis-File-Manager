@@ -81,10 +81,11 @@ pub fn breadcrumbs(path: &Path) -> Vec<(String, PathBuf)> {
         out.push((label, acc.clone()));
     }
     // Windowsのドライブ部分は "C:\" を指すように補正
-    if let Some(first) = out.first_mut() {
-        if first.1.as_os_str().len() == 2 && first.0.ends_with(':') {
-            first.1.push("\\");
-        }
+    if let Some(first) = out.first_mut()
+        && first.1.as_os_str().len() == 2
+        && first.0.ends_with(':')
+    {
+        first.1.push("\\");
     }
     out
 }
