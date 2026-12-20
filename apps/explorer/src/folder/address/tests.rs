@@ -63,6 +63,26 @@ fn address_completion_keeps_quotes_navigates_and_dismisses_without_losing_the_dr
             assert_eq!(view.selected, None);
         })
         .unwrap();
+    {
+        let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+        let selected = visual
+            .debug_bounds("address-suggestion-1")
+            .unwrap()
+            .center();
+        let other = visual
+            .debug_bounds("address-suggestion-0")
+            .unwrap()
+            .center();
+        visual.update(|w, _| {
+            let scale = w.scale_factor();
+            let highlight = gpui::Background::from(Theme::light().c("selection.bg"));
+            assert!(w.painted_quads().iter().any(|q| {
+                q.background == highlight
+                    && q.bounds.contains(&selected.scale(scale))
+                    && !q.bounds.contains(&other.scale(scale))
+            }));
+        });
+    }
     cx.simulate_keystrokes(window.into(), "down tab");
     let quoted = format!("\"制作 素材{}\"", std::path::MAIN_SEPARATOR);
     window

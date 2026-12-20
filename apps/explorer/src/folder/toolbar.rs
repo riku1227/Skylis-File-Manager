@@ -64,7 +64,9 @@ impl FolderView {
                     .px(px(8.))
                     .h(px(30.))
                     .rounded(px(5.))
-                    .when(selected, |d| d.bg(t.c("surface.chip-selected")))
+                    .when(selected, |d| {
+                        d.bg(t.c("selection.bg")).text_color(t.c("selection.fg"))
+                    })
                     .when(!selected, |d| d.hover(|s| s.bg(t.c("state.hover"))))
                     .cursor_pointer()
                     .child(
