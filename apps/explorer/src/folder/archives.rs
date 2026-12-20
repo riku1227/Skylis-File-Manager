@@ -2,6 +2,10 @@ use super::*;
 use explorer_core::archive::{self, ArchiveFormat, ArchiveIndex};
 use std::sync::Arc;
 
+pub(super) fn is_archive_file(path: &Path, kind: EntryKind) -> bool {
+    kind == EntryKind::File && archive::detect_format(path).is_some()
+}
+
 #[derive(Clone)]
 enum Operation {
     Extract {
@@ -374,6 +378,12 @@ impl FolderView {
         cx.notify();
     }
 
+    pub(super) fn selected_archive_file(&self) -> Option<&Path> {
+        let entry = self.selected_entry()?;
+        (self.multi_selection.len() == 1 && is_archive_file(&entry.path, entry.kind))
+            .then_some(&entry.path)
+    }
+
     pub(super) fn begin_extract(
         &mut self,
         selected: bool,
@@ -386,7 +396,12 @@ impl FolderView {
         let (source, members, cached) =
             if let Location::Archive { archive, .. } = self.history.current() {
                 let members = if selected {
-                    self.selected_paths()
+                    let paths = self.selected_paths();
+                    // An empty list means the entire archive to the worker.
+                    if paths.is_empty() {
+                        return;
+                    }
+                    paths
                         .iter()
                         .map(|p| p.to_string_lossy().replace('\\', "/"))
                         .collect()
@@ -395,13 +410,13 @@ impl FolderView {
                 };
                 (archive.clone(), members, self.archive_index.clone())
             } else {
-                let Some(entry) = self
-                    .selected_entry()
-                    .filter(|e| archive::detect_format(&e.path).is_some())
-                else {
+                let Some(path) = self.selected_archive_file() else {
                     return;
                 };
-                (entry.path.clone(), Vec::new(), None)
+                if selected {
+                    return;
+                }
+                (path.to_owned(), Vec::new(), None)
             };
         let destination = source.parent().unwrap_or(Path::new("")).to_path_buf();
         self.open_archive_dialog(
@@ -591,6 +606,7 @@ impl FolderView {
             .child(
                 div()
                     .id("archive-extract-all")
+                    .debug_selector(|| "archive-extract-all".into())
                     .text_color(t.c("accent.fg"))
                     .cursor_pointer()
                     .child("すべて解凍…")
@@ -599,6 +615,7 @@ impl FolderView {
             .child(
                 div()
                     .id("archive-default-open")
+                    .debug_selector(|| "archive-default-open".into())
                     .cursor_pointer()
                     .child("既定のアプリで開く")
                     .on_click(cx.listener(|this, _, _, cx| this.open_archive_external(cx))),
@@ -608,35 +625,11 @@ impl FolderView {
 
     pub(super) fn open_archive_external(&mut self, cx: &mut Context<Self>) {
         let source = match self.history.current() {
-            Location::Archive { archive, .. } => Some(archive.clone()),
-            _ => self.selected_entry().map(|e| e.path.clone()),
+            Location::Archive { archive, .. } => Some(archive.as_path()),
+            _ => self.selected_archive_file(),
         };
         if let Some(source) = source {
-            if self._open_request.is_some() {
-                return;
-            }
-            let generation = self.cancel.clone();
-            match crate::file_open::request(source, false, generation.clone()) {
-                Ok(receiver) => {
-                    self._open_request = Some(cx.spawn(async move |view, cx| {
-                        let result = receiver.recv().await;
-                        let _ = view.update(cx, |view, cx| {
-                            if generation.is_cancelled() {
-                                return;
-                            }
-                            view._open_request = None;
-                            if let Ok(Err(error)) = result {
-                                view.notice = Some(error);
-                            }
-                            cx.notify();
-                        });
-                    }))
-                }
-                Err(error) => {
-                    self.notice = Some(error);
-                    cx.notify();
-                }
-            }
+            self.open_external(source.to_owned(), false, cx);
         }
     }
 

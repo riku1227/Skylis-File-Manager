@@ -320,16 +320,23 @@ impl FolderView {
             }
             if item {
                 commands.push(("選択した項目を解凍…", Command::Extract));
+            } else {
+                commands.push(("すべて解凍…", Command::ExtractAll));
+                commands.push(("圧縮ファイルを既定のアプリで開く", Command::OpenExternal));
+                commands.push(("更新", Command::Refresh));
             }
-            commands.push(("すべて解凍…", Command::ExtractAll));
-            commands.push(("圧縮ファイルを既定のアプリで開く", Command::OpenExternal));
-            commands.push(("更新", Command::Refresh));
             return commands;
         }
         if single {
             commands.push(("開く", Command::Open));
             if directory {
                 commands.push(("新しいタブで開く", Command::NewTab));
+            } else if self.selected_archive_file().is_some() {
+                commands.push(("解凍…", Command::ExtractAll));
+                commands.push(("既定のアプリで開く", Command::OpenExternal));
+                if cfg!(target_os = "macos") {
+                    commands.push(("クイックプレビュー", Command::Preview));
+                }
             } else {
                 commands.push(("クイックプレビュー", Command::Preview));
             }
@@ -356,14 +363,6 @@ impl FolderView {
             && crate::file_operations::supports_delete(crate::file_operations::DeleteKind::Recycle)
         {
             commands.push(("削除", Command::Delete));
-        }
-        if single
-            && self
-                .selected_entry()
-                .is_some_and(|e| explorer_core::archive::detect_format(&e.path).is_some())
-        {
-            commands.push(("解凍…", Command::ExtractAll));
-            commands.push(("既定のアプリで開く", Command::OpenExternal));
         }
         if item && self.path().is_some() {
             commands.push(("圧縮…", Command::Compress));
@@ -832,10 +831,13 @@ impl Command {
             | Self::NewTab
             | Self::NewWindow
             | Self::Preview
+            | Self::Extract
+            | Self::ExtractAll
+            | Self::OpenExternal
             | Self::NewFolder
             | Self::NewText => 0,
             Self::Copy | Self::Cut | Self::Paste | Self::Rename | Self::Delete => 1,
-            Self::Pin | Self::CopyPath | Self::Refresh => 2,
+            Self::Compress | Self::Pin | Self::CopyPath | Self::Refresh => 2,
             _ => 3,
         }
     }
@@ -1507,14 +1509,12 @@ mod tests {
                     .iter()
                     .map(|(label, _)| *label)
                     .collect();
-                assert_eq!(
-                    labels,
-                    [
-                        "選択した項目を解凍…",
-                        "すべて解凍…",
-                        "圧縮ファイルを既定のアプリで開く",
-                        "更新"
-                    ]
+                assert_eq!(labels, ["選択した項目を解凍…"]);
+                view.multi_selection.clear();
+                view.begin_extract(true, w, cx);
+                assert!(
+                    view.archive_dialog.is_none(),
+                    "an empty selection must never mean extract all"
                 );
                 for command in [
                     Command::Rename,
@@ -1532,7 +1532,19 @@ mod tests {
                         "disallowed action must not dispatch"
                     );
                 }
+                view.selected = None;
+                view.keyboard_context_menu(&ShowContextMenu, w, cx);
+                let labels = view
+                    .menu_commands()
+                    .into_iter()
+                    .map(|(label, _)| label)
+                    .collect::<Vec<_>>();
+                assert_eq!(
+                    labels,
+                    ["すべて解凍…", "圧縮ファイルを既定のアプリで開く", "更新"]
+                );
                 view.context_menu = None;
+                view.select(0, cx);
                 view.rename_selected(&RenameSelected, w, cx);
                 view.delete_selected(&DeleteFiles, w, cx);
                 view.delete_permanently(&DeletePermanently, w, cx);

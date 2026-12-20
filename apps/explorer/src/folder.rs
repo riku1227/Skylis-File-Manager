@@ -1249,7 +1249,7 @@ impl FolderView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if kind == EntryKind::File && explorer_core::archive::detect_format(&path).is_some() {
+        if archives::is_archive_file(&path, kind) {
             self.navigate(
                 Location::Archive {
                     archive: path,
@@ -1263,18 +1263,20 @@ impl FolderView {
         if kind == EntryKind::Dir {
             self.navigate_to(path, window, cx);
         } else {
-            if self._open_request.is_some() {
-                return;
-            }
-            let generation = self.filesystem_open_cancel();
-            match crate::file_open::request(path, kind == EntryKind::Symlink, generation.clone()) {
-                Ok(receiver) => {
-                    self.observe_open_request(receiver, generation, cx);
-                }
-                Err(error) => {
-                    self.notice = Some(error);
-                    cx.notify();
-                }
+            self.open_external(path, kind == EntryKind::Symlink, cx);
+        }
+    }
+
+    fn open_external(&mut self, path: PathBuf, symlink: bool, cx: &mut Context<Self>) {
+        if self._open_request.is_some() {
+            return;
+        }
+        let generation = self.filesystem_open_cancel();
+        match crate::file_open::request(path, symlink, generation.clone()) {
+            Ok(receiver) => self.observe_open_request(receiver, generation, cx),
+            Err(error) => {
+                self.notice = Some(error);
+                cx.notify();
             }
         }
     }

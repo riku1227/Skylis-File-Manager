@@ -64,7 +64,7 @@ The setting applies to an identified drive letter and volume. It supports direct
 <td valign="top">
 
 ### 📦 Open ZIP / 7z directly
-Double-click an archive to browse it like a folder. Extract everything or just the items you pick.
+Double-click an archive to browse it like a folder. Right-click items inside to extract the selection, or use **Extract all** (すべて解凍…) in the bottom bar for the entire archive.
 
 To create an archive, right-click the selected files or folders and choose **Compress…** (圧縮…). Choose ZIP (default) or 7z in the save dialog, or change the filename extension to `.zip` or `.7z`.
 

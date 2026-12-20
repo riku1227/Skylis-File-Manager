@@ -478,30 +478,21 @@ impl FolderView {
                     cx,
                     |this, w, cx| this.begin_extract(true, w, cx),
                 ))
-                .child(self.inspector_dock_button(
-                    "inspector-extract-all",
-                    "icons/folder-move.svg",
-                    "すべて解凍…",
-                    DockTone::Neutral,
-                    t,
-                    cx,
-                    |this, w, cx| this.begin_extract(false, w, cx),
-                ))
-                .child(self.inspector_dock_divider(t))
-                .child(self.inspector_dock_button(
-                    "inspector-open-external",
-                    "icons/open.svg",
-                    "圧縮ファイルを既定のアプリで開く",
-                    DockTone::Neutral,
-                    t,
-                    cx,
-                    |this, _, cx| this.open_archive_external(cx),
-                ))
                 .into_any_element();
         }
         if let Some(entry) = single {
             let secondary = if entry.is_dir_like() {
                 self.inspector_tab_button("inspector-new-tab", &entry.path, t, cx)
+            } else if self.selected_archive_file().is_some() {
+                self.inspector_dock_button(
+                    "inspector-extract",
+                    "icons/archive-extract.svg",
+                    "解凍…",
+                    DockTone::Neutral,
+                    t,
+                    cx,
+                    |this, w, cx| this.begin_extract(false, w, cx),
+                )
             } else {
                 self.inspector_dock_button(
                     "inspector-preview",
@@ -1491,12 +1482,57 @@ mod tests {
             draw(&mut visual);
             assert_eq!(visual.debug_bounds("open-inspector").is_some(), single);
             assert!(visual.debug_bounds("inspector-extract-selected").is_some());
-            assert!(visual.debug_bounds("inspector-extract-all").is_some());
+            assert!(visual.debug_bounds("inspector-extract-all").is_none());
             assert!(visual.debug_bounds("inspector-size-calculate").is_none());
             assert!(visual.debug_bounds("inspector-rename").is_none());
             assert!(visual.debug_bounds("inspector-delete").is_none());
             assert!(visual.debug_bounds("inspector-compress").is_none());
         }
+    }
+
+    #[gpui::test]
+    fn extraction_is_only_offered_for_real_archives(cx: &mut gpui::TestAppContext) {
+        let window = inspector_window(cx, false);
+        let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+        for kind in [EntryKind::Dir, EntryKind::File] {
+            window
+                .update(cx, |view, w, cx| {
+                    let path = view.path().unwrap().join("資料.ZIP");
+                    view.entries = vec![Entry::virtual_entry(
+                        "資料.ZIP".into(),
+                        path,
+                        kind,
+                        None,
+                        None,
+                    )];
+                    view.rebuild_visible(None);
+                    view.select(0, cx);
+                    view.keyboard_context_menu(&ShowContextMenu, w, cx);
+                    assert_eq!(
+                        view.menu_commands()
+                            .iter()
+                            .any(|(label, _)| *label == "解凍…"),
+                        kind == EntryKind::File
+                    );
+                    view.context_menu = None;
+                    w.focus(&view.focus, cx);
+                })
+                .unwrap();
+            draw(&mut visual);
+            assert_eq!(
+                visual.debug_bounds("inspector-extract").is_some(),
+                kind == EntryKind::File
+            );
+            assert_eq!(
+                visual.debug_bounds("inspector-new-tab").is_some(),
+                kind == EntryKind::Dir
+            );
+        }
+        let button = visual.debug_bounds("inspector-extract").unwrap().center();
+        visual.simulate_click(button, gpui::Modifiers::none());
+        window
+            .read_with(&visual, |view, _| assert!(view.archive_dialog.is_some()))
+            .unwrap();
     }
 
     #[gpui::test]
@@ -1506,8 +1542,10 @@ mod tests {
         draw(&mut visual);
         assert!(visual.debug_bounds("inspector-name-text").is_some());
         assert!(visual.debug_bounds("inspector-extract-selected").is_some());
-        assert!(visual.debug_bounds("inspector-extract-all").is_some());
-        assert!(visual.debug_bounds("inspector-open-external").is_some());
+        assert!(visual.debug_bounds("inspector-extract-all").is_none());
+        assert!(visual.debug_bounds("inspector-open-external").is_none());
+        assert!(visual.debug_bounds("archive-extract-all").is_some());
+        assert!(visual.debug_bounds("archive-default-open").is_some());
         for selector in [
             "inspector-rename",
             "inspector-copy",
