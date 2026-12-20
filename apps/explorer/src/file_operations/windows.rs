@@ -1,6 +1,6 @@
 use super::{
     DeleteKind, Prepared, TransferKind, TransferOutcome, confirm_permanent_delete,
-    prepare_deletion, report_delete_items, volume,
+    prepare_deletion, report_items, volume,
 };
 use crate::{
     file_operation_progress::{RecycleGuard, Subscription},
@@ -257,7 +257,7 @@ fn recycle_candidates(
         if worker.is_cancelled() {
             return Ok((TransferOutcome::Aborted, recycled_count));
         }
-        report_delete_items(worker, total_items, index, Some(path));
+        report_items(worker, total_items, index, Some(path));
         let result: anyhow::Result<RecycleItemOutcome> = (|| {
             let item = shell_item(path)?;
             let operation = operation(owner.hwnd, flags)?;
@@ -303,7 +303,7 @@ fn recycle_candidates(
                 message: format!("{error:#}"),
             }),
         }
-        report_delete_items(worker, total_items, index + 1, Some(path));
+        report_items(worker, total_items, index + 1, Some(path));
     }
     Ok((TransferOutcome::Completed, recycled_count))
 }

@@ -182,6 +182,26 @@ impl FolderView {
             .update(cx, |input, cx| input.reset(window, cx));
     }
 
+    pub(super) fn restore_search_filters(
+        &mut self,
+        criteria: Filters,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Make the normalized extension round-trip through the input observer,
+        // including a literal leading dot or space after the original prefix.
+        let extension = criteria.extension();
+        let text = if extension.is_empty() {
+            String::new()
+        } else {
+            format!(".{extension}")
+        };
+        self.search_filters.criteria = criteria;
+        self.search_filters.extension.update(cx, |input, cx| {
+            input.set_text(text, false, window, cx);
+        });
+    }
+
     fn clear_search_conditions(&mut self, window: &Window, cx: &mut Context<Self>) {
         self.apply_search_filters(Filters::default(), cx);
         self.search_filters

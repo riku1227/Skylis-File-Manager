@@ -955,19 +955,19 @@ impl FolderView {
 
         let dock = self
             .inspector_dock_container(t)
-            .child(self.descendant_actions(hit.kind, t, cx));
+            .child(self.descendant_actions(hit, t, cx));
         self.inspector_shell("詳細".into(), t, cx, content, Some(dock.into_any_element()))
     }
 
     pub(super) fn descendant_actions(
         &self,
-        kind: EntryKind,
+        hit: &std::sync::Arc<explorer_core::name_search::Hit>,
         t: Theme,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         use context_menu::Command;
         let mut actions = div().flex().items_center().gap(px(2.)).flex_shrink_0();
-        for (label, command) in Self::search_commands(kind) {
+        for (label, command) in Self::search_commands(hit.kind) {
             let (id, icon, tip, tone) = match command {
                 Command::Open => (
                     "hit-open",
@@ -982,6 +982,22 @@ impl FolderView {
                     label,
                     DockTone::Neutral,
                 ),
+                Command::RevealParentInTab => (
+                    "hit-parent-tab",
+                    "icons/folder-copy.svg",
+                    label,
+                    DockTone::Neutral,
+                ),
+                Command::Copy => (
+                    "hit-copy",
+                    "icons/copy.svg",
+                    if cfg!(target_os = "macos") {
+                        "ファイルをコピー（⌘C）"
+                    } else {
+                        "ファイルをコピー（Ctrl+C）"
+                    },
+                    DockTone::Neutral,
+                ),
                 Command::CopyPath => (
                     "hit-copy-path",
                     "icons/link.svg",
@@ -990,6 +1006,7 @@ impl FolderView {
                 ),
                 _ => continue,
             };
+            let target = hit.clone();
             actions = actions.child(self.inspector_dock_button(
                 id,
                 icon,
@@ -997,7 +1014,14 @@ impl FolderView {
                 tone,
                 t,
                 cx,
-                move |this, w, cx| this.run_search_command(command, w, cx),
+                move |this, w, cx| {
+                    if this
+                        .descendant()
+                        .is_some_and(|hit| std::sync::Arc::ptr_eq(hit, &target))
+                    {
+                        this.run_search_command(command, w, cx);
+                    }
+                },
             ));
         }
         actions
@@ -1581,6 +1605,8 @@ mod tests {
         assert!(visual.debug_bounds("inspector-copy-name").is_some());
         assert!(visual.debug_bounds("hit-open").is_some());
         assert!(visual.debug_bounds("hit-parent").is_some());
+        assert!(visual.debug_bounds("hit-parent-tab").is_some());
+        assert!(visual.debug_bounds("hit-copy").is_some());
         assert!(visual.debug_bounds("hit-copy-path").is_some());
         assert!(visual.debug_bounds("inspector-location-text").is_some());
         // File hits have no New Tab action.

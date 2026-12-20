@@ -3,9 +3,11 @@ use std::path::{Path, PathBuf};
 /// 戻る/進む の履歴。移動元フォルダーで選択していた名前も覚えておき、戻ったときに選択を復元する。
 #[derive(Debug, Clone)]
 pub struct History<T = PathBuf> {
-    back: Vec<(T, Option<String>)>,
-    forward: Vec<(T, Option<String>)>,
+    back: Vec<(T, Option<String>, u64)>,
+    forward: Vec<(T, Option<String>, u64)>,
     current: T,
+    visit: u64,
+    next_visit: u64,
 }
 
 impl<T: Clone + PartialEq> History<T> {
@@ -14,6 +16,8 @@ impl<T: Clone + PartialEq> History<T> {
             back: Vec::new(),
             forward: Vec::new(),
             current: start,
+            visit: 0,
+            next_visit: 1,
         }
     }
 
@@ -21,9 +25,21 @@ impl<T: Clone + PartialEq> History<T> {
         &self.current
     }
 
+    /// Stable across back/forward, distinct even on a new branch to the same path.
+    /// Views can key a bounded cache by visit without putting heavy state on the stacks.
+    pub fn visit_id(&self) -> u64 {
+        self.visit
+    }
+
     /// 現在の場所をそのまま差し替える（ボリューム改名時など）
     pub fn replace_current(&mut self, to: T) {
         self.current = to;
+        self.new_visit();
+    }
+
+    fn new_visit(&mut self) {
+        self.visit = self.next_visit;
+        self.next_visit = self.next_visit.wrapping_add(1);
     }
 
     /// 新しい場所へ移動。`selected` は今の場所で選んでいた項目名。
@@ -32,22 +48,25 @@ impl<T: Clone + PartialEq> History<T> {
             return;
         }
         let from = std::mem::replace(&mut self.current, to);
-        self.back.push((from, selected));
+        self.back.push((from, selected, self.visit));
+        self.new_visit();
         self.forward.clear();
     }
 
     /// 戻る。戻り先と、そこで選んでいた項目名を返す。
     pub fn go_back(&mut self, selected: Option<String>) -> Option<(T, Option<String>)> {
-        let (to, sel) = self.back.pop()?;
+        let (to, sel, visit) = self.back.pop()?;
         let from = std::mem::replace(&mut self.current, to.clone());
-        self.forward.push((from, selected));
+        self.forward.push((from, selected, self.visit));
+        self.visit = visit;
         Some((to, sel))
     }
 
     pub fn go_forward(&mut self, selected: Option<String>) -> Option<(T, Option<String>)> {
-        let (to, sel) = self.forward.pop()?;
+        let (to, sel, visit) = self.forward.pop()?;
         let from = std::mem::replace(&mut self.current, to.clone());
-        self.back.push((from, selected));
+        self.back.push((from, selected, self.visit));
+        self.visit = visit;
         Some((to, sel))
     }
 
@@ -93,6 +112,24 @@ pub fn breadcrumbs(path: &Path) -> Vec<(String, PathBuf)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn visit_ids_follow_history_but_not_replacements_or_new_branches() {
+        let mut h = History::new("a");
+        let first = h.visit_id();
+        h.push("b", None);
+        let second = h.visit_id();
+        h.go_back(None);
+        assert_eq!(h.visit_id(), first);
+        h.go_forward(None);
+        assert_eq!(h.visit_id(), second);
+        h.go_back(None);
+        h.push("b", None);
+        assert_ne!(h.visit_id(), second);
+        let third = h.visit_id();
+        h.replace_current("c");
+        assert_ne!(h.visit_id(), third);
+    }
 
     #[test]
     fn back_forward_restores_selection() {

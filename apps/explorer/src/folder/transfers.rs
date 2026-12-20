@@ -2,6 +2,13 @@ use super::*;
 use crate::file_operations::{self, TransferKind, TransferOutcome};
 use std::{cell::OnceCell, collections::BTreeSet, path::Component, rc::Rc};
 
+#[cfg(test)]
+type TestWriter = dyn Fn(&[PathBuf], TransferKind) -> Result<(), String>;
+#[cfg(test)]
+pub(super) struct TestFileClipboard(pub Box<TestWriter>);
+#[cfg(test)]
+impl gpui::Global for TestFileClipboard {}
+
 /// 弱参照だけを保持し、終了したドラッグの選択や画像を残さない。
 struct DragFeedback {
     source: gpui::EntityId,
@@ -240,6 +247,7 @@ struct TransferNotice {
     origin: Location,
     listing: CancelToken,
     text: String,
+    select_folder: Option<String>,
 }
 
 impl TransferNotice {
@@ -404,7 +412,15 @@ impl FolderView {
                 }
                 _ => false,
             };
-            if refresh {
+            if let Some(name) = notice.and_then(|notice| notice.select_folder.as_ref())
+                && !view.tab_workflow_blocked()
+                && !view.search_active()
+                && !view.editing_address
+                && !view.marquee_in_progress()
+            {
+                view.load(view.history.current().clone(), Some(name.clone()), cx);
+                view.launch_reveal = name.starts_with('.').then(|| name.clone());
+            } else if refresh {
                 view.request_refresh(cx);
             }
             if let Some(notice) = notice {
@@ -588,21 +604,26 @@ impl FolderView {
         paths: Vec<PathBuf>,
         receiver: async_channel::Receiver<file_operations::TransferResult>,
         completed: &'static str,
+        new_folder: Option<String>,
         cx: &mut Context<Self>,
     ) {
         let origin = self.history.current().clone();
         let listing = self.cancel.clone();
         let initiator = cx.entity_id();
-        let directories = paths
+        let mut directories: BTreeSet<_> = paths
             .iter()
             .filter_map(|p| p.parent().map(Path::to_path_buf))
             .collect();
+        if let (Some(parent), Some(name)) = (self.path(), &new_folder) {
+            directories.insert(parent.join(name));
+        }
         let events = file_transfer_events(cx);
         cx.spawn(async move |_, cx| {
             let result = receiver
                 .recv()
                 .await
                 .unwrap_or_else(|_| Err("ファイル操作の結果を取得できませんでした".into()));
+            let select_folder = new_folder.filter(|_| result == Ok(TransferOutcome::Completed));
             let text = match result {
                 Ok(TransferOutcome::Completed) => completed.into(),
                 Ok(TransferOutcome::CompletedWithIssues) => {
@@ -622,6 +643,7 @@ impl FolderView {
                         origin,
                         listing,
                         text,
+                        select_folder,
                     }),
                 })
             });
@@ -790,7 +812,7 @@ impl FolderView {
                     let completion = FileTransferCompleted {
                         directories,
                         possibly_removed: context.sources,
-                        notice: Some(TransferNotice { initiator, origin: context.origin, listing: context.listing, text }),
+                        notice: Some(TransferNotice { initiator, origin: context.origin, listing: context.listing, text, select_folder: None }),
                     };
                     events.update(cx, |_, cx| {
                         cx.emit(completion);
@@ -815,28 +837,27 @@ impl FolderView {
     }
 
     fn clipboard_write(&mut self, kind: TransferKind, window: &mut Window, cx: &mut Context<Self>) {
-        if self.descendants.selected.is_some() {
-            return;
-        }
         if self.path().is_none() || self.input_focused(window, cx) {
             return;
         }
-        let paths = self.selected_paths();
+        // Keep search hits out of selected_paths: it also feeds cut, delete and drag.
+        let paths = if self.descendants.selected.is_some() {
+            if kind != TransferKind::Copy {
+                return;
+            }
+            let Some(hit) = self.actionable_descendant() else {
+                self.notice = Some("検索結果をコピーできません。項目を選び直してください".into());
+                cx.notify();
+                return;
+            };
+            vec![hit.path.clone()]
+        } else {
+            self.selected_paths()
+        };
         if paths.is_empty() {
             return;
         }
-        #[cfg(windows)]
-        let result = file_operations::write_file_clipboard(&paths, kind, window)
-            .map_err(|error| error.to_string());
-        #[cfg(target_os = "macos")]
-        let result = if kind == TransferKind::Move {
-            Err("macOSでの移動にはShiftを押しながらドラッグしてください".into())
-        } else {
-            crate::media::macos_actions::copy_files(&paths)
-        };
-        #[cfg(not(any(windows, target_os = "macos")))]
-        let result: Result<(), String> =
-            Err("このOSのファイルクリップボードには対応していません".into());
+        let result = write_clipboard(&paths, kind, window, cx);
         self.notice = Some(match result {
             Ok(()) => if kind == TransferKind::Copy {
                 "ファイルをコピーしました。保存先で貼り付けできます"
@@ -844,6 +865,9 @@ impl FolderView {
                 "移動するファイルを選びました。保存先で貼り付けてください"
             }
             .into(),
+            Err(error) if kind == TransferKind::Copy => {
+                format!("ファイルをコピーできませんでした: {error}")
+            }
             Err(error) => error,
         });
         cx.notify();
@@ -988,6 +1012,7 @@ impl FolderView {
                                     origin,
                                     listing,
                                     text: error.to_string(),
+                                    select_folder: None,
                                 }),
                             },
                         };
@@ -1002,6 +1027,31 @@ impl FolderView {
         #[cfg(not(windows))]
         let _ = (event, window, cx);
     }
+}
+
+fn write_clipboard(
+    paths: &[PathBuf],
+    kind: TransferKind,
+    _window: &Window,
+    _cx: &App,
+) -> Result<(), String> {
+    #[cfg(test)]
+    if let Some(probe) = _cx.try_global::<TestFileClipboard>() {
+        return (probe.0)(paths, kind);
+    }
+    #[cfg(windows)]
+    {
+        file_operations::write_file_clipboard(paths, kind, _window)
+            .map_err(|error| error.to_string())
+    }
+    #[cfg(target_os = "macos")]
+    if kind == TransferKind::Move {
+        Err("macOSでの移動にはShiftを押しながらドラッグしてください".into())
+    } else {
+        crate::media::macos_actions::copy_files(paths)
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    Err("このOSのファイルクリップボードには対応していません".into())
 }
 
 #[cfg(test)]
@@ -1353,6 +1403,7 @@ mod tests {
                         origin: Location::Folder(source.clone()),
                         listing: tokens[0].clone(),
                         text: "completed".into(),
+                        select_folder: None,
                     }),
                 })
             });
@@ -1405,6 +1456,7 @@ mod tests {
                         origin: Location::Folder(source),
                         listing: tokens[0].clone(),
                         text: "stale".into(),
+                        select_folder: None,
                     }),
                 })
             });
@@ -1456,7 +1508,7 @@ mod tests {
         sender.try_send(Ok(TransferOutcome::Completed)).unwrap();
         windows[1]
             .update(cx, |view, _, cx| {
-                view.observe_mutation_result(vec![moved], receiver, "removed", cx);
+                view.observe_mutation_result(vec![moved], receiver, "removed", None, cx);
             })
             .unwrap();
         cx.run_until_parked();

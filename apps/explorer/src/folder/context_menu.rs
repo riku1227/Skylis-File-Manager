@@ -41,12 +41,15 @@ pub(super) enum Command {
     Open,
     NewTab,
     NewWindow,
+    Terminal,
     Preview,
     RevealParent,
+    RevealParentInTab,
     Copy,
     Cut,
     Paste,
     Rename,
+    GroupSelected,
     Delete,
     Extract,
     ExtractAll,
@@ -337,6 +340,8 @@ impl FolderView {
             ("開く", Command::Open),
             ("新しいタブで開く", Command::NewTab),
             ("親フォルダーで表示", Command::RevealParent),
+            ("親フォルダーを新しいタブで開く", Command::RevealParentInTab),
+            ("コピー", Command::Copy),
             ("パスをコピー", Command::CopyPath),
         ]
         .into_iter()
@@ -349,15 +354,35 @@ impl FolderView {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(hit) = self.descendant() else { return };
+        let Some(hit) = self.actionable_descendant() else {
+            return;
+        };
         match command {
             Command::Open => self.open_descendant(w, cx),
             Command::NewTab if hit.kind == EntryKind::Dir => {
                 cx.emit(FolderEvent::OpenInTab(Location::Folder(hit.path.clone())))
             }
             Command::RevealParent => self.reveal_descendant(w, cx),
+            Command::RevealParentInTab => cx.emit(FolderEvent::RevealInTab(hit.path.clone())),
+            Command::Copy => self.copy_files(&CopyFiles, w, cx),
             Command::CopyPath => self.copy_selected_paths(cx),
             _ => (),
+        }
+    }
+
+    fn terminal_directory(&self) -> Option<&Path> {
+        if self.recursive_search() {
+            return None;
+        }
+        let current = self.path()?;
+        match self.menu_target()? {
+            MenuTarget::Background => Some(current),
+            MenuTarget::Entry(path) if self.multi_selection.len() <= 1 => {
+                // A link can point to a file. Never follow it while building the menu.
+                let entry = self.selected_entry()?;
+                (entry.kind == EntryKind::Dir && entry.path == *path).then_some(path)
+            }
+            _ => None,
         }
     }
 
@@ -414,6 +439,9 @@ impl FolderView {
             commands.push(("新しいフォルダー", Command::NewFolder));
             commands.push(("新しいテキスト ドキュメント", Command::NewText));
         }
+        if cfg!(any(windows, target_os = "macos")) && self.terminal_directory().is_some() {
+            commands.push(("ターミナルで開く", Command::Terminal));
+        }
         if item {
             if cfg!(windows) {
                 commands.push(("切り取り", Command::Cut));
@@ -426,6 +454,11 @@ impl FolderView {
         }
         if single {
             commands.push(("名前の変更", Command::Rename));
+        } else if item && self.can_group_selected() {
+            commands.push((
+                "選択項目を新しいフォルダーにまとめる",
+                Command::GroupSelected,
+            ));
         }
         if item
             && self.path().is_some()
@@ -562,7 +595,12 @@ impl FolderView {
                     cx.emit(FolderEvent::OpenInTab(Location::Folder(path)));
                 }
             }
-            Command::NewWindow | Command::RevealParent => (),
+            Command::NewWindow | Command::RevealParent | Command::RevealParentInTab => (),
+            Command::Terminal => {
+                if let Some(path) = path {
+                    self.request_open(path, crate::file_open::Action::Terminal, cx);
+                }
+            }
             Command::Preview => self.toggle_preview(&QuickPreview, window, cx),
             Command::Copy => self.copy_files(&CopyFiles, window, cx),
             Command::Cut => self.cut_files(&CutFiles, window, cx),
@@ -576,6 +614,7 @@ impl FolderView {
                     self.begin_rename(path, window, cx);
                 }
             }
+            Command::GroupSelected => self.begin_group_selected(window, cx),
             Command::Delete => self.delete_selected(&DeleteFiles, window, cx),
             Command::Extract => self.begin_extract(true, window, cx),
             Command::ExtractAll => self.begin_extract(false, window, cx),
@@ -837,6 +876,9 @@ impl FolderView {
             .when(layout.left, |d| d.flex_row_reverse())
             .when(
                 live && (matches!(menu.target, MenuTarget::Place(..) | MenuTarget::Search(_))
+                    || commands
+                        .iter()
+                        .any(|(_, cmd)| *cmd == Command::GroupSelected)
                     || last_split.is_some()),
                 |d| d.key_context("ExplorerContextMenu"),
             )
@@ -903,14 +945,21 @@ impl Command {
             Self::Open
             | Self::NewTab
             | Self::NewWindow
+            | Self::Terminal
             | Self::RevealParent
+            | Self::RevealParentInTab
             | Self::Preview
             | Self::Extract
             | Self::ExtractAll
             | Self::OpenExternal
             | Self::NewFolder
             | Self::NewText => 0,
-            Self::Copy | Self::Cut | Self::Paste | Self::Rename | Self::Delete => 1,
+            Self::Copy
+            | Self::Cut
+            | Self::Paste
+            | Self::Rename
+            | Self::GroupSelected
+            | Self::Delete => 1,
             Self::Compress | Self::Pin | Self::CopyPath | Self::Refresh => 2,
             _ => 3,
         }
@@ -955,6 +1004,78 @@ impl Command {
 mod tests {
     use super::*;
     use std::cell::RefCell;
+
+    #[gpui::test]
+    fn terminal_menu_targets_only_real_folders(cx: &mut gpui::TestAppContext) {
+        let window = super::super::tests::workflow_window(cx);
+        window
+            .update(cx, |view, w, cx| {
+                let root = view.path().unwrap().to_owned();
+                let child = root.join("資料 (1) & a;b");
+                let event = MouseDownEvent {
+                    button: MouseButton::Right,
+                    ..Default::default()
+                };
+                let check = |view: &FolderView, expected: Option<&Path>| {
+                    assert_eq!(view.terminal_directory(), expected);
+                    assert_eq!(
+                        view.menu_commands()
+                            .contains(&("ターミナルで開く", Command::Terminal)),
+                        expected.is_some() && cfg!(any(windows, target_os = "macos"))
+                    );
+                };
+                view.entries = vec![Entry::virtual_entry(
+                    "資料 (1) & a;b".into(),
+                    child.clone(),
+                    EntryKind::Dir,
+                    None,
+                    None,
+                )];
+                view.rebuild_visible(None);
+                for gallery in [false, true] {
+                    view.set_gallery(gallery, cx);
+                    view.open_context_menu(None, &event, w, cx);
+                    check(view, Some(&root));
+                    view.open_context_menu(Some(0), &event, w, cx);
+                    check(view, Some(&child));
+                    view.multi_selection.insert(root.join("other"));
+                    check(view, None);
+                }
+                view.select(0, cx);
+                for kind in [EntryKind::File, EntryKind::Symlink] {
+                    view.entries[0].kind = kind;
+                    view.open_context_menu(Some(0), &event, w, cx);
+                    check(view, None);
+                }
+                view.entries[0].kind = EntryKind::Dir;
+                view.query = "資料".into();
+                check(view, None);
+                view.show_menu(MenuTarget::Background, event.position, w, cx);
+                check(view, None);
+                view.query.clear();
+                view.show_menu(
+                    MenuTarget::Place(Location::Folder(child), None),
+                    event.position,
+                    w,
+                    cx,
+                );
+                check(view, None);
+                for location in [
+                    Location::Home,
+                    Location::Archive {
+                        archive: root.join("test.zip"),
+                        prefix: String::new(),
+                    },
+                ] {
+                    view.history = History::new(location);
+                    view.open_context_menu(None, &event, w, cx);
+                    check(view, None);
+                    view.open_context_menu(Some(0), &event, w, cx);
+                    check(view, None);
+                }
+            })
+            .unwrap();
+    }
 
     #[gpui::test]
     fn naming_keys_follow_the_hovered_command_during_submenu_close_delay(
@@ -1305,6 +1426,7 @@ mod tests {
                             captured.borrow_mut().push((true, location.clone()))
                         }
                         FolderEvent::SetPane(_) => (),
+                        FolderEvent::RevealInTab(_) => panic!("not a search result"),
                         #[cfg(windows)]
                         FolderEvent::DriveSettings(_) => panic!("not a drive root"),
                     },

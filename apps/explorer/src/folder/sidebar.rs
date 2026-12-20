@@ -1,6 +1,74 @@
 use super::*;
 
+#[cfg(test)]
+mod tests;
+
+// This payload never supplies an external file drag or matches a transfer receiver.
+struct PinDrag(PathBuf);
+
+struct PinPreview {
+    label: String,
+    theme: Theme,
+    _cancel: gpui::Subscription,
+}
+
+impl Render for PinPreview {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        // Keep the insertion line visible under the pointer.
+        div().child(
+            div()
+                .ml(SIDEBAR_WIDTH)
+                .p(px(6.))
+                .max_w(SIDEBAR_WIDTH)
+                .truncate()
+                .rounded(px(6.))
+                .bg(self.theme.c("surface.raised"))
+                .text_color(self.theme.c("text.primary"))
+                .child(self.label.clone()),
+        )
+    }
+}
+
 impl FolderView {
+    fn reorder_pin(source: &Path, target: &Path, after: bool, cx: &mut Context<Self>) {
+        if let Some(preferences) = cx
+            .try_global::<crate::settings::SharedPreferences>()
+            .cloned()
+        {
+            preferences.0.update(cx, |preferences, cx| {
+                preferences.change(|s| s.reorder_pin(source, target, after), cx);
+            });
+        }
+    }
+
+    // Non-occluding, typed targets leave clicks and file drops on the row intact.
+    fn pin_drop_half(target: PathBuf, after: bool, t: Theme, cx: &Context<Self>) -> gpui::Div {
+        let middle = gpui::relative(0.5);
+        let edge = px(-1.5); // Half the gap between rows.
+        div()
+            .absolute()
+            .left_0()
+            .right_0()
+            .map(|d| {
+                if after {
+                    d.top(middle).bottom(edge)
+                } else {
+                    d.top(edge).bottom(middle)
+                }
+            })
+            .drag_over::<PinDrag>(move |s, _, _, _| {
+                let s = s.border_color(t.c("focus.ring"));
+                if after {
+                    s.border_b(px(3.))
+                } else {
+                    s.border_t(px(3.))
+                }
+            })
+            .on_drop(cx.listener(move |_, drag: &PinDrag, _, cx| {
+                Self::reorder_pin(&drag.0, &target, after, cx);
+            }))
+    }
+
     pub(super) fn render_sidebar(
         &self,
         t: Theme,
@@ -252,7 +320,23 @@ impl FolderView {
                         ))
                         .child(label)
                         .when(title == "ピン留め", |d| {
-                            d.child(
+                            let label = place.label.clone();
+                            d.on_drag(PinDrag(path.clone()), move |_, _, _, cx| {
+                                cx.new(|cx| PinPreview {
+                                    label: label.clone(),
+                                    theme: t,
+                                    _cancel: cx.intercept_keystrokes(|event, window, cx| {
+                                        if event.keystroke.key == "escape"
+                                            && cx.stop_active_drag(window)
+                                        {
+                                            cx.stop_propagation();
+                                        }
+                                    }),
+                                })
+                            })
+                            .child(Self::pin_drop_half(path.clone(), false, t, cx))
+                            .child(Self::pin_drop_half(path.clone(), true, t, cx))
+                            .child(
                                 icon_button_with_color(
                                     ("unpin", i),
                                     "icons/x.svg",
@@ -263,7 +347,7 @@ impl FolderView {
                                     } else {
                                         "icon.default"
                                     }),
-                                    Some("ピン留めを外す"),
+                                    Some("ピン留めを外す（Ctrl+↑/↓ で並べ替え）"),
                                 )
                                 .size(px(24.))
                                 .rounded(px(12.))
@@ -293,6 +377,7 @@ impl FolderView {
                                         "focus.ring"
                                     }))
                                 })
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                 .on_click(cx.listener(move |this, _, w, cx| {
                                     cx.stop_propagation();
                                     w.focus(&this.focus, cx);
@@ -309,6 +394,30 @@ impl FolderView {
                                 .on_key_down(cx.listener(
                                     move |this, event: &gpui::KeyDownEvent, w, cx| {
                                         let modifiers = event.keystroke.modifiers;
+                                        let key = event.keystroke.key.as_str();
+                                        if modifiers.control
+                                            && !modifiers.alt
+                                            && !modifiers.platform
+                                            && !modifiers.shift
+                                            && matches!(key, "up" | "down")
+                                        {
+                                            cx.stop_propagation();
+                                            let down = key == "down";
+                                            let next =
+                                                if down { i + 1 } else { i.saturating_sub(1) };
+                                            if let (Some(source), Some(target)) =
+                                                (this.pinned.get(i), this.pinned.get(next))
+                                            {
+                                                Self::reorder_pin(
+                                                    &source.path,
+                                                    &target.path,
+                                                    down,
+                                                    cx,
+                                                );
+                                                w.focus(this.pin_remove_focus_handle(next), cx);
+                                            }
+                                            return;
+                                        }
                                         if modifiers.control || modifiers.alt || modifiers.platform
                                         {
                                             return;

@@ -1,6 +1,13 @@
 //! A slow file association or network-link lookup must not block GPUI input.
+mod terminal;
+
 use explorer_core::{CancelToken, platform};
 use std::{path::PathBuf, sync::OnceLock};
+
+pub enum Action {
+    Default { resolve_link: bool },
+    Terminal,
+}
 
 pub enum OpenOutcome {
     Opened,
@@ -8,14 +15,14 @@ pub enum OpenOutcome {
 }
 struct Request {
     path: PathBuf,
-    resolve_link: bool,
+    action: Action,
     cancel: CancelToken,
     reply: async_channel::Sender<Result<OpenOutcome, String>>,
 }
 
 pub fn request(
     path: PathBuf,
-    resolve_link: bool,
+    action: Action,
     cancel: CancelToken,
 ) -> Result<async_channel::Receiver<Result<OpenOutcome, String>>, String> {
     static WORKER: OnceLock<Result<std::sync::mpsc::SyncSender<Request>, String>> = OnceLock::new();
@@ -38,19 +45,26 @@ pub fn request(
                             )));
                             continue;
                         }
-                        let result = if request.resolve_link && request.path.is_dir() {
-                            Ok(OpenOutcome::Directory(request.path))
-                        } else if request.cancel.is_cancelled() || request.reply.is_closed() {
-                            continue;
-                        } else {
-                            let opened = if crate::media::is_image_path(&request.path) {
-                                platform::open_image_with_default_app(&request.path)
-                            } else {
-                                platform::open_with_default_app(&request.path)
-                            };
-                            opened
+                        let result = match request.action {
+                            Action::Terminal => terminal::open(&request.path)
                                 .map(|_| OpenOutcome::Opened)
-                                .map_err(|e| e.to_string())
+                                .map_err(|e| format!("ターミナルの起動に失敗しました（{e}）")),
+                            Action::Default { resolve_link: true } if request.path.is_dir() => {
+                                Ok(OpenOutcome::Directory(request.path))
+                            }
+                            Action::Default { .. } => {
+                                if request.cancel.is_cancelled() || request.reply.is_closed() {
+                                    continue;
+                                }
+                                let opened = if crate::media::is_image_path(&request.path) {
+                                    platform::open_image_with_default_app(&request.path)
+                                } else {
+                                    platform::open_with_default_app(&request.path)
+                                };
+                                opened
+                                    .map(|_| OpenOutcome::Opened)
+                                    .map_err(|e| e.to_string())
+                            }
                         };
                         let _ = request.reply.try_send(result);
                     }
@@ -70,7 +84,7 @@ pub fn request(
     worker
         .try_send(Request {
             path,
-            resolve_link,
+            action,
             cancel,
             reply,
         })

@@ -73,6 +73,29 @@ impl OperationCenter {
         .map(|(_, result)| (result, modified_out))
     }
 
+    pub fn group_selected(
+        &mut self,
+        selection: Arc<file_operations::GroupSelection>,
+        name: &str,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Result<Receiver<TransferResult>, String> {
+        let destination = selection.destination(name)?;
+        let lease = PathLease::transfer(JobKind::Move, selection.paths(), Some(&destination));
+        // One queued job owns both mkdir and every move. Shell fallback could merge
+        // directories or rename items, so this operation only uses exclusive moves.
+        self.submit_transfer_with_plan(
+            JobKind::Move,
+            file_operations::transfer_plan(false),
+            lease,
+            Some(destination.clone()),
+            window.window_handle(),
+            move |worker| selection.move_into_new_folder(&destination, worker),
+            cx,
+        )
+        .map(|(_, result)| result)
+    }
+
     pub fn delete(
         &mut self,
         paths: Vec<PathBuf>,

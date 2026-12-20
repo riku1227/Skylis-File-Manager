@@ -41,7 +41,7 @@ impl FolderView {
                 self.notice = Some("削除しています…".into());
                 // The snapshot, not a later selection, determines both the operation and
                 // which tabs refresh after success, cancellation or a partial failure.
-                self.observe_mutation_result(paths, receiver, "削除しました", cx);
+                self.observe_mutation_result(paths, receiver, "削除しました", None, cx);
             }
             Err(error) => self.notice = Some(error.to_string()),
         }

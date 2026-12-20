@@ -263,6 +263,26 @@ fn completed_history_has_its_own_section_and_keeps_failures_visible(cx: &mut Tes
 }
 
 #[gpui::test]
+fn partial_move_can_show_the_remaining_items_without_rendering_all_of_them(
+    cx: &mut TestAppContext,
+) {
+    let window = explorer(cx);
+    let (center, id) = start(window, cx);
+    center.update(cx, |center, cx| center.test_partial_move(id, 4, cx));
+    let mut visual = VisualTestContext::from_window(window.into(), cx);
+    click(&mut visual, "activity-trigger");
+    assert!(visual.debug_bounds("activity-issue-1-0").is_some());
+    assert!(visual.debug_bounds("activity-issue-1-3").is_none());
+    click(&mut visual, "activity-issues-next-1");
+    assert!(visual.debug_bounds("activity-issue-1-3").is_some());
+    assert!(visual.debug_bounds("activity-issue-1-0").is_none());
+    assert!(visual.debug_bounds("activity-issues-next-1").is_none());
+    click(&mut visual, "activity-issues-prev-1");
+    assert!(visual.debug_bounds("activity-issue-1-0").is_some());
+    assert!(visual.debug_bounds("activity-issues-prev-1").is_none());
+}
+
+#[gpui::test]
 fn terminal_error_is_badged_and_remains_in_history_without_a_blocking_sheet(
     cx: &mut TestAppContext,
 ) {
@@ -276,6 +296,7 @@ fn terminal_error_is_badged_and_remains_in_history_without_a_blocking_sheet(
     assert!(visual.debug_bounds("activity-popover").is_none());
 
     click(&mut visual, "activity-trigger");
+    assert!(visual.debug_bounds("activity-issues-next-1").is_none());
     assert!(visual.debug_bounds("activity-clear").is_some());
     assert!(center.read_with(cx, |center, _| {
         center

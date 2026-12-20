@@ -602,14 +602,17 @@ impl FolderView {
         cx.notify();
     }
 
+    pub(super) fn new_item_pattern(kind: NewItem, cx: &App) -> String {
+        cx.try_global::<crate::settings::SharedPreferences>()
+            .map(|p| p.0.read(cx).value.naming.get(kind).pattern(kind).to_owned())
+            .unwrap_or_else(|| kind.standard().into())
+    }
+
     /// Explorer-style creation: a worker creates the item under the first free default
     /// name, the folder reloads with it selected, and its name opens for inline editing.
     /// Cancelling that edit keeps the item under its default name.
     pub(super) fn create_new_item(&mut self, kind: NewItem, cx: &mut Context<Self>) {
-        let pattern = cx
-            .try_global::<crate::settings::SharedPreferences>()
-            .map(|p| p.0.read(cx).value.naming.get(kind).pattern(kind).to_owned())
-            .unwrap_or_else(|| kind.standard().into());
+        let pattern = Self::new_item_pattern(kind, cx);
         self.create_and_edit(
             move |parent| name_operations::create_from_pattern(parent, kind, &pattern),
             cx,

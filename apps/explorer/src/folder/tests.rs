@@ -854,12 +854,15 @@ fn home_does_not_list_a_directory_and_is_reachable_in_history(cx: &mut gpui::Tes
 }
 
 #[gpui::test]
-fn address_rejects_files_preserves_draft_and_opens_valid_directories(
+fn address_rejects_missing_paths_preserves_draft_and_opens_valid_directories(
     cx: &mut gpui::TestAppContext,
 ) {
     let window = home_window(cx);
     let folder = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let file = folder.join("Cargo.toml").display().to_string();
+    let file = folder
+        .join("missing-file-for-address-test")
+        .display()
+        .to_string();
     window
         .update(cx, |view, w, cx| {
             view.edit_address(&EditAddress, w, cx);

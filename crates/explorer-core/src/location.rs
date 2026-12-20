@@ -29,10 +29,10 @@ pub fn resolve_address(text: &str, base: &Path, home: &Path) -> Result<PathBuf, 
         .and_then(|s| s.strip_suffix('"'))
         .unwrap_or(text);
     if text.is_empty() || text.contains(['\0', '\r', '\n']) {
-        return Err("フォルダーのパスを入力してください".into());
+        return Err("ファイルまたはフォルダーのパスを入力してください".into());
     }
     if text.contains("://") {
-        return Err("URLではなくフォルダーのパスを入力してください".into());
+        return Err("URLではなくファイルまたはフォルダーのパスを入力してください".into());
     }
     if text == "~" {
         return Ok(home.to_path_buf());
@@ -50,6 +50,34 @@ pub fn resolve_address(text: &str, base: &Path, home: &Path) -> Result<PathBuf, 
         }
     }
     Ok(base.join(text))
+}
+
+/// A submitted address only navigates, even when the file is executable.
+/// Run on a worker. Keep the entered parent (including links) in the history.
+pub fn address_destination(path: PathBuf) -> std::io::Result<(PathBuf, Option<String>)> {
+    match std::fs::metadata(&path) {
+        Ok(meta) if meta.is_dir() => return Ok((path, None)),
+        // Preserve the folder listing's platform-specific access recovery UI.
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => return Ok((path, None)),
+        Err(e) => return Err(e),
+        Ok(_) => {}
+    }
+    let parent = path.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
+    // On case-insensitive volumes the directory entry can differ from the
+    // typed spelling. Never substitute a link's target for the link itself.
+    let actual = if cfg!(any(windows, target_os = "macos"))
+        && std::fs::symlink_metadata(&path).is_ok_and(|m| !m.is_symlink())
+    {
+        path.canonicalize().ok()
+    } else {
+        None
+    };
+    let name = actual
+        .as_deref()
+        .unwrap_or(&path)
+        .file_name()
+        .ok_or(std::io::ErrorKind::InvalidInput)?;
+    Ok((parent.to_owned(), Some(name.to_string_lossy().into_owned())))
 }
 
 #[cfg(test)]
@@ -100,6 +128,24 @@ mod tests {
         assert!(resolve_address("  ", base, home).is_err());
         assert!(resolve_address("a\0b", base, home).is_err());
         assert!(resolve_address("https://example.com", base, home).is_err());
+    }
+
+    #[test]
+    fn address_destination_reveals_files_and_keeps_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().join("制作 素材");
+        std::fs::create_dir(&parent).unwrap();
+        let file = resolve_address(r#""制作 素材/表紙.exe""#, dir.path(), dir.path()).unwrap();
+        assert_eq!(
+            address_destination(file.clone()).unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
+        std::fs::write(&file, []).unwrap();
+        assert_eq!(
+            address_destination(file).unwrap(),
+            (parent.clone(), Some("表紙.exe".into()))
+        );
+        assert_eq!(address_destination(parent.clone()).unwrap(), (parent, None));
     }
 
     #[cfg(windows)]

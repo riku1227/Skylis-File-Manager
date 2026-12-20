@@ -114,6 +114,7 @@ impl FolderView {
             && !self.display_settings.open
             && self.name_editor.is_none()
             && self.archive_dialog.is_none()
+            && self.group_dialog.is_none()
             && !self.marquee_in_progress()
             && !cx.has_active_drag()
     }
