@@ -1,3 +1,4 @@
+mod history;
 use super::*;
 use crate::name_search::{self as service, Key, Message, Mode};
 use explorer_core::name_search::{End, Event, Hit, Limit, Locality, Progress};
@@ -8,6 +9,7 @@ use std::{
 
 #[derive(Default)]
 pub(super) struct SearchState {
+    history: history::SearchHistory,
     epoch: u64,
     generation: u64,
     pub(super) composing: bool,
@@ -632,7 +634,7 @@ impl FolderView {
             _ => None,
         }
     }
-    pub(super) fn restore_search_anchor(&mut self, anchor: Option<SearchAnchor>) {
+    pub(super) fn restore_search_anchor(&mut self, anchor: Option<SearchAnchor>) -> bool {
         let (row, pixel) = match anchor {
             Some(SearchAnchor::Direct(path, pixel)) => {
                 let Some(i) = self
@@ -640,20 +642,21 @@ impl FolderView {
                     .iter()
                     .position(|&i| self.entries[i].path == path)
                 else {
-                    return;
+                    return false;
                 };
                 (self.entry_rows[i], pixel)
             }
             Some(SearchAnchor::Descendant(index, pixel)) if index < self.descendants.hits.len() => {
                 (self.display_rows.len() + index, pixel)
             }
-            _ => return,
+            _ => return false,
         };
         let handle = self.scroll.0.borrow().base_handle.clone();
         handle.set_offset(gpui::point(
             handle.offset().x,
             px(-(row as f32 * if self.compact { 24. } else { 28. } + 2. + pixel)),
         ));
+        true
     }
     pub(crate) fn activate_name_search(&mut self) {
         self.descendants.visible = true;
@@ -718,6 +721,7 @@ impl FolderView {
             self.descendants.open_pending = false;
         }
         if clear {
+            self.descendants.history.pending = None;
             if self.search_menu_open() {
                 self.context_menu = None;
             }
@@ -728,6 +732,7 @@ impl FolderView {
     }
     pub(super) fn reset_name_search(&mut self) {
         self.cancel_name_search(true);
+        self.descendants.history.restored = false;
         self.descendants.epoch = self.descendants.epoch.wrapping_add(1);
         self.descendants.locality = None;
         self.descendants.status.clear();
@@ -1077,14 +1082,15 @@ impl FolderView {
         self.open_filesystem_target(hit.path.clone(), hit.kind, window, cx);
     }
     pub(super) fn reveal_descendant(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(hit) = self.descendant().cloned() else {
+        let Some(hit) = self.actionable_descendant().cloned() else {
             return;
         };
         let Some(parent) = hit.path.parent() else {
             return;
         };
+        self.save_search_visit();
         self.navigate_to(parent.to_path_buf(), window, cx);
-        self.pending_select_path = Some(hit.path.clone());
+        self.select_after_listing(hit.path.clone());
     }
     pub(super) fn search_row_count(&self) -> usize {
         self.display_rows.len()

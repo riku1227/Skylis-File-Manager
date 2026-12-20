@@ -1014,16 +1014,6 @@ impl FolderView {
                 self.rebuild_visible(selected_path.as_deref());
                 self.restore_search_anchor(anchor);
 
-                if let Some(path) = &self.pending_select_path
-                    && let Some(ix) = self
-                        .visible
-                        .iter()
-                        .position(|&i| &self.entries[i].path == path)
-                {
-                    self.select(ix, cx);
-                    self.pending_select_path = None;
-                }
-
                 if let Some(name) = &self.pending_select
                     && let Some(ix) = self
                         .visible
@@ -1044,15 +1034,20 @@ impl FolderView {
                 self.choose_auto_gallery(cx);
                 if !stats.cancelled {
                     self.finish_launch(cx);
+                    self.finish_reveal(cx);
                 } else {
                     self.startup_handoff = None;
                 }
                 self.pending_select = None;
                 self.pending_select_path = None;
                 self.pending_rename = None;
-                self.query_search_changed(self.search.read(cx).is_composing(), cx);
+                if !self.finish_search_restore(stats.cancelled, cx) {
+                    self.query_search_changed(self.search.read(cx).is_composing(), cx);
+                }
             }
             ListingEvent::Failed(kind, msg) => {
+                self.pending_select_path = None;
+                self.finish_search_restore(true, cx);
                 self.permission_observation.record(Err(kind), false);
                 self.startup_handoff = None;
                 self.loading = false;
@@ -1341,24 +1336,28 @@ impl FolderView {
     }
 
     fn go_back(&mut self, _: &GoBack, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.typeahead.composition.is_empty() {
+        if !self.typeahead.composition.is_empty() || !self.history.can_go_back() {
             return;
         }
+        self.save_restored_search();
         if let Some((path, sel)) = self.history.go_back(self.selected_name()) {
             self.gallery_override = None;
             self.clear_query(window, cx);
             self.load(path, sel, cx);
+            self.restore_search_visit(window, cx);
         }
     }
 
     fn go_forward(&mut self, _: &GoForward, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.typeahead.composition.is_empty() {
+        if !self.typeahead.composition.is_empty() || !self.history.can_go_forward() {
             return;
         }
+        self.save_restored_search();
         if let Some((path, sel)) = self.history.go_forward(self.selected_name()) {
             self.gallery_override = None;
             self.clear_query(window, cx);
             self.load(path, sel, cx);
+            self.restore_search_visit(window, cx);
         }
     }
 
