@@ -1,6 +1,96 @@
 use super::*;
 
 impl FolderView {
+    fn address_editor(
+        &self,
+        address: gpui::Stateful<gpui::Div>,
+        t: Theme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let popup = std::rc::Rc::new(std::cell::Cell::new(None));
+        let bounds = popup.clone();
+        let field = div()
+            .relative()
+            .flex()
+            .flex_1()
+            .min_w_0()
+            .on_children_prepainted(move |children, _, _| bounds.set(children.get(1).copied()))
+            .on_mouse_down_out(cx.listener(move |this, event: &MouseDownEvent, w, cx| {
+                if popup.get().is_some_and(|b| b.contains(&event.position)) {
+                    return;
+                }
+                this.cancel_address(cx);
+                if this.address.focus_handle(cx).is_focused(w) {
+                    w.focus(&this.focus, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &SelectPrev, _, cx| this.move_suggestion(true, cx)))
+            .on_action(cx.listener(|this, _: &SelectNext, _, cx| this.move_suggestion(false, cx)))
+            .on_action(cx.listener(|this, _: &ClearSearch, w, cx| this.escape_address(w, cx)))
+            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, w, cx| {
+                if event.keystroke.key == "tab" && !event.keystroke.modifiers.modified() {
+                    this.accept_suggestion(this.address_state.selected.unwrap_or(0), w, cx);
+                    cx.stop_propagation();
+                }
+            }))
+            .child(address);
+        if self.address_state.suggestions.is_empty() {
+            return field;
+        }
+        let mut menu = div()
+            .id("address-suggestions")
+            .debug_selector(|| "address-suggestions".into())
+            .absolute()
+            .top(px(40.))
+            .left_0()
+            .w_full()
+            .occlude()
+            .p(px(4.))
+            .bg(t.c("surface.raised"))
+            .border_1()
+            .border_color(t.c("border.dialog"))
+            .rounded(px(8.))
+            .shadow_lg()
+            .text_size(px(13.));
+        for (i, suggestion) in self.address_state.suggestions.iter().enumerate() {
+            let selected = self.address_state.selected == Some(i);
+            menu = menu.child(
+                div()
+                    .id(("address-suggestion", i))
+                    .debug_selector(move || format!("address-suggestion-{i}"))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .px(px(8.))
+                    .h(px(30.))
+                    .rounded(px(5.))
+                    .when(selected, |d| d.bg(t.c("surface.chip-selected")))
+                    .when(!selected, |d| d.hover(|s| s.bg(t.c("state.hover"))))
+                    .cursor_pointer()
+                    .child(
+                        svg()
+                            .path(if suggestion.directory {
+                                "icons/folder.svg"
+                            } else {
+                                "icons/file.svg"
+                            })
+                            .size(px(16.))
+                            .flex_shrink_0()
+                            .text_color(t.c("accent.fg")),
+                    )
+                    .child(div().truncate().child(suggestion.name.clone()))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, w, cx| {
+                            this.accept_suggestion(i, w, cx);
+                            cx.stop_propagation();
+                        }),
+                    ),
+            );
+        }
+        field.child(gpui::deferred(menu).with_priority(2))
+    }
+
     pub(super) fn render_toolbar(
         &self,
         t: Theme,
@@ -46,15 +136,7 @@ impl FolderView {
                 if !this.editing_address {
                     this.edit_address(&EditAddress, w, cx);
                 }
-            }))
-            .when(self.editing_address, |d| {
-                d.on_mouse_down_out(cx.listener(|this, _, w, cx| {
-                    this.cancel_address(cx);
-                    if this.address.focus_handle(cx).is_focused(w) {
-                        w.focus(&this.focus, cx);
-                    }
-                }))
-            });
+            }));
         if self.editing_address {
             address = address
                 .border_color(t.c(if self.address_error.is_some() {
@@ -195,7 +277,11 @@ impl FolderView {
                             .on_click(cx.listener(|this, _, w, cx| this.refresh(&Refresh, w, cx))),
                     ),
             )
-            .child(address)
+            .child(if self.editing_address {
+                self.address_editor(address, t, cx).into_any_element()
+            } else {
+                address.into_any_element()
+            })
             .child(self.render_name_search_field(t, window, cx))
             .child(crate::explorer::activity::render_trigger(
                 &self.operations,

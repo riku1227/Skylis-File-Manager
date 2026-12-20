@@ -159,7 +159,7 @@ impl Service {
 }
 
 /// Worker-only volume policy. Network/removable/cloud/link roots need explicit activation.
-fn automatic_allowed(path: &Path) -> bool {
+pub(crate) fn automatic_allowed(path: &Path) -> bool {
     #[cfg(windows)]
     {
         use std::{
@@ -187,7 +187,8 @@ fn automatic_allowed(path: &Path) -> bool {
         // Reject reparse points (0x400), offline (0x1000), recall-on-open (0x40000),
         // and recall-on-data-access (0x400000) so cloud placeholders are never hydrated.
         const DISALLOWED_ATTRIBUTES: u32 = 0x400 | 0x1000 | 0x40000 | 0x400000;
-        for ancestor in path.ancestors() {
+        // Check the root first, before looking through a junction into a share.
+        for ancestor in path.ancestors().collect::<Vec<_>>().into_iter().rev() {
             if ancestor.as_os_str().is_empty() {
                 break;
             }
@@ -203,7 +204,8 @@ fn automatic_allowed(path: &Path) -> bool {
     #[cfg(target_os = "macos")]
     {
         use std::{ffi::CString, os::unix::ffi::OsStrExt};
-        if !path.is_absolute() {
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        if !path.is_absolute() || is_macos_cloud_path(path, home.as_deref()) {
             return false;
         }
         let Ok(path_c) = CString::new(path.as_os_str().as_bytes()) else {
@@ -225,11 +227,6 @@ fn automatic_allowed(path: &Path) -> bool {
             if metadata.file_type().is_symlink() {
                 return false;
             }
-        }
-        // File-provider/cloud roots need user initiation even when backed by a local volume.
-        let home = std::env::var_os("HOME").map(PathBuf::from);
-        if is_macos_cloud_path(path, home.as_deref()) {
-            return false;
         }
         true
     }

@@ -3,6 +3,7 @@ use std::ops::Range;
 mod tests;
 use std::path::{Path, PathBuf};
 
+mod address;
 mod home;
 mod inspector;
 pub(crate) mod keyboard;
@@ -36,7 +37,7 @@ mod search_presentation;
 mod watch;
 use context_menu::ContextMenu;
 use explorer_core::history::breadcrumbs;
-use explorer_core::location::{Location, resolve_address};
+use explorer_core::location::Location;
 use explorer_core::platform::{self, DriveSpace, Place};
 use explorer_core::{
     CancelToken, Entry, EntryKind, History, ListingEvent, ListingStats, SortKey, SortOrder, format,
@@ -134,8 +135,7 @@ pub struct FolderView {
     editing_address: bool,
     address_error: Option<String>,
     address_pending: bool,
-    address_generation: u64,
-    _address_validation: Option<Task<()>>,
+    address_state: address::AddressState,
     volumes: Entity<crate::macos_volumes::VolumeMonitor>,
     volume_snapshot_version: u64,
     volume_seq: u64,
@@ -316,17 +316,11 @@ impl FolderView {
         let search_filters = search_filters::SearchFilters::new(cx);
         let address = cx.new(|cx| {
             let mut input = TextInput::new(cx);
-            input.placeholder = "フォルダーのパスを入力…".into();
+            input.placeholder = "ファイルまたはフォルダーのパスを入力…".into();
             input
         });
-        cx.observe(&address, |this, _, cx| {
-            this.address_generation = this.address_generation.wrapping_add(1);
-            this._address_validation = None;
-            this.address_pending = false;
-            this.address_error = None;
-            cx.notify();
-        })
-        .detach();
+        cx.observe(&address, |this, _, cx| this.address_changed(cx))
+            .detach();
         cx.observe(&icons, |_, _, cx| cx.notify()).detach();
         let preferences = cx
             .try_global::<crate::settings::SharedPreferences>()
@@ -460,8 +454,7 @@ impl FolderView {
             editing_address: false,
             address_error: None,
             address_pending: false,
-            address_generation: 0,
-            _address_validation: None,
+            address_state: Default::default(),
             volumes,
             volume_snapshot_version,
             volume_seq,
@@ -858,6 +851,15 @@ impl FolderView {
     }
 
     fn finish_launch(&mut self, cx: &mut Context<Self>) {
+        // Later batches and automatic gallery layout can move a revealed file.
+        if self.launch_selection
+            && let Some(ix) = self.selected
+            && self
+                .selected_entry()
+                .is_some_and(|e| Some(&e.name) == self.launch_reveal.as_ref())
+        {
+            self.scroll_to_entry(ix, ScrollStrategy::Center);
+        }
         if self.launch_selection && self.pending_select.is_some() {
             self.notice = Some("指定された項目が見つからないため、親フォルダーを開きました".into());
         }
@@ -1173,7 +1175,11 @@ impl FolderView {
         if !same {
             self.history.push(location.clone(), self.selected_name());
         }
+        let filtered = same && !self.loading && self.search_active();
         self.clear_query(window, cx);
+        if filtered {
+            self.rebuild_visible(None);
+        }
         if same
             && !self.loading
             && let Some(name) = select.as_deref()
@@ -1720,88 +1726,6 @@ impl FolderView {
         cx.notify();
     }
 
-    pub fn cancel_address(&mut self, cx: &mut Context<Self>) {
-        self.editing_address = false;
-        self.address_error = None;
-        self.address_pending = false;
-        self.address_generation = self.address_generation.wrapping_add(1);
-        self._address_validation = None;
-        cx.notify();
-    }
-    fn edit_address(&mut self, _: &EditAddress, window: &mut Window, cx: &mut Context<Self>) {
-        self.close_display_settings(cx);
-        let text = self
-            .path()
-            .map(|p| p.display().to_string())
-            .unwrap_or_default();
-        self.address
-            .update(cx, |input, cx| input.set_text(text, true, window, cx));
-        self.editing_address = true;
-        window.focus(&self.address.focus_handle(cx), cx);
-        cx.notify();
-    }
-    fn submit_address(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.address.read(cx).is_composing() || self.address_pending {
-            return;
-        }
-        let home = platform::home_dir();
-        let result = resolve_address(
-            &self.address.read(cx).content,
-            self.path().unwrap_or(&home),
-            &home,
-        );
-        let path = match result {
-            Ok(path) => path,
-            Err(message) => {
-                self.address_error = Some(message);
-                cx.notify();
-                return;
-            }
-        };
-        self.address_generation = self.address_generation.wrapping_add(1);
-        let generation = self.address_generation;
-        self.address_pending = true;
-        self.address_error = None;
-        let candidate = path.clone();
-        let validate = cx.background_executor().spawn(async move {
-            std::fs::metadata(candidate).and_then(|metadata| {
-                if metadata.is_dir() {
-                    Ok(())
-                } else {
-                    Err(std::io::Error::other("フォルダーではありません"))
-                }
-            })
-        });
-        self._address_validation = Some(cx.spawn_in(window, async move |view, cx| {
-            let result = validate.await;
-            let _ = view.update_in(cx, |this, window, cx| {
-                if this.address_generation != generation || !this.editing_address {
-                    return;
-                }
-                this.address_pending = false;
-                match result {
-                    Ok(()) => {
-                        this.editing_address = false;
-                        this.address_error = None;
-                        window.focus(&this.focus, cx);
-                        this.navigate_to(path, window, cx);
-                    }
-                    Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
-                        // Attempt the requested location through the listing path so the denial
-                        // retains its kind and offers the same recovery UI as sidebar navigation.
-                        this.editing_address = false;
-                        window.focus(&this.focus, cx);
-                        this.navigate_to(path, window, cx);
-                    }
-                    Err(error) => {
-                        this.address_error = Some(format!("開けませんでした: {error}"));
-                    }
-                }
-                cx.notify();
-            });
-        }));
-        cx.notify();
-    }
     fn theme(&self, window: &Window) -> Theme {
         Theme::resolve(self.mode, window.appearance())
     }
