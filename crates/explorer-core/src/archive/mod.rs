@@ -78,7 +78,7 @@ pub fn inspect(path: &Path, cancel: &CancelToken) -> Result<ArchiveIndex, String
         ArchiveFormat::Zip => zip::inspect(reader, cancel)?,
         ArchiveFormat::SevenZip => seven_zip::inspect(reader, cancel)?,
     };
-    validate_entries(&entries)?;
+    validate_entries(&entries, cancel)?;
     check_cancel(cancel)?;
     verify_source_unchanged(
         path,
@@ -279,16 +279,28 @@ fn select_entries(
     Ok((selected, total))
 }
 
-fn validate_entries(entries: &[ArchiveEntry]) -> Result<(), String> {
-    if entries.len() > MAX_ENTRIES {
-        return Err("圧縮ファイルの項目数が上限（100,000）を超えています".into());
+fn validate_entries<'a>(
+    entries: impl IntoIterator<Item = &'a ArchiveEntry>,
+    cancel: &CancelToken,
+) -> Result<(), String> {
+    use std::collections::hash_map::Entry;
+    #[derive(Clone, Copy)]
+    enum Kind {
+        Implicit,
+        Directory,
+        File,
     }
+    use Kind::*;
+
     let mut names = 0usize;
     let mut total = 0u64;
-    let mut used = HashMap::<String, bool>::new();
-    let mut spelling = HashMap::<String, String>::new();
+    let mut seen = HashMap::<String, (&str, Kind)>::new();
     let mut spelling_bytes = 0usize;
-    for entry in entries {
+    for (index, entry) in entries.into_iter().enumerate() {
+        check_cancel(cancel)?;
+        if index >= MAX_ENTRIES {
+            return Err("圧縮ファイルの項目数が上限（100,000）を超えています".into());
+        }
         if paths::normalize(&entry.path)? != entry.path {
             return Err("圧縮ファイルの項目名が不正です".into());
         }
@@ -306,45 +318,48 @@ fn validate_entries(entries: &[ArchiveEntry]) -> Result<(), String> {
         if entry.is_dir && entry.size != 0 {
             return Err("データを持つフォルダー項目には対応していません".into());
         }
-        let key = entry.path.to_uppercase();
-        if used.insert(key, entry.is_dir).is_some() {
-            return Err(format!("重複する項目名があります: {}", entry.path));
-        }
         let mut component = entry.path.as_str();
+        let mut kind = if entry.is_dir { Directory } else { File };
         loop {
-            let key = component.to_uppercase();
-            if spelling
-                .get(&key)
-                .is_some_and(|previous| previous != component)
-            {
-                return Err(format!(
-                    "大文字・小文字で衝突する項目名があります: {component}"
-                ));
-            }
-            if !spelling.contains_key(&key) {
-                spelling_bytes = spelling_bytes
-                    .checked_add(key.len() + component.len())
-                    .ok_or("項目名が長すぎます")?;
-                if spelling_bytes > 2 * MAX_NAMES_BYTES {
-                    return Err("圧縮ファイルのフォルダー構造が上限（32MiB）を超えています".into());
+            match seen.entry(component.to_uppercase()) {
+                Entry::Vacant(slot) => {
+                    spelling_bytes = spelling_bytes
+                        .checked_add(slot.key().len() + component.len())
+                        .ok_or("項目名が長すぎます")?;
+                    if spelling_bytes > 2 * MAX_NAMES_BYTES {
+                        return Err(
+                            "圧縮ファイルのフォルダー構造が上限（32MiB）を超えています".into()
+                        );
+                    }
+                    slot.insert((component, kind));
                 }
-                spelling.insert(key, component.to_owned());
+                Entry::Occupied(mut slot) => {
+                    let (spelling, previous) = slot.get_mut();
+                    if *spelling != component {
+                        return Err(format!(
+                            "大文字・小文字で衝突する項目名があります: {component}"
+                        ));
+                    }
+                    // A child can precede its directory. Only one explicit entry is legal.
+                    match (*previous, kind) {
+                        (Implicit, Directory) => *previous = Directory,
+                        (Directory | Implicit, Implicit) => (),
+                        (Implicit, File) | (File, Implicit) => {
+                            return Err(format!(
+                                "ファイルとフォルダーの名前が衝突しています: {component}"
+                            ));
+                        }
+                        _ => return Err(format!("重複する項目名があります: {component}")),
+                    }
+                    // The first visit to this exact path also validated all its parents.
+                    break;
+                }
             }
             let Some((parent, _)) = component.rsplit_once('/') else {
                 break;
             };
             component = parent;
-        }
-    }
-    for entry in entries {
-        let mut parent = entry.path.as_str();
-        while let Some((prefix, _)) = parent.rsplit_once('/') {
-            if used.get(&prefix.to_uppercase()) == Some(&false) {
-                return Err(format!(
-                    "ファイルとフォルダーの名前が衝突しています: {prefix}"
-                ));
-            }
-            parent = prefix;
+            kind = Implicit;
         }
     }
     Ok(())
@@ -476,7 +491,7 @@ fn source_plan(
             },
         });
     }
-    validate_entries(&result.iter().map(|s| s.entry.clone()).collect::<Vec<_>>())?;
+    validate_entries(result.iter().map(|s| &s.entry), cancel)?;
     result.sort_by(|a, b| a.entry.path.cmp(&b.entry.path));
     Ok(result)
 }

@@ -154,17 +154,40 @@ fn rejects_unsafe_paths_duplicates_and_expansion_limits() {
         assert!(paths::normalize(name).is_err(), "{name}");
     }
     assert_eq!(paths::normalize("a\\b.txt").unwrap(), "a/b.txt");
-    assert!(validate_entries(&[entry("A", false, 1), entry("a", false, 2)]).is_err());
-    assert!(validate_entries(&[entry("a", false, 1), entry("a/b", false, 2)]).is_err());
-    assert!(validate_entries(&[entry("large", false, MAX_MEMBER_BYTES + 1)]).is_err());
+    let cancel = CancelToken::new();
+    let validate = |entries: &[ArchiveEntry]| validate_entries(entries, &cancel);
+    assert!(validate(&[entry("A", false, 1), entry("a", false, 2)]).is_err());
+    assert!(validate(&[entry("a", false, 1), entry("a/b", false, 2)]).is_err());
+    assert!(validate(&[entry("large", false, MAX_MEMBER_BYTES + 1)]).is_err());
     assert!(
-        validate_entries(
+        validate(
             &(0..5)
                 .map(|i| entry(&format!("{i}"), false, MAX_MEMBER_BYTES))
                 .collect::<Vec<_>>()
         )
         .is_err()
     );
+}
+
+#[test]
+fn implicit_directories_allow_one_matching_explicit_entry_in_either_order() {
+    let cancel = CancelToken::new();
+    let children = [entry("a/b/c", false, 1), entry("a/b/d", false, 2)];
+    for (parent, valid) in [
+        (entry("a/b", true, 0), true),
+        (entry("a/B", true, 0), false),
+        (entry("a", false, 1), false),
+    ] {
+        let entries = [&children[0], &children[1], &parent];
+        assert_eq!(validate_entries(entries, &cancel).is_ok(), valid);
+        assert_eq!(
+            validate_entries(entries.into_iter().rev(), &cancel).is_ok(),
+            valid
+        );
+        assert!(validate_entries(entries.into_iter().chain([&parent]), &cancel).is_err());
+    }
+    cancel.cancel();
+    assert!(validate_entries(&children, &cancel).is_err());
 }
 
 #[test]
