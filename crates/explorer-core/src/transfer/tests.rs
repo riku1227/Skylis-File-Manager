@@ -135,6 +135,70 @@ fn copy_regular_file_is_exclusive_by_default_and_handles_conflict_actions() {
 }
 
 #[test]
+fn changed_destination_needs_fresh_approval_even_after_replace_all() {
+    for (mode, replace_all) in [
+        (TransferMode::Copy, false),
+        (TransferMode::Copy, true),
+        (TransferMode::Move, false),
+        (TransferMode::Move, true),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("item.txt");
+        let destination = dir.path().join("dst");
+        fs::create_dir(&destination).unwrap();
+        let target = destination.join("item.txt");
+        fs::write(&source, b"new").unwrap();
+        fs::write(&target, b"old").unwrap();
+
+        let mut first = true;
+        let mut obs = MockObserver::new(|prompt| {
+            let TransferPrompt::FileConflict {
+                allow_apply_to_all,
+                allow_replace,
+                ..
+            } = prompt
+            else {
+                panic!("expected a file conflict");
+            };
+            assert!(allow_replace);
+            assert_eq!(allow_apply_to_all, first);
+            if first {
+                first = false;
+                fs::write(&target, b"changed while waiting").unwrap();
+                Some(PromptDecision {
+                    action: PromptDecisionAction::Replace,
+                    apply_to_all: replace_all,
+                })
+            } else {
+                Some(PromptDecision {
+                    action: PromptDecisionAction::Skip,
+                    apply_to_all: false,
+                })
+            }
+        });
+        let gate = ControlGate::new(CancelToken::new());
+        let item = TransferItem {
+            source: source.clone(),
+            mode,
+        };
+        let result = run_transfer(&[item], &destination, &gate, &mut obs).unwrap();
+        assert_eq!(obs.prompts.len(), 2);
+        assert_eq!(fs::read(&target).unwrap(), b"changed while waiting");
+        assert_eq!(fs::read(&source).unwrap(), b"new");
+        assert_eq!(fs::read_dir(&destination).unwrap().count(), 1);
+        let last = obs.progress.last().unwrap();
+        assert_eq!((last.items_done, last.bytes_done), (1, 3));
+        match mode {
+            TransferMode::Copy => assert_eq!(result.status, TransferStatus::Completed),
+            TransferMode::Move => {
+                assert_eq!(result.status, TransferStatus::CompletedWithIssues);
+                assert!(!result.issues.is_empty());
+            }
+        }
+    }
+}
+
+#[test]
 fn apply_to_all_is_scoped_to_conflict_kind_and_never_crosses_scopes() {
     let dir = tempfile::tempdir().unwrap();
     let src_dir = dir.path().join("src");
@@ -664,14 +728,14 @@ fn prompt_cancel_while_pause_requested_aborts_immediately_without_deadlock() {
 }
 
 #[test]
-fn same_volume_move_keep_both_collision_uses_original_stem_and_replace_swap_reprompts() {
+fn same_volume_move_keep_both_collision_uses_original_stem() {
     let dir = tempfile::tempdir().unwrap();
     let src_dir = dir.path().join("src");
     let dst_dir = dir.path().join("dst");
     fs::create_dir_all(&src_dir).unwrap();
     fs::create_dir_all(&dst_dir).unwrap();
 
-    // Case 1: KeepBoth when hello (2).txt already exists should produce hello (3).txt, never hello (2) (2).txt.
+    // KeepBoth when hello (2).txt already exists should produce hello (3).txt.
     let src_a = src_dir.join("hello.txt");
     fs::write(&src_a, b"moved-a").unwrap();
     fs::write(dst_dir.join("hello.txt"), b"orig-1").unwrap();
@@ -698,49 +762,4 @@ fn same_volume_move_keep_both_collision_uses_original_stem_and_replace_swap_repr
     assert!(!src_a.exists());
     assert_eq!(fs::read(dst_dir.join("hello (3).txt")).unwrap(), b"moved-a");
     assert!(!dst_dir.join("hello (2) (2).txt").exists());
-
-    // Case 2: Swapping destination during a Replace prompt must trigger a re-prompt on same-volume Move.
-    let src_b = src_dir.join("swap.txt");
-    let dst_b = dst_dir.join("swap.txt");
-    fs::write(&src_b, b"new-b").unwrap();
-    fs::write(&dst_b, b"old-b").unwrap();
-
-    let dst_b_for_prompt = dst_b.clone();
-    let mut prompt_count = 0usize;
-    let gate = ControlGate::new(CancelToken::new());
-    let mut obs = MockObserver::new(move |_| {
-        prompt_count += 1;
-        if prompt_count == 1 {
-            // Mutate destination while waiting on the first Replace prompt.
-            fs::write(&dst_b_for_prompt, b"externally-modified-longer").unwrap();
-            Some(PromptDecision {
-                action: PromptDecisionAction::Replace,
-                apply_to_all: false,
-            })
-        } else {
-            Some(PromptDecision {
-                action: PromptDecisionAction::Skip,
-                apply_to_all: false,
-            })
-        }
-    });
-    let summary = run_transfer(
-        &[TransferItem {
-            source: src_b.clone(),
-            mode: TransferMode::Move,
-        }],
-        &dst_dir,
-        &gate,
-        &mut obs,
-    )
-    .unwrap();
-    assert_eq!(
-        obs.prompts.len(),
-        2,
-        "destination swap must trigger a re-prompt"
-    );
-    assert_eq!(summary.status, TransferStatus::CompletedWithIssues);
-    assert!(!summary.issues.is_empty());
-    assert!(src_b.exists());
-    assert_eq!(fs::read(&dst_b).unwrap(), b"externally-modified-longer");
 }

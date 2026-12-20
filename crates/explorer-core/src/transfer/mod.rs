@@ -352,18 +352,7 @@ fn transfer_entry<O: TransferObserver>(
         }
     }
 
-    if src_is_link {
-        return transfer_symlink(
-            engine,
-            source,
-            dst_root,
-            relative,
-            src_identity.as_ref(),
-            mode,
-        );
-    }
-
-    if src_meta.is_dir() {
+    if !src_is_link && src_meta.is_dir() {
         return transfer_directory(
             engine,
             source,
@@ -376,566 +365,223 @@ fn transfer_entry<O: TransferObserver>(
         );
     }
 
-    if src_meta.is_file() {
-        return transfer_regular_file(
-            engine,
-            source,
-            dst_root,
-            relative,
-            &src_meta,
-            src_identity.as_ref(),
-            mode,
-        );
-    }
-
-    Err(format!(
-        "通常のファイルまたはフォルダーではありません: {}",
-        source.display()
-    ))
-}
-
-fn classify_file_conflict(
-    dst_path: &Path,
-    src_identity: Option<&FileIdentity>,
-) -> Option<(ConflictScope, bool, bool, Option<FileIdentity>)> {
-    let existing_meta = fs::symlink_metadata(dst_path).ok()?;
-    let existing_is_link = is_link(dst_path, &existing_meta).unwrap_or(false);
-    let dst_id = FileIdentity::from_path(dst_path, &existing_meta);
-    let same = match (src_identity, &dst_id) {
-        (Some(s), Some(d)) => s.same_object(d),
-        _ => false,
-    };
-    if existing_meta.is_dir() && !existing_is_link {
-        Some((ConflictScope::TypeMismatch, false, true, dst_id))
-    } else if same {
-        Some((ConflictScope::FileOverwrite, false, false, dst_id))
+    let kind = if src_is_link {
+        FileKind::Symlink
+    } else if src_meta.is_file() {
+        FileKind::Regular(&src_meta)
     } else {
-        Some((ConflictScope::FileOverwrite, true, true, dst_id))
-    }
+        return Err(format!(
+            "通常のファイルまたはフォルダーではありません: {}",
+            source.display()
+        ));
+    };
+    transfer_file(engine, source, &dst_path, kind, src_identity.as_ref(), mode)
 }
 
-/// Re-verifies that `dst_path` has not changed type or identity since conflict approval.
-fn verify_approved_replace_target(
-    dst_path: &Path,
-    approved_dst_identity: Option<&FileIdentity>,
-) -> Result<bool, String> {
-    let meta = match fs::symlink_metadata(dst_path) {
-        Ok(m) => m,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(true),
-        Err(_) => return Ok(false),
-    };
-    let dst_is_link = is_link(dst_path, &meta).unwrap_or(false);
-    if meta.is_dir() && !dst_is_link {
-        return Err(format!(
-            "保存先がフォルダーに変更されたため置換を中止しました: {}",
-            dst_path.display()
-        ));
-    }
-    if let Some(expected_dst) = approved_dst_identity {
-        let Some(cur_dst) = FileIdentity::from_path(dst_path, &meta) else {
-            return Ok(false);
-        };
-        if cur_dst != *expected_dst {
-            return Ok(false);
+enum FileKind<'a> {
+    Regular(&'a Metadata),
+    Symlink,
+}
+
+impl FileKind<'_> {
+    fn logical_bytes(&self) -> u64 {
+        match self {
+            Self::Regular(meta) => meta.len(),
+            Self::Symlink => 0,
         }
     }
-    Ok(true)
+
+    fn stage<O: TransferObserver>(
+        &self,
+        engine: &mut Engine<'_, O>,
+        source: &Path,
+        parent: &Path,
+        durable_sync: bool,
+    ) -> io::Result<StagingGuard> {
+        let seq = STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
+        let mut guard = StagingGuard::unarmed(unique_staging_path(parent, seq));
+        match self {
+            Self::Symlink => {
+                copy_symlink(source, guard.path())?;
+                guard.arm();
+            }
+            Self::Regular(meta) => {
+                let gate = engine.gate;
+                let progress = &engine.progress;
+                let observer = &mut *engine.observer;
+                copy_regular_file_to_staging(
+                    source,
+                    &mut guard,
+                    meta,
+                    durable_sync,
+                    gate,
+                    progress,
+                    &mut || observer.on_progress(progress.snapshot(gate.active_elapsed())),
+                )?;
+            }
+        }
+        Ok(guard)
+    }
 }
 
-fn transfer_symlink<O: TransferObserver>(
+enum FileAction {
+    Exclusive,
+    KeepBoth(PathBuf),
+    Replace(FileIdentity),
+    Skip,
+    Cancel,
+}
+
+fn file_action<O: TransferObserver>(
     engine: &mut Engine<'_, O>,
     source: &Path,
-    dst_root: &Path,
-    relative: &Path,
+    destination: &Path,
     src_identity: Option<&FileIdentity>,
-    mode: TransferMode,
-) -> Result<EntryOutcome, String> {
-    let original_dst_path = dst_root.join(relative);
-    let mut dst_path = original_dst_path.clone();
-    let mut approved_replace = false;
-    let mut approved_dst_identity: Option<FileIdentity> = None;
-    let mut keep_both = false;
-
-    if let Some((scope, allow_replace, allow_apply_to_all, pre_dst_id)) =
-        classify_file_conflict(&dst_path, src_identity)
-    {
-        let decision = engine.ask_prompt(TransferPrompt::FileConflict {
-            source: source.to_path_buf(),
-            destination: dst_path.clone(),
-            scope,
-            allow_replace,
-            allow_apply_to_all,
-        });
-        if decision.action == PromptDecisionAction::Cancel || !engine.gate.check_or_wait() {
-            return Ok(EntryOutcome::Aborted);
+    require_fresh_approval: bool,
+) -> Result<FileAction, String> {
+    let meta = match fs::symlink_metadata(destination) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(FileAction::Exclusive),
+        Err(e) => {
+            return Err(format!(
+                "保存先の確認に失敗しました: {}: {e}",
+                destination.display()
+            ));
         }
-        match decision.action {
-            PromptDecisionAction::Skip => {
-                if mode == TransferMode::Move {
-                    engine.record_move_skipped(source);
-                }
-                engine.progress.record_item_done();
-                return Ok(EntryOutcome::Skipped);
-            }
-            PromptDecisionAction::KeepBoth => {
-                keep_both = true;
-                dst_path = next_available_path(&original_dst_path)?;
-            }
-            PromptDecisionAction::Replace if allow_replace => {
-                approved_replace = true;
-                approved_dst_identity = pre_dst_id;
-                keep_both = false;
-            }
-            _ => {
-                if mode == TransferMode::Move {
-                    engine.record_move_skipped(source);
-                }
-                engine.progress.record_item_done();
-                return Ok(EntryOutcome::Skipped);
-            }
-        }
-    }
-
-    // Same-volume Move fast path for symlinks/junctions after KeepBoth or approved Replace.
-    if mode == TransferMode::Move {
-        if !engine.gate.check_or_wait() {
-            return Ok(EntryOutcome::Aborted);
-        }
-        let mut can_rename = true;
-        if approved_replace
-            && !verify_approved_replace_target(&dst_path, approved_dst_identity.as_ref())?
-        {
-            approved_replace = false;
-            approved_dst_identity = None;
-            can_rename = false;
-        }
-        if can_rename {
-            let rename_attempt = if approved_replace {
-                rename_replace_approved(source, &dst_path)
-            } else {
-                rename_exclusive(source, &dst_path)
-            };
-            match rename_attempt {
-                Ok(()) => {
-                    if let Some(parent) = dst_path.parent() {
-                        engine.track_modified(parent.to_path_buf());
-                    }
-                    engine.track_removed(source.to_path_buf());
-                    engine.progress.record_item_done();
-                    engine.emit_progress();
-                    return Ok(EntryOutcome::Completed);
-                }
-                Err(e) if is_cross_device_error(&e) => {}
-                Err(e) if !approved_replace && e.kind() == io::ErrorKind::AlreadyExists => {}
-                Err(e) => {
-                    return Err(format!(
-                        "リンクを移動できませんでした: {}: {e}",
-                        source.display()
-                    ));
-                }
-            }
-        }
-    }
-
-    if !engine.gate.check_or_wait() {
-        return Ok(EntryOutcome::Aborted);
-    }
-
-    // Stage the new symlink atomically before publishing; arm guard ONLY after creation succeeds.
-    let parent = dst_path
-        .parent()
-        .ok_or_else(|| "保存先の親フォルダーが不正です".to_string())?
-        .to_path_buf();
-    let seq = STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
-    let mut guard = StagingGuard::unarmed(unique_staging_path(&parent, seq));
-    copy_symlink(source, guard.path())
-        .map_err(|e| format!("シンボリックリンクの複製に失敗しました: {e}"))?;
-    guard.arm();
-
-    loop {
-        if !engine.gate.check_or_wait() {
-            return Ok(EntryOutcome::Aborted);
-        }
-        if approved_replace
-            && !verify_approved_replace_target(&dst_path, approved_dst_identity.as_ref())?
-        {
-            approved_replace = false;
-            approved_dst_identity = None;
-            keep_both = false;
-            continue;
-        }
-
-        let publish_res = if approved_replace {
-            rename_replace_approved(guard.path(), &dst_path)
+    };
+    let is_directory = meta.is_dir()
+        && !is_link(destination, &meta).map_err(|e| format!("宛先の確認に失敗しました: {e}"))?;
+    // Capture the identity before waiting for the prompt. An unidentifiable
+    // target can still be skipped or kept alongside the new file.
+    let replace_target = FileIdentity::from_path(destination, &meta)
+        .filter(|dst| !is_directory && src_identity.is_some_and(|src| !src.same_object(dst)));
+    let decision = engine.ask_prompt(TransferPrompt::FileConflict {
+        source: source.to_path_buf(),
+        destination: destination.to_path_buf(),
+        scope: if is_directory {
+            ConflictScope::TypeMismatch
         } else {
-            rename_exclusive(guard.path(), &dst_path)
-        };
-        match publish_res {
-            Ok(()) => {
-                guard.disarm();
-                if mode == TransferMode::Move {
-                    sync_parent_dir(&parent);
-                }
-                engine.track_modified(parent.to_path_buf());
-                break;
-            }
-            Err(e) if !approved_replace && e.kind() == io::ErrorKind::AlreadyExists => {
-                if keep_both {
-                    dst_path = next_available_path(&original_dst_path)?;
-                    continue;
-                }
-                let (scope, allow_replace, allow_apply_to_all, pre_dst_id) =
-                    classify_file_conflict(&dst_path, src_identity).unwrap_or((
-                        ConflictScope::FileOverwrite,
-                        true,
-                        true,
-                        None,
-                    ));
-                let decision = engine.ask_prompt(TransferPrompt::FileConflict {
-                    source: source.to_path_buf(),
-                    destination: dst_path.clone(),
-                    scope,
-                    allow_replace,
-                    allow_apply_to_all,
-                });
-                if decision.action == PromptDecisionAction::Cancel || !engine.gate.check_or_wait() {
-                    return Ok(EntryOutcome::Aborted);
-                }
-                match decision.action {
-                    PromptDecisionAction::Skip => {
-                        if mode == TransferMode::Move {
-                            engine.record_move_skipped(source);
-                        }
-                        engine.progress.record_item_done();
-                        return Ok(EntryOutcome::Skipped);
-                    }
-                    PromptDecisionAction::KeepBoth => {
-                        keep_both = true;
-                        dst_path = next_available_path(&original_dst_path)?;
-                    }
-                    PromptDecisionAction::Replace if allow_replace => {
-                        approved_replace = true;
-                        approved_dst_identity = pre_dst_id;
-                        keep_both = false;
-                    }
-                    _ => {
-                        if mode == TransferMode::Move {
-                            engine.record_move_skipped(source);
-                        }
-                        engine.progress.record_item_done();
-                        return Ok(EntryOutcome::Skipped);
-                    }
-                }
-            }
-            Err(e) => {
-                return Err(format!(
-                    "シンボリックリンクの確定に失敗しました: {}: {e}",
-                    dst_path.display()
-                ));
-            }
-        }
+            ConflictScope::FileOverwrite
+        },
+        allow_replace: replace_target.is_some(),
+        allow_apply_to_all: !require_fresh_approval && (is_directory || replace_target.is_some()),
+    });
+    if decision.action == PromptDecisionAction::Cancel || !engine.gate.check_or_wait() {
+        return Ok(FileAction::Cancel);
     }
-
-    let mut source_removed = true;
-    if mode == TransferMode::Move {
-        if !engine.gate.check_or_wait() {
-            return Ok(EntryOutcome::Aborted);
+    Ok(match decision.action {
+        PromptDecisionAction::KeepBoth => FileAction::KeepBoth(next_available_path(destination)?),
+        PromptDecisionAction::Replace => {
+            replace_target.map_or(FileAction::Skip, FileAction::Replace)
         }
-        source_removed = verify_and_remove_source_entry(engine, source, src_identity);
-    }
-
-    engine.progress.record_item_done();
-    engine.emit_progress();
-    Ok(if source_removed {
-        EntryOutcome::Completed
-    } else {
-        EntryOutcome::Skipped
+        _ => FileAction::Skip,
     })
 }
 
-fn transfer_regular_file<O: TransferObserver>(
+/// A direct move and a staged copy use the same publication rules. Keep the
+/// owned staging file through late conflicts so retries never copy data twice.
+fn transfer_file<O: TransferObserver>(
     engine: &mut Engine<'_, O>,
     source: &Path,
-    dst_root: &Path,
-    relative: &Path,
-    src_meta: &Metadata,
+    destination: &Path,
+    kind: FileKind<'_>,
     src_identity: Option<&FileIdentity>,
     mode: TransferMode,
 ) -> Result<EntryOutcome, String> {
-    let original_dst_path = dst_root.join(relative);
-    let mut dst_path = original_dst_path.clone();
-    let mut approved_replace = false;
-    let mut approved_dst_identity: Option<FileIdentity> = None;
-    let mut keep_both = false;
-
-    if let Some((scope, allow_replace, allow_apply_to_all, pre_dst_id)) =
-        classify_file_conflict(&dst_path, src_identity)
-    {
-        let decision = engine.ask_prompt(TransferPrompt::FileConflict {
-            source: source.to_path_buf(),
-            destination: dst_path.clone(),
-            scope,
-            allow_replace,
-            allow_apply_to_all,
-        });
-        if decision.action == PromptDecisionAction::Cancel || !engine.gate.check_or_wait() {
-            return Ok(EntryOutcome::Aborted);
-        }
-        match decision.action {
-            PromptDecisionAction::Skip => {
-                if mode == TransferMode::Move {
-                    engine.record_move_skipped(source);
-                }
-                engine.progress.record_logical_bytes(src_meta.len());
-                engine.progress.record_item_done();
-                return Ok(EntryOutcome::Skipped);
-            }
-            PromptDecisionAction::KeepBoth => {
-                keep_both = true;
-                dst_path = next_available_path(&original_dst_path)?;
-            }
-            PromptDecisionAction::Replace if allow_replace => {
-                approved_replace = true;
-                // Record destination identity captured BEFORE the prompt so swaps during
-                // prompt wait are detected prior to replace.
-                approved_dst_identity = pre_dst_id;
-                keep_both = false;
-            }
-            _ => {
-                if mode == TransferMode::Move {
-                    engine.record_move_skipped(source);
-                }
-                engine.progress.record_logical_bytes(src_meta.len());
-                engine.progress.record_item_done();
-                return Ok(EntryOutcome::Skipped);
-            }
-        }
-    }
-
-    // Same-volume Move fast path (with retry loop for KeepBoth collisions and TOCTOU check for Replace).
-    if mode == TransferMode::Move {
-        loop {
-            if !engine.gate.check_or_wait() {
-                return Ok(EntryOutcome::Aborted);
-            }
-            if approved_replace
-                && !verify_approved_replace_target(&dst_path, approved_dst_identity.as_ref())?
-            {
-                // Destination changed since approval: revoke approval and re-check/re-prompt
-                // inside the same-volume Move loop instead of falling back to physical copy.
-                approved_replace = false;
-                approved_dst_identity = None;
-                keep_both = false;
-                continue;
-            }
-            let rename_attempt = if approved_replace {
-                rename_replace_approved(source, &dst_path)
-            } else {
-                rename_exclusive(source, &dst_path)
-            };
-            match rename_attempt {
-                Ok(()) => {
-                    if let Some(parent) = dst_path.parent() {
-                        engine.track_modified(parent.to_path_buf());
-                    }
-                    engine.track_removed(source.to_path_buf());
-                    engine.progress.record_logical_bytes(src_meta.len());
-                    engine.progress.record_item_done();
-                    engine.emit_progress();
-                    return Ok(EntryOutcome::Completed);
-                }
-                Err(e) if is_cross_device_error(&e) => break,
-                Err(e) if !approved_replace && e.kind() == io::ErrorKind::AlreadyExists => {
-                    if keep_both {
-                        // Retry next candidate from original path if KeepBoth collided concurrently.
-                        dst_path = next_available_path(&original_dst_path)?;
-                        continue;
-                    }
-                    let (scope, allow_replace, allow_apply_to_all, pre_dst_id) =
-                        classify_file_conflict(&dst_path, src_identity).unwrap_or((
-                            ConflictScope::FileOverwrite,
-                            true,
-                            true,
-                            None,
-                        ));
-                    let decision = engine.ask_prompt(TransferPrompt::FileConflict {
-                        source: source.to_path_buf(),
-                        destination: dst_path.clone(),
-                        scope,
-                        allow_replace,
-                        allow_apply_to_all,
-                    });
-                    if decision.action == PromptDecisionAction::Cancel
-                        || !engine.gate.check_or_wait()
-                    {
-                        return Ok(EntryOutcome::Aborted);
-                    }
-                    match decision.action {
-                        PromptDecisionAction::Skip => {
-                            engine.record_move_skipped(source);
-                            engine.progress.record_logical_bytes(src_meta.len());
-                            engine.progress.record_item_done();
-                            return Ok(EntryOutcome::Skipped);
-                        }
-                        PromptDecisionAction::KeepBoth => {
-                            keep_both = true;
-                            dst_path = next_available_path(&original_dst_path)?;
-                        }
-                        PromptDecisionAction::Replace if allow_replace => {
-                            approved_replace = true;
-                            approved_dst_identity = pre_dst_id;
-                            keep_both = false;
-                        }
-                        _ => {
-                            engine.record_move_skipped(source);
-                            engine.progress.record_logical_bytes(src_meta.len());
-                            engine.progress.record_item_done();
-                            return Ok(EntryOutcome::Skipped);
-                        }
-                    }
-                }
-                Err(e) => {
-                    return Err(format!("移動できませんでした: {}: {e}", source.display()));
-                }
-            }
-        }
-    }
-
-    // Stage 1: Copy data into a unique staging file; arm StagingGuard ONLY after creation succeeds.
-    let parent = dst_path
+    let parent = destination
         .parent()
-        .ok_or_else(|| "保存先の親フォルダーが不正です".to_string())?
-        .to_path_buf();
-    let seq = STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
-    let staging_path = unique_staging_path(&parent, seq);
-    let mut guard = StagingGuard::unarmed(staging_path);
-    let durable_sync = mode == TransferMode::Move;
+        .ok_or("保存先の親フォルダーが不正です")?;
+    let moving = mode == TransferMode::Move;
+    let mut need_copy = !moving;
+    let mut staged = None;
+    let mut action = file_action(engine, source, destination, src_identity, false)?;
 
-    let copy_res = {
-        let gate = engine.gate;
-        let progress = &engine.progress;
-        let observer = &mut *engine.observer;
-        let mut emit = || {
-            observer.on_progress(progress.snapshot(gate.active_elapsed()));
-        };
-        copy_regular_file_to_staging(
-            source,
-            &mut guard,
-            src_meta,
-            durable_sync,
-            gate,
-            progress,
-            &mut emit,
-        )
-    };
-    if let Err(err) = copy_res {
-        if engine.gate.is_cancelled() || err.kind() == io::ErrorKind::Interrupted {
-            return Ok(EntryOutcome::Aborted);
-        }
-        return Err(format!("コピーに失敗しました: {}: {err}", source.display()));
-    }
-
-    // Stage 2: Publish staging file (exclusive by default; re-verify type/identity before replace).
     loop {
+        let (target, approved) = match &action {
+            FileAction::Cancel => return Ok(EntryOutcome::Aborted),
+            FileAction::Skip => {
+                if moving {
+                    engine.record_move_skipped(source);
+                }
+                if staged.is_none() {
+                    engine.progress.record_logical_bytes(kind.logical_bytes());
+                }
+                engine.progress.record_item_done();
+                return Ok(EntryOutcome::Skipped);
+            }
+            FileAction::Exclusive => (destination, None),
+            FileAction::KeepBoth(path) => (path.as_path(), None),
+            FileAction::Replace(identity) => (destination, Some(identity)),
+        };
+
         if !engine.gate.check_or_wait() {
             return Ok(EntryOutcome::Aborted);
         }
-        if approved_replace
-            && !verify_approved_replace_target(&dst_path, approved_dst_identity.as_ref())?
-        {
-            approved_replace = false;
-            approved_dst_identity = None;
-            keep_both = false;
+        if need_copy && staged.is_none() {
+            staged = Some(match kind.stage(engine, source, parent, moving) {
+                Ok(guard) => guard,
+                Err(e) if engine.gate.is_cancelled() || e.kind() == io::ErrorKind::Interrupted => {
+                    return Ok(EntryOutcome::Aborted);
+                }
+                Err(e) => return Err(format!("コピーに失敗しました: {}: {e}", source.display())),
+            });
             continue;
         }
 
-        let publish_res = if approved_replace {
-            rename_replace_approved(guard.path(), &dst_path)
-        } else {
-            rename_exclusive(guard.path(), &dst_path)
-        };
-        match publish_res {
-            Ok(()) => {
-                guard.disarm();
-                if durable_sync {
-                    sync_parent_dir(&parent);
-                }
-                engine.track_modified(parent.to_path_buf());
-                break;
+        let from = staged.as_ref().map_or(source, StagingGuard::path);
+        let result = if let Some(expected) = approved {
+            let current = fs::symlink_metadata(target)
+                .ok()
+                .and_then(|meta| FileIdentity::from_path(target, &meta));
+            if current.as_ref() != Some(expected) {
+                // A previous Replace All must not authorize a swapped target.
+                // If it disappeared, return to exclusive publication.
+                action = file_action(engine, source, destination, src_identity, true)?;
+                continue;
             }
-            Err(e) if !approved_replace && e.kind() == io::ErrorKind::AlreadyExists => {
-                if keep_both {
-                    dst_path = next_available_path(&original_dst_path)?;
-                    continue;
-                }
-                let (scope, allow_replace, allow_apply_to_all, pre_dst_id) =
-                    classify_file_conflict(&dst_path, src_identity).unwrap_or((
-                        ConflictScope::FileOverwrite,
-                        true,
-                        true,
-                        None,
-                    ));
-                let decision = engine.ask_prompt(TransferPrompt::FileConflict {
-                    source: source.to_path_buf(),
-                    destination: dst_path.clone(),
-                    scope,
-                    allow_replace,
-                    allow_apply_to_all,
-                });
-                if decision.action == PromptDecisionAction::Cancel || !engine.gate.check_or_wait() {
-                    return Ok(EntryOutcome::Aborted);
-                }
-                match decision.action {
-                    PromptDecisionAction::Skip => {
-                        if mode == TransferMode::Move {
-                            engine.record_move_skipped(source);
-                        }
-                        engine.progress.record_item_done();
-                        return Ok(EntryOutcome::Skipped);
-                    }
-                    PromptDecisionAction::KeepBoth => {
-                        keep_both = true;
-                        dst_path = next_available_path(&original_dst_path)?;
-                    }
-                    PromptDecisionAction::Replace if allow_replace => {
-                        approved_replace = true;
-                        approved_dst_identity = pre_dst_id;
-                        keep_both = false;
-                    }
-                    _ => {
-                        if mode == TransferMode::Move {
-                            engine.record_move_skipped(source);
-                        }
-                        engine.progress.record_item_done();
-                        return Ok(EntryOutcome::Skipped);
-                    }
-                }
+            rename_replace_approved(from, target)
+        } else {
+            rename_exclusive(from, target)
+        };
+        match result {
+            Ok(()) => break,
+            Err(e) if staged.is_none() && is_cross_device_error(&e) => need_copy = true,
+            Err(e) if approved.is_none() && e.kind() == io::ErrorKind::AlreadyExists => {
+                action = if matches!(action, FileAction::KeepBoth(_)) {
+                    FileAction::KeepBoth(next_available_path(destination)?)
+                } else {
+                    file_action(engine, source, destination, src_identity, true)?
+                };
             }
             Err(e) => {
                 return Err(format!(
                     "保存先への確定に失敗しました: {}: {e}",
-                    dst_path.display()
+                    target.display()
                 ));
             }
         }
     }
 
-    // Stage 3: For cross-volume Move, verify source identity & unmodified state before unlinking.
-    let mut source_removed = true;
-    if mode == TransferMode::Move {
-        if !engine.gate.check_or_wait() {
-            return Ok(EntryOutcome::Aborted);
+    engine.track_modified(parent.to_path_buf());
+    let mut outcome = EntryOutcome::Completed;
+    if let Some(mut guard) = staged {
+        guard.disarm();
+        if moving {
+            sync_parent_dir(parent);
+            if !engine.gate.check_or_wait() {
+                return Ok(EntryOutcome::Aborted);
+            }
+            if !verify_and_remove_source_entry(engine, source, src_identity) {
+                outcome = EntryOutcome::Skipped;
+            }
         }
-        source_removed = verify_and_remove_source_entry(engine, source, src_identity);
+    } else {
+        engine.track_removed(source.to_path_buf());
+        engine.progress.record_logical_bytes(kind.logical_bytes());
     }
-
     engine.progress.record_item_done();
     engine.emit_progress();
-    Ok(if source_removed {
-        EntryOutcome::Completed
-    } else {
-        EntryOutcome::Skipped
-    })
+    Ok(outcome)
 }
 
 fn create_unique_dir(original_dst: &Path, relative: &Path) -> Result<(PathBuf, PathBuf), String> {
