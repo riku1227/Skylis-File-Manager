@@ -1,8 +1,54 @@
 //! Atomic, no-overwrite name operations, executed only by a worker.
 use std::path::{Path, PathBuf};
 
+use crate::naming::Preset;
 pub(super) use crate::naming::{NewItem, validate_name};
 const MAX_NEW_ITEM_ATTEMPTS: u32 = 1000;
+
+/// Probe only the six patterns, including names the current listing may hide.
+/// A preview is never a reservation. Recheck exclusively on creation.
+pub(super) fn folder_previews(
+    parent: &Path,
+    cancelled: impl Fn() -> bool,
+) -> Vec<(Preset, String)> {
+    let time = chrono::Local::now().naive_local();
+    let parent_name = parent.file_name().and_then(|name| name.to_str());
+    let mut rows = Vec::new();
+    for (preset, _) in Preset::ALL {
+        let pattern = preset.pattern(NewItem::Folder);
+        for n in 1..=MAX_NEW_ITEM_ATTEMPTS {
+            if cancelled() {
+                return Vec::new();
+            }
+            let Ok(name) = crate::naming::candidate(NewItem::Folder, pattern, parent_name, time, n)
+            else {
+                // For example, a drive root has no parent name.
+                break;
+            };
+            match std::fs::symlink_metadata(parent.join(&name)) {
+                Ok(_) => continue,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    rows.push((preset, name));
+                }
+                Err(_) => {}
+            }
+            break;
+        }
+    }
+    rows
+}
+
+pub(super) fn create_previewed_folder(parent: &Path, name: &str) -> Result<PathBuf, String> {
+    validate_name(name)?;
+    let target = parent.join(name);
+    match std::fs::create_dir(&target) {
+        Ok(()) => Ok(target),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Err(format!(
+            "「{name}」はすでに存在します。候補を選び直してください"
+        )),
+        Err(error) => Err(format!("作成できませんでした: {error}")),
+    }
+}
 
 /// Creates `kind` under `parent` with the first free default name. Each attempt is an
 /// exclusive create, so an item that appears concurrently is skipped, never overwritten.
@@ -131,6 +177,31 @@ fn rename_exclusive(source: &Path, target: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn naming_previews_skip_taken_names_and_create_only_the_displayed_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().join("制作_{DATE}");
+        std::fs::create_dir(&parent).unwrap();
+        std::fs::write(parent.join("新しいフォルダー"), "keep").unwrap();
+        std::fs::create_dir(parent.join("制作_{DATE}_001")).unwrap();
+        let rows = folder_previews(&parent, || false);
+        assert_eq!(rows.len(), Preset::ALL.len());
+        assert_eq!(rows[0].1, "新しいフォルダー (2)");
+        assert_eq!(rows[5].1, "制作_{DATE}_002");
+        assert_eq!(std::fs::read_dir(&parent).unwrap().count(), 2);
+        std::fs::write(parent.join(&rows[0].1), "raced").unwrap();
+        assert!(create_previewed_folder(&parent, &rows[0].1).is_err());
+        assert!(!parent.join("新しいフォルダー (3)").exists());
+        assert_eq!(std::fs::read(parent.join(&rows[0].1)).unwrap(), b"raced");
+        for ix in [2, 5] {
+            let name = &rows[ix].1;
+            let path = create_previewed_folder(&parent, name).unwrap();
+            assert_eq!(path, parent.join(name));
+            assert!(path.is_dir());
+        }
+        assert!(folder_previews(&parent, || true).is_empty());
+    }
+
     #[test]
     fn naming_uses_first_free_number_and_never_overwrites() {
         let dir = tempfile::tempdir().unwrap();

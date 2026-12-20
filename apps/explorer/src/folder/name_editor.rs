@@ -607,6 +607,17 @@ impl FolderView {
             .try_global::<crate::settings::SharedPreferences>()
             .map(|p| p.0.read(cx).value.naming.get(kind).pattern(kind).to_owned())
             .unwrap_or_else(|| kind.standard().into());
+        self.create_and_edit(
+            move |parent| name_operations::create_from_pattern(parent, kind, &pattern),
+            cx,
+        );
+    }
+
+    pub(super) fn create_and_edit(
+        &mut self,
+        create: impl FnOnce(&Path) -> Result<PathBuf, String> + Send + 'static,
+        cx: &mut Context<Self>,
+    ) {
         if self.descendants.selected.is_some() {
             return;
         }
@@ -622,7 +633,7 @@ impl FolderView {
         let generation = self.cancel.clone();
         let worker = cx
             .background_executor()
-            .spawn(async move { name_operations::create_from_pattern(&parent, kind, &pattern) });
+            .spawn(async move { create(&parent) });
         cx.spawn(async move |view, cx| {
             let result = worker.await;
             let _ = Self::with_owner(&view, cx, |view, _, cx| {

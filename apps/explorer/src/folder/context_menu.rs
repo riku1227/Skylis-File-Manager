@@ -1,6 +1,9 @@
+mod folder_presets;
 use super::name_operations::NewItem;
 use super::*;
+use folder_presets::{FolderPresets, MenuLayout};
 use gpui::{KeyDownEvent, Point, anchored, deferred};
+use std::rc::Rc;
 
 #[derive(Clone)]
 pub(super) struct ContextMenu {
@@ -12,6 +15,20 @@ pub(super) struct ContextMenu {
     /// while the menu is open can never eject the newly mounted volume.
     place_volume_id: Option<platform::VolumeId>,
     active: usize,
+    presets: Option<FolderPresets>,
+    hover: Option<Rc<Task<()>>>,
+}
+
+impl ContextMenu {
+    /// A fading menu keeps its rendered rows but owns no timers or pending I/O.
+    pub(super) fn snapshot(&self) -> Self {
+        let mut snapshot = self.clone();
+        snapshot.hover = None;
+        if let Some(panel) = &mut snapshot.presets {
+            panel.pending = None;
+        }
+        snapshot
+    }
 }
 #[derive(Clone, Copy)]
 pub(super) enum Command {
@@ -46,6 +63,8 @@ pub(crate) fn bind_keys(cx: &mut App) {
     // Let the popup's keyboard handler own these keys instead of the file list.
     cx.bind_keys(
         [
+            "left",
+            "right",
             "up",
             "down",
             "home",
@@ -62,7 +81,7 @@ pub(crate) fn bind_keys(cx: &mut App) {
             "f5",
             "ctrl-r",
         ]
-        .map(|key| gpui::KeyBinding::new(key, gpui::NoAction, Some("PlaceContextMenu"))),
+        .map(|key| gpui::KeyBinding::new(key, gpui::NoAction, Some("ExplorerContextMenu"))),
     );
 }
 
@@ -114,6 +133,8 @@ impl FolderView {
                     place: Some(location.clone()),
                     place_volume_id,
                     active: 0,
+                    presets: None,
+                    hover: None,
                 });
                 w.focus(&view.menu_focus, cx);
                 cx.notify();
@@ -196,6 +217,8 @@ impl FolderView {
             place: None,
             place_volume_id: None,
             active: 0,
+            presets: None,
+            hover: None,
         });
         if event.modifiers.shift && cfg!(windows) && self.path().is_some() {
             self.execute_menu(Command::Shell, window, cx);
@@ -223,6 +246,8 @@ impl FolderView {
             place: None,
             place_volume_id: None,
             active: 0,
+            presets: None,
+            hover: None,
         });
         window.focus(&self.menu_focus, cx);
         cx.notify();
@@ -549,135 +574,206 @@ impl FolderView {
         }
         cx.notify();
     }
-    pub(super) fn render_context_menu(&self, t: Theme, cx: &mut Context<Self>) -> AnyElement {
+    fn menu_key(&mut self, event: &KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
+        let commands = self.menu_commands();
+        let Some(menu) = &mut self.context_menu else {
+            return;
+        };
+        menu.hover = None;
+        let key = event.keystroke.key.as_str();
+        let command = commands.get(menu.active).map(|(_, cmd)| *cmd);
+        match key {
+            "escape" | "left" if menu.presets.is_some() => {
+                menu.presets = None;
+                menu.active = 0;
+            }
+            "escape" | "tab" => {
+                self.context_menu = None;
+                w.focus(&self.focus, cx);
+            }
+            "right" if matches!(command, Some(Command::NewFolder)) => {
+                self.open_presets(true, false, cx);
+            }
+            "enter" | "space" => {
+                if let Some(ix) = menu.presets.as_ref().and_then(|panel| panel.active) {
+                    self.choose_preset(ix, w, cx);
+                } else if let Some(command) = command {
+                    self.execute_menu(command, w, cx);
+                }
+            }
+            "home" | "end" | "up" | "down" => {
+                if let Some(panel) = &mut menu.presets {
+                    panel.active = Some(next_row(key, panel.active, panel.rows().len()));
+                } else {
+                    menu.active = next_row(key, Some(menu.active), commands.len());
+                }
+            }
+            _ => {}
+        }
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    fn hover_command(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let Some(menu) = &mut self.context_menu else {
+            return;
+        };
+        if ix == menu.active {
+            return;
+        }
+        menu.active = ix;
+        if let Some(panel) = &mut menu.presets {
+            panel.active = None;
+            if ix == 0 {
+                menu.hover = None;
+            } else if menu.hover.is_none() {
+                self.delay_presets(false, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    pub(super) fn render_context_menu(
+        &self,
+        t: Theme,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         // The ghost draws the commands it had when it closed: the selection they
         // were derived from may already be gone.
         let Some(shown) = self.menu_presence.shown() else {
             return div().into_any_element();
         };
         let (progress, live) = (shown.progress, shown.live);
-        let (menu, commands) = shown.content.clone();
-        deferred(
-            anchored().position(menu.position).snap_to_window().child(
-                div()
-                    .id("context-menu")
-                    .debug_selector(|| "context-menu".into())
-                    .occlude()
-                    .when(live && menu.place.is_some(), |d| {
-                        d.key_context("PlaceContextMenu")
-                    })
-                    .when(live, |d| d.track_focus(&self.menu_focus))
-                    .w(px(if menu.place.is_some() { 160. } else { 300. }))
-                    .text_size(px(13.))
-                    .p(px(4.))
-                    .rounded(px(8.))
-                    .bg(t.c("surface.raised"))
-                    .border_1()
-                    .border_color(t.c("border.subtle"))
-                    .shadow_md()
-                    .on_mouse_down_out(cx.listener(|this, _, w, cx| {
-                        // A ghost is already closed and must not move focus again.
-                        if this.context_menu.take().is_some() {
-                            w.focus(&this.focus, cx);
-                            cx.notify();
-                        }
-                    }))
-                    .on_key_down(cx.listener(|this, event: &KeyDownEvent, w, cx| {
-                        let commands = this.menu_commands();
-                        if let Some(menu) = &mut this.context_menu {
-                            match event.keystroke.key.as_str() {
-                                "escape" | "tab" => {
-                                    this.context_menu = None;
-                                    w.focus(&this.focus, cx);
-                                }
-                                "home" => menu.active = 0,
-                                "end" => menu.active = commands.len().saturating_sub(1),
-                                "down" => menu.active = (menu.active + 1) % commands.len().max(1),
-                                "up" => {
-                                    menu.active = (menu.active + commands.len().saturating_sub(1))
-                                        % commands.len().max(1)
-                                }
-                                "enter" | "space" => {
-                                    if let Some((_, command)) = commands.get(menu.active) {
-                                        this.execute_menu(*command, w, cx);
-                                    }
-                                }
-                                _ => (),
-                            }
-                        }
-                        cx.stop_propagation();
-                        cx.notify();
-                    }))
-                    .children(
-                        commands
-                            .iter()
-                            .copied()
-                            .enumerate()
-                            .map(|(ix, (label, command))| {
-                                let separator =
-                                    ix > 0 && commands[ix - 1].1.group() != command.group();
+        let (menu, commands) = shown.content;
+        let split = matches!(commands.first(), Some((_, Command::NewFolder)));
+        let layout = MenuLayout::new(menu, window.viewport_size().width, split);
+        let stacked = layout.stacked && menu.presets.is_some();
+        let main = menu_panel(layout.main, t).children(
+            commands
+                .iter()
+                .copied()
+                .enumerate()
+                .take(if stacked { 1 } else { commands.len() })
+                .map(|(ix, (label, command))| {
+                    let separator = ix > 0 && commands[ix - 1].1.group() != command.group();
+                    let active = ix == menu.active;
+                    let color = t.c(if active {
+                        "menu.highlight.fg"
+                    } else {
+                        "text.primary"
+                    });
+                    let folder = matches!(command, Command::NewFolder);
+                    div()
+                        .when(separator, |d| {
+                            d.child(
                                 div()
-                                    .when(separator, |d| {
-                                        d.child(
-                                            div()
-                                                .h(px(1.))
-                                                .mx(px(8.))
-                                                .my(px(4.))
-                                                .bg(t.c("border.subtle")),
-                                        )
-                                    })
-                                    .child(
-                                        div()
-                                            .id(("menu-command", ix))
-                                            .debug_selector(move || {
-                                                format!("context-menu-command-{ix}")
-                                            })
-                                            .h(px(if self.compact { 28. } else { 30. }))
-                                            .px(px(10.))
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(8.))
-                                            .rounded(px(4.))
-                                            .text_color(if ix == menu.active {
-                                                t.c("menu.highlight.fg")
-                                            } else {
-                                                t.c("text.primary")
-                                            })
-                                            .when(ix == menu.active, |d| {
-                                                d.bg(t.c("menu.highlight.bg"))
-                                            })
-                                            .on_mouse_move(cx.listener(move |this, _, _, cx| {
-                                                if let Some(menu) = &mut this.context_menu {
-                                                    if menu.active != ix {
-                                                        menu.active = ix;
-                                                        cx.notify();
-                                                    }
-                                                }
-                                            }))
-                                            .cursor_pointer()
-                                            .child(div().flex_1().child(label))
-                                            .child(
-                                                div()
-                                                    .text_size(px(11.))
-                                                    .text_color(if ix == menu.active {
-                                                        t.c("menu.highlight.kbd")
-                                                    } else {
-                                                        t.c("text.muted")
-                                                    })
-                                                    .child(command.shortcut()),
-                                            )
-                                            .on_click(cx.listener(move |this, _, w, cx| {
-                                                this.execute_menu(command, w, cx)
-                                            })),
-                                    )
-                            }),
-                    )
-                    .when(!live, |d| d.child(crate::motion::ghost_shield()))
-                    .opacity(progress),
-            ),
+                                    .h(px(1.))
+                                    .mx(px(8.))
+                                    .my(px(4.))
+                                    .bg(t.c("border.subtle")),
+                            )
+                        })
+                        .child(
+                            div()
+                                .id(("menu-command", ix))
+                                .debug_selector(move || format!("context-menu-command-{ix}"))
+                                .h(px(if self.compact { 28. } else { 30. }))
+                                .pl(px(10.))
+                                .when(!folder, |d| d.pr(px(10.)))
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .rounded(px(4.))
+                                .text_color(color)
+                                .when(active, |d| d.bg(t.c("menu.highlight.bg")))
+                                .on_mouse_move(
+                                    cx.listener(move |this, _, _, cx| this.hover_command(ix, cx)),
+                                )
+                                .cursor_pointer()
+                                .child(div().flex_1().child(label))
+                                .child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .text_color(t.c(if active {
+                                            "menu.highlight.kbd"
+                                        } else {
+                                            "text.muted"
+                                        }))
+                                        .child(command.shortcut()),
+                                )
+                                .when(folder, |d| {
+                                    d.child(Self::preset_arrow(
+                                        &layout,
+                                        color,
+                                        menu.presets.is_some(),
+                                        cx,
+                                    ))
+                                })
+                                .on_click(cx.listener(move |this, _, w, cx| {
+                                    this.execute_menu(command, w, cx)
+                                })),
+                        )
+                }),
+        );
+        let popup = div()
+            .id("context-menu")
+            .debug_selector(|| "context-menu".into())
+            .occlude()
+            .flex()
+            .items_start()
+            .gap(px(3.))
+            .text_size(px(13.))
+            .when(stacked, |d| d.flex_col())
+            .when(layout.left, |d| d.flex_row_reverse())
+            .when(live && (menu.place.is_some() || split), |d| {
+                d.key_context("ExplorerContextMenu")
+            })
+            .when(live, |d| d.track_focus(&self.menu_focus))
+            .on_mouse_down_out(cx.listener(|this, _, w, cx| {
+                // A ghost is already closed and must not move focus again.
+                if this.context_menu.take().is_some() {
+                    w.focus(&this.focus, cx);
+                    cx.notify();
+                }
+            }))
+            .on_key_down(cx.listener(Self::menu_key))
+            .child(main)
+            .when_some(menu.presets.as_ref(), |d, panel| {
+                d.child(Self::render_presets(panel, &layout, t, cx))
+            })
+            .when(!live, |d| d.child(crate::motion::ghost_shield()))
+            .opacity(progress);
+        deferred(
+            anchored()
+                .position(layout.position)
+                .snap_to_window()
+                .child(popup),
         )
         .with_priority(2)
         .into_any_element()
+    }
+}
+
+fn menu_panel(width: Pixels, t: Theme) -> gpui::Div {
+    div()
+        .w(width)
+        .flex_shrink_0()
+        .p(px(4.))
+        .rounded(px(8.))
+        .bg(t.c("surface.raised"))
+        .border_1()
+        .border_color(t.c("border.subtle"))
+        .shadow_md()
+}
+
+fn next_row(key: &str, current: Option<usize>, count: usize) -> usize {
+    let last = count.saturating_sub(1);
+    match key {
+        "end" => last,
+        "up" => current.and_then(|ix| ix.checked_sub(1)).unwrap_or(last),
+        "down" => current.map_or(0, |ix| (ix + 1) % count.max(1)),
+        _ => 0,
     }
 }
 
@@ -734,7 +830,128 @@ impl Command {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{cell::RefCell, rc::Rc};
+    use std::cell::RefCell;
+
+    #[gpui::test]
+    fn naming_split_menu_clicks_use_default_or_one_preview(cx: &mut gpui::TestAppContext) {
+        use crate::settings::{Preferences, SharedPreferences};
+        cx.update(|cx| {
+            cx.set_reduce_motion(true);
+            let mut settings = crate::settings_data::Settings::default();
+            settings.naming.folders.custom = Some("原稿_{NUMBER}".into());
+            settings.naming.folders.customized = true;
+            let prefs = cx.new(|cx| Preferences::new((settings, Some("memory only".into())), cx));
+            cx.set_global(SharedPreferences(prefs));
+            cx.bind_keys([
+                gpui::KeyBinding::new("enter", OpenSelected, Some("Explorer")),
+                gpui::KeyBinding::new("down", SelectNext, Some("Explorer")),
+                gpui::KeyBinding::new("escape", ClearSearch, Some("Explorer")),
+                gpui::KeyBinding::new("ctrl-shift-n", NewFolderSelected, Some("Explorer")),
+            ]);
+            bind_keys(cx);
+        });
+        for (action, width, expected) in [
+            ("click", 1100., "イラスト_002"),
+            ("keyboard", 500., "イラスト_002"),
+            ("default", 1100., "原稿_001"),
+            ("shortcut", 1100., "原稿_001"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let parent = dir.path().join("イラスト");
+            std::fs::create_dir_all(parent.join("イラスト_001")).unwrap();
+            let window = super::super::tests::workflow_window(cx);
+            let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+            visual.simulate_resize(gpui::size(px(width), px(680.)));
+            // Finish resize callbacks before moving the test pointer.
+            visual.run_until_parked();
+            window
+                .update(&mut visual, |view, w, cx| {
+                    view.history = History::new(Location::Folder(parent.clone()));
+                    view.keyboard_context_menu(&ShowContextMenu, w, cx);
+                    view.context_menu.as_mut().unwrap().position = gpui::point(
+                        px(if action == "shortcut" {
+                            20.
+                        } else {
+                            width - 10.
+                        }),
+                        px(100.),
+                    );
+                })
+                .unwrap();
+            visual.update(|w, cx| w.draw(cx).clear(cx));
+            let main = visual.debug_bounds("context-menu-command-0").unwrap();
+            let arrow = visual
+                .debug_bounds("folder-presets-toggle")
+                .unwrap()
+                .center();
+            let modifiers = gpui::Modifiers::none();
+            match action {
+                "keyboard" => {
+                    visual.simulate_keystrokes("right escape");
+                    visual.update(|w, cx| w.draw(cx).clear(cx));
+                    assert!(visual.debug_bounds("folder-presets").is_none());
+                    assert!(visual.debug_bounds("context-menu-command-1").is_some());
+                    visual.simulate_keystrokes("right");
+                }
+                "default" => {
+                    visual.update(|w, cx| w.simulate_mouse_move(arrow, cx));
+                    visual.run_until_parked();
+                    visual
+                        .executor()
+                        .advance_clock(std::time::Duration::from_millis(230));
+                }
+                _ => visual.simulate_click(arrow, modifiers),
+            }
+            visual.run_until_parked();
+            visual.update(|w, cx| w.draw(cx).clear(cx));
+            let panel = visual.debug_bounds("folder-presets").expect(action);
+            let row = visual.debug_bounds("folder-preset-5").expect(action);
+            assert!(panel.origin.x >= px(0.));
+            assert_eq!(std::fs::read_dir(&parent).unwrap().count(), 1);
+            if action == "keyboard" {
+                assert!(panel.origin.y > main.origin.y);
+                assert!(visual.debug_bounds("context-menu-command-1").is_none());
+                visual.simulate_keystrokes("down end enter");
+            } else {
+                if action == "shortcut" {
+                    assert!(panel.origin.x >= main.right());
+                } else {
+                    assert!(panel.right() <= main.origin.x);
+                }
+                match action {
+                    "default" => visual.simulate_click(main.center(), modifiers),
+                    "shortcut" => visual.simulate_keystrokes("ctrl-shift-n"),
+                    _ => visual.simulate_click(row.center(), modifiers),
+                }
+            }
+            for _ in 0..200 {
+                visual.run_until_parked();
+                if window
+                    .read_with(&visual, |view, _| view.name_editor.is_some())
+                    .unwrap()
+                {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            assert!(parent.join(expected).is_dir(), "{action}");
+            assert_eq!(std::fs::read_dir(&parent).unwrap().count(), 2);
+            window
+                .read_with(&visual, |view, cx| {
+                    assert!(view.context_menu.is_none());
+                    assert!(view.name_editor.is_some(), "{action}");
+                    let rule = &cx
+                        .global::<SharedPreferences>()
+                        .0
+                        .read(cx)
+                        .value
+                        .naming
+                        .folders;
+                    assert_eq!(rule.pattern(NewItem::Folder), "原稿_{NUMBER}");
+                })
+                .unwrap();
+        }
+    }
 
     #[gpui::test]
     fn naming_menu_creates_with_active_custom_rule(cx: &mut gpui::TestAppContext) {
