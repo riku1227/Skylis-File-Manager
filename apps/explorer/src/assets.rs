@@ -51,6 +51,7 @@ icons!(
     "folder-move",
     "trash",
     "open",
+    "archive-create",
     "archive-extract",
 );
 

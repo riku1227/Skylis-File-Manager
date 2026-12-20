@@ -43,8 +43,7 @@ pub(super) enum Command {
     Delete,
     Extract,
     ExtractAll,
-    CompressZip,
-    Compress7z,
+    Compress,
     OpenExternal,
     Properties,
     NewFolder,
@@ -367,8 +366,7 @@ impl FolderView {
             commands.push(("既定のアプリで開く", Command::OpenExternal));
         }
         if item && self.path().is_some() {
-            commands.push(("ZIPに圧縮…", Command::CompressZip));
-            commands.push(("7zに圧縮…", Command::Compress7z));
+            commands.push(("圧縮…", Command::Compress));
         }
         if directory || !item {
             let path = self
@@ -509,12 +507,7 @@ impl FolderView {
             Command::Delete => self.delete_selected(&DeleteFiles, window, cx),
             Command::Extract => self.begin_extract(true, window, cx),
             Command::ExtractAll => self.begin_extract(false, window, cx),
-            Command::CompressZip => {
-                self.begin_compress(explorer_core::archive::ArchiveFormat::Zip, window, cx)
-            }
-            Command::Compress7z => {
-                self.begin_compress(explorer_core::archive::ArchiveFormat::SevenZip, window, cx)
-            }
+            Command::Compress => self.begin_compress(window, cx),
             Command::OpenExternal => self.open_archive_external(cx),
             Command::Properties => self.show_properties(&ShowProperties, window, cx),
             Command::NewFolder => self.create_new_item(NewItem::Folder, cx),

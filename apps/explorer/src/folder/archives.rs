@@ -11,7 +11,6 @@ enum Operation {
     },
     Create {
         paths: Vec<PathBuf>,
-        format: ArchiveFormat,
     },
 }
 
@@ -34,7 +33,6 @@ mod tests {
                 view.open_archive_dialog(
                     Operation::Create {
                         paths: vec![directory.join("source.txt")],
-                        format: ArchiveFormat::Zip,
                     },
                     directory.join("保存先.zip"),
                     window,
@@ -43,6 +41,71 @@ mod tests {
             })
             .unwrap();
         window
+    }
+
+    #[gpui::test]
+    fn compression_uses_one_menu_entry_and_an_editable_format(cx: &mut gpui::TestAppContext) {
+        let window = dialog_window(cx);
+        let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+        let row = window
+            .update(cx, |view, w, cx| {
+                view.cancel_archive_dialog(w, cx);
+                let path = view.path().unwrap().join("原稿.v2.txt");
+                view.entries = vec![Entry::virtual_entry(
+                    "原稿.v2.txt".into(),
+                    path,
+                    EntryKind::File,
+                    Some(1),
+                    None,
+                )];
+                view.rebuild_visible(None);
+                view.select(0, cx);
+                view.keyboard_context_menu(&ShowContextMenu, w, cx);
+                let commands = view.menu_commands();
+                let mut choices = commands
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, (label, _))| label.contains("圧縮"));
+                let (row, (label, _)) = choices.next().unwrap();
+                assert_eq!(*label, "圧縮…");
+                assert!(choices.next().is_none());
+                row
+            })
+            .unwrap();
+        visual.update(|w, cx| w.draw(cx).clear(cx));
+        for _ in 0..row {
+            visual.simulate_keystrokes("down");
+        }
+        visual.simulate_keystrokes("enter");
+        window
+            .update(cx, |view, w, cx| {
+                let dialog = view.archive_dialog.as_ref().unwrap();
+                assert!(dialog.input.read(cx).content.ends_with("原稿.v2.zip"));
+                let draft = view.path().unwrap().join("別名.v3");
+                dialog.input.update(cx, |input, cx| {
+                    input.set_text(format!("\"{}\"", draft.display()), false, w, cx)
+                });
+                view.submit_archive(w, cx);
+                assert!(view.archive_dialog.as_ref().unwrap().error.is_some());
+            })
+            .unwrap();
+        for (button, expected) in [("archive-7z", "別名.v3.7z"), ("archive-zip", "別名.v3.zip")]
+        {
+            visual.update(|w, cx| w.draw(cx).clear(cx));
+            let position = visual.debug_bounds(button).unwrap().center();
+            visual.simulate_click(position, gpui::Modifiers::none());
+            window
+                .update(cx, |view, w, cx| {
+                    let dialog = view.archive_dialog.as_ref().unwrap();
+                    assert!(dialog.error.is_none());
+                    assert!(dialog.input.focus_handle(cx).is_focused(w));
+                    assert_eq!(
+                        Path::new(dialog.input.read(cx).content.as_ref()),
+                        view.path().unwrap().join(expected)
+                    );
+                })
+                .unwrap();
+        }
     }
 
     #[gpui::test]
@@ -166,6 +229,29 @@ pub(super) struct ArchiveDialog {
     pending: bool,
     cancel: CancelToken,
 }
+impl ArchiveDialog {
+    fn destination<'a>(&'a self, cx: &'a App) -> &'a Path {
+        Path::new(self.input.read(cx).content.trim().trim_matches('"'))
+    }
+
+    fn set_extension(&mut self, extension: &str, w: &mut Window, cx: &mut App) {
+        if self.input.read(cx).is_composing() {
+            return;
+        }
+        let mut path = self.destination(cx).to_owned();
+        if archive::detect_format(&path).is_some() {
+            path.set_extension(extension);
+        } else if !path.add_extension(extension) {
+            return;
+        }
+        self.input.update(cx, |input, cx| {
+            input.set_text(path.display().to_string(), false, w, cx)
+        });
+        w.focus(&self.input.focus_handle(cx), cx);
+        self.error = None;
+    }
+}
+
 impl Drop for ArchiveDialog {
     fn drop(&mut self) {
         self.cancel.cancel();
@@ -330,12 +416,7 @@ impl FolderView {
         );
     }
 
-    pub(super) fn begin_compress(
-        &mut self,
-        format: ArchiveFormat,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub(super) fn begin_compress(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.descendants.selected.is_some() {
             return;
         }
@@ -355,13 +436,8 @@ impl FolderView {
         } else {
             "アーカイブ".into()
         };
-        let extension = if format == ArchiveFormat::Zip {
-            "zip"
-        } else {
-            "7z"
-        };
-        let destination = parent.join(format!("{stem}.{extension}"));
-        self.open_archive_dialog(Operation::Create { paths, format }, destination, window, cx);
+        let destination = parent.join(format!("{stem}.zip"));
+        self.open_archive_dialog(Operation::Create { paths }, destination, window, cx);
     }
 
     fn open_archive_dialog(
@@ -409,8 +485,8 @@ impl FolderView {
         if dialog.pending || dialog.input.read(cx).is_composing() {
             return;
         }
-        let text = dialog.input.read(cx).content.to_string();
-        let destination = PathBuf::from(text.trim().trim_matches('"'));
+        let text = &dialog.input.read(cx).content;
+        let destination = dialog.destination(cx).to_owned();
         if !destination.is_absolute() || text.contains(['\0', '\r', '\n']) {
             dialog.error = Some("保存先を絶対パスで指定してください".into());
             cx.notify();
@@ -420,9 +496,17 @@ impl FolderView {
         let jobs = self.operations.clone();
         let owner = window.window_handle();
         match operation {
-            Operation::Create { paths, format } => {
+            Operation::Create { paths } => {
+                let Some(format) = archive::detect_format(&destination) else {
+                    dialog.error = Some(
+                        "圧縮形式を選ぶか、ファイル名の末尾に .zip または .7z を付けてください"
+                            .into(),
+                    );
+                    cx.notify();
+                    return;
+                };
                 match jobs.update(cx, |jobs, cx| {
-                    jobs.submit_create(paths, destination, format, window.window_handle(), cx)
+                    jobs.submit_create(paths, destination, format, owner, cx)
                 }) {
                     Ok(_) => {
                         self.archive_dialog = None;
@@ -562,6 +646,48 @@ impl FolderView {
         };
         dialog.input.update(cx, |input, _| input.theme = t);
         let extracting = matches!(dialog.operation, Operation::Extract { .. });
+        let mut title = div()
+            .flex()
+            .items_center()
+            .gap(px(4.))
+            .child(div().flex_1().child(if extracting {
+                "解凍先のフォルダー"
+            } else {
+                "圧縮ファイルの保存先"
+            }));
+        if !extracting {
+            let selected = archive::detect_format(dialog.destination(cx));
+            for (id, label, extension, format) in [
+                ("archive-zip", "ZIP", "zip", ArchiveFormat::Zip),
+                ("archive-7z", "7z", "7z", ArchiveFormat::SevenZip),
+            ] {
+                title = title.child(
+                    div()
+                        .id(id)
+                        .debug_selector(move || id.into())
+                        .rounded(px(6.))
+                        .px(px(14.))
+                        .py(px(4.))
+                        .text_size(px(13.))
+                        .text_color(t.c("text.secondary"))
+                        .bg(t.c("surface.field"))
+                        .when(selected == Some(format), |d| {
+                            d.bg(t.c("accent.soft"))
+                                .text_color(t.c("accent.fg"))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                        })
+                        .cursor_pointer()
+                        .hover(|s| s.bg(t.c("state.hover")))
+                        .child(label)
+                        .on_click(cx.listener(move |this, _, w, cx| {
+                            if let Some(dialog) = &mut this.archive_dialog {
+                                dialog.set_extension(extension, w, cx);
+                                cx.notify();
+                            }
+                        })),
+                );
+            }
+        }
         div().absolute().inset_0().occlude().flex().items_center().justify_center().bg(t.c("surface.canvas").opacity(0.75))
             .on_action(|_: &EditAddress, _, cx| cx.stop_propagation())
             .on_action(|_: &FocusSearch, _, cx| cx.stop_propagation())
@@ -572,7 +698,7 @@ impl FolderView {
                 cx.stop_propagation();
             }))
             .child(div().w(px(560.)).p(px(20.)).rounded(px(8.)).bg(t.c("surface.raised")).border_1().border_color(t.c("border.subtle")).shadow_md().flex().flex_col().gap(px(14.))
-                .child(if extracting { "解凍先のフォルダー" } else { "圧縮ファイルの保存先" })
+                .child(title)
                 .child(div().h(px(34.)).px(px(8.)).border_1().border_color(t.c("border.subtle")).child(dialog.input.clone()))
                 .child(div().text_size(px(12.)).text_color(t.c("text.muted")).child(if extracting { "指定先の中に新しいフォルダーを作ります。同名の場合は番号を付けます。" } else { "元のファイルはそのまま残ります。既存の圧縮ファイルは上書きしません。" }))
                 .when_some(dialog.error.clone(), |d, error| d.child(div().text_size(px(12.)).text_color(t.c("danger.fg")).child(error)))

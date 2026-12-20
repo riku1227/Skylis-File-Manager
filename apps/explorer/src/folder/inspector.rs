@@ -577,15 +577,13 @@ impl FolderView {
         ));
         if single.is_none() {
             dock = dock.child(self.inspector_dock_button(
-                "inspector-compress-zip",
-                "icons/folder-copy.svg",
-                "ZIPに圧縮…",
+                "inspector-compress",
+                "icons/archive-create.svg",
+                "圧縮…",
                 DockTone::Neutral,
                 t,
                 cx,
-                |this, w, cx| {
-                    this.begin_compress(explorer_core::archive::ArchiveFormat::Zip, w, cx)
-                },
+                Self::begin_compress,
             ));
         }
         dock = dock.child(div().flex_1());
@@ -1449,7 +1447,7 @@ mod tests {
         assert!(visual.debug_bounds("inspector-copy-to").is_some());
         assert!(visual.debug_bounds("inspector-move-to").is_some());
         assert!(visual.debug_bounds("copy-path").is_some());
-        assert!(visual.debug_bounds("inspector-compress-zip").is_some());
+        assert!(visual.debug_bounds("inspector-compress").is_some());
         assert!(visual.debug_bounds("open-inspector").is_none());
         assert!(visual.debug_bounds("inspector-rename").is_none());
         assert_dock_pinned_below_body(&mut visual);
@@ -1497,7 +1495,7 @@ mod tests {
             assert!(visual.debug_bounds("inspector-size-calculate").is_none());
             assert!(visual.debug_bounds("inspector-rename").is_none());
             assert!(visual.debug_bounds("inspector-delete").is_none());
-            assert!(visual.debug_bounds("inspector-compress-zip").is_none());
+            assert!(visual.debug_bounds("inspector-compress").is_none());
         }
     }
 
