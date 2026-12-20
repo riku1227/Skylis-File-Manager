@@ -64,6 +64,7 @@ const SIDEBAR_WIDTH: Pixels = px(200.);
 
 pub enum FolderEvent {
     OpenInTab(Location),
+    RevealInTab(PathBuf),
     OpenInWindow(Location),
     #[cfg(windows)]
     DriveSettings(PathBuf),

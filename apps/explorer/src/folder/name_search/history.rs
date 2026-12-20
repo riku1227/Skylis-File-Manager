@@ -173,6 +173,28 @@ mod tests {
     use super::*;
     use explorer_core::name_search::{Kind, ModifiedFilter, ModifiedPeriod};
 
+    impl FolderView {
+        pub(crate) fn test_reveal_search_parent(
+            &mut self,
+            root: &Path,
+            path: &Path,
+            w: &mut Window,
+            cx: &mut Context<Self>,
+        ) {
+            self.history = History::new(Location::Folder(root.to_owned()));
+            self.query = "report".into();
+            self.descendants.hits = vec![result(root, "first"), result(root, "second")];
+            self.select_descendant(1, cx);
+            assert_eq!(self.test_selected_hit(), Some(path));
+            self.hold_name_search_for_test(cx);
+            self.run_search_command(context_menu::Command::RevealParentInTab, w, cx);
+        }
+
+        pub(crate) fn test_selected_hit(&self) -> Option<&Path> {
+            self.actionable_descendant().map(|hit| hit.path.as_path())
+        }
+    }
+
     fn result(root: &Path, sub: &str) -> Arc<Hit> {
         Arc::new(Hit {
             path: root.join(sub).join("report.txt"),

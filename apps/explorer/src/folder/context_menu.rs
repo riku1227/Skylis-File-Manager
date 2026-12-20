@@ -44,6 +44,7 @@ pub(super) enum Command {
     Terminal,
     Preview,
     RevealParent,
+    RevealParentInTab,
     Copy,
     Cut,
     Paste,
@@ -338,6 +339,7 @@ impl FolderView {
             ("開く", Command::Open),
             ("新しいタブで開く", Command::NewTab),
             ("親フォルダーで表示", Command::RevealParent),
+            ("親フォルダーを新しいタブで開く", Command::RevealParentInTab),
             ("コピー", Command::Copy),
             ("パスをコピー", Command::CopyPath),
         ]
@@ -360,6 +362,7 @@ impl FolderView {
                 cx.emit(FolderEvent::OpenInTab(Location::Folder(hit.path.clone())))
             }
             Command::RevealParent => self.reveal_descendant(w, cx),
+            Command::RevealParentInTab => cx.emit(FolderEvent::RevealInTab(hit.path.clone())),
             Command::Copy => self.copy_files(&CopyFiles, w, cx),
             Command::CopyPath => self.copy_selected_paths(cx),
             _ => (),
@@ -586,7 +589,7 @@ impl FolderView {
                     cx.emit(FolderEvent::OpenInTab(Location::Folder(path)));
                 }
             }
-            Command::NewWindow | Command::RevealParent => (),
+            Command::NewWindow | Command::RevealParent | Command::RevealParentInTab => (),
             Command::Terminal => {
                 if let Some(path) = path {
                     self.request_open(path, crate::file_open::Action::Terminal, cx);
@@ -934,6 +937,7 @@ impl Command {
             | Self::NewWindow
             | Self::Terminal
             | Self::RevealParent
+            | Self::RevealParentInTab
             | Self::Preview
             | Self::Extract
             | Self::ExtractAll
@@ -1407,6 +1411,7 @@ mod tests {
                             captured.borrow_mut().push((true, location.clone()))
                         }
                         FolderEvent::SetPane(_) => (),
+                        FolderEvent::RevealInTab(_) => panic!("not a search result"),
                         #[cfg(windows)]
                         FolderEvent::DriveSettings(_) => panic!("not a drive root"),
                     },

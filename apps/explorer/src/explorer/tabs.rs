@@ -195,6 +195,14 @@ impl Explorer {
                 crate::folder::FolderEvent::OpenInTab(location) => {
                     this.open_tab_at(location.clone(), w, cx)
                 }
+                crate::folder::FolderEvent::RevealInTab(path) => {
+                    if let Some(parent) = path.parent() {
+                        this.open_tab_at(Location::Folder(parent.to_path_buf()), w, cx);
+                        this.tabs[this.active].update(cx, |tab, _| {
+                            tab.select_after_listing(path.clone());
+                        });
+                    }
+                }
                 crate::folder::FolderEvent::OpenInWindow(location) => {
                     this.open_window_at(location.clone(), w, cx)
                 }
@@ -1254,6 +1262,53 @@ mod tests {
             .read_with(cx, |view, cx| {
                 assert_eq!(view.tabs.len(), 1);
                 assert_eq!(view.tabs[0].read(cx).tab_location(), &Location::Home);
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    async fn descendant_reveal_in_tab_selects_the_exact_item_and_keeps_the_source(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().join("second");
+        std::fs::create_dir(&parent).unwrap();
+        let path = parent.join("report.txt");
+        std::fs::write(&path, "").unwrap();
+        std::fs::write(parent.join("other.txt"), "").unwrap();
+        let window = test_window(cx);
+        let source = window
+            .update(cx, |view, w, cx| {
+                let source = view.tabs[0].clone();
+                source.update(cx, |tab, cx| {
+                    tab.test_reveal_search_parent(dir.path(), &path, w, cx);
+                });
+                source
+            })
+            .unwrap();
+        let opened = window
+            .read_with(cx, |view, cx| {
+                assert_eq!(view.tabs.len(), 2);
+                assert_eq!(view.active, 1);
+                assert_eq!(view.tabs[0], source);
+                assert_eq!(
+                    view.tabs[1].read(cx).tab_location(),
+                    &Location::Folder(parent)
+                );
+                view.tabs[1].clone()
+            })
+            .unwrap();
+        cx.condition(&opened, |tab, _| tab.selected_name().is_some())
+            .await;
+        window
+            .update(cx, |view, w, cx| {
+                assert_eq!(
+                    opened.read(cx).selected_name().as_deref(),
+                    Some("report.txt")
+                );
+                view.switch(0, w, cx);
+                assert_eq!(source.read(cx).test_selected_hit(), Some(path.as_path()));
+                assert!(!source.read(cx).name_search_running_for_test());
             })
             .unwrap();
     }

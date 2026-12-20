@@ -982,6 +982,12 @@ impl FolderView {
                     label,
                     DockTone::Neutral,
                 ),
+                Command::RevealParentInTab => (
+                    "hit-parent-tab",
+                    "icons/folder-copy.svg",
+                    label,
+                    DockTone::Neutral,
+                ),
                 Command::Copy => (
                     "hit-copy",
                     "icons/copy.svg",
@@ -1599,6 +1605,7 @@ mod tests {
         assert!(visual.debug_bounds("inspector-copy-name").is_some());
         assert!(visual.debug_bounds("hit-open").is_some());
         assert!(visual.debug_bounds("hit-parent").is_some());
+        assert!(visual.debug_bounds("hit-parent-tab").is_some());
         assert!(visual.debug_bounds("hit-copy").is_some());
         assert!(visual.debug_bounds("hit-copy-path").is_some());
         assert!(visual.debug_bounds("inspector-location-text").is_some());
