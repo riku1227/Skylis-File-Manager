@@ -148,7 +148,7 @@ impl FolderView {
         &self,
         t: Theme,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    ) -> gpui::Stateful<gpui::Div> {
         let anchor = self.display_settings.anchor.clone();
         icon_button(
             "display-settings-trigger",

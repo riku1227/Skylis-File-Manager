@@ -7,13 +7,26 @@ impl FolderView {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let all = self.path().map(breadcrumbs).unwrap_or_default();
-        let n = all.len();
-        let crumbs: Vec<_> = all
-            .into_iter()
-            .enumerate()
-            .filter(|(i, _)| n <= 5 || *i == 0 || *i >= n - 3)
-            .collect();
+        let width = window.viewport_size().width;
+        let narrow = width < px(680.);
+        let padding = px(if narrow { 4. } else { 10. });
+        let nav = |id, icon, enabled| {
+            icon_button(id, icon, enabled, t).size(px(if narrow { 24. } else { 32. }))
+        };
+        let action =
+            |button: gpui::Stateful<gpui::Div>, label: &'static str, selector: &'static str| {
+                button.role(gpui::Role::Button).aria_label(label).when(
+                    width >= px(900.),
+                    |button| {
+                        button
+                            .w(px(68.))
+                            .gap(px(6.))
+                            .text_size(px(12.))
+                            .text_color(t.c("text.secondary"))
+                            .child(div().debug_selector(move || selector.into()).child(label))
+                    },
+                )
+            };
         let mut address = div()
             .id("breadcrumbs")
             .debug_selector(|| "breadcrumbs".into())
@@ -22,17 +35,12 @@ impl FolderView {
             .h(px(36.))
             .flex_1()
             .min_w_0()
-            .px(px(if window.viewport_size().width < px(560.) {
-                4.
-            } else {
-                10.
-            }))
+            .px(padding)
             .bg(t.c("surface.field"))
             .border_1()
             .border_color(t.c("border.subtle"))
             .rounded(px(18.))
-            .overflow_x_scroll();
-        address = address
+            .overflow_x_scroll()
             .cursor_text()
             .on_click(cx.listener(|this, _, w, cx| {
                 if !this.editing_address {
@@ -78,7 +86,16 @@ impl FolderView {
                 )
                 .child(div().ml(px(10.)).child("ホーム"));
         }
-        for (i, (label, path)) in crumbs.into_iter().filter(|_| !self.editing_address) {
+        let crumbs = self
+            .path()
+            .filter(|_| !self.editing_address)
+            .map(breadcrumbs)
+            .unwrap_or_default();
+        let n = crumbs.len();
+        for (i, (label, path)) in crumbs.into_iter().enumerate() {
+            if n > 5 && i != 0 && i < n - 3 {
+                continue;
+            }
             let last = i + 1 == n;
             let dragging = self.is_drag_source(&path, cx);
             if n > 5 && i == n - 3 {
@@ -109,11 +126,7 @@ impl FolderView {
                         .flex()
                         .items_center()
                         .h(px(26.))
-                        .px(px(if window.viewport_size().width < px(560.) {
-                            4.
-                        } else {
-                            10.
-                        }))
+                        .px(padding)
                         .max_w(px(180.))
                         .flex_shrink_0()
                         .rounded(px(13.))
@@ -145,18 +158,10 @@ impl FolderView {
         div()
             .flex()
             .items_center()
-            .gap(px(if window.viewport_size().width < px(560.) {
-                3.
-            } else {
-                10.
-            }))
+            .gap(px(if narrow { 3. } else { 10. }))
             .h(px(44.))
             .flex_shrink_0()
-            .px(px(if window.viewport_size().width < px(560.) {
-                4.
-            } else {
-                10.
-            }))
+            .px(padding)
             .bg(t.c("surface.chrome"))
             .border_1()
             .border_color(t.c("border.default"))
@@ -170,49 +175,23 @@ impl FolderView {
                     .rounded(px(18.))
                     .px(px(3.))
                     .child(
-                        icon_button(
-                            "back",
-                            "icons/arrow-left.svg",
-                            self.history.can_go_back(),
-                            t,
-                        )
-                        .size(px(if window.viewport_size().width < px(560.) {
-                            24.
-                        } else {
-                            32.
-                        }))
-                        .on_click(cx.listener(|this, _, w, cx| this.go_back(&GoBack, w, cx))),
+                        nav("back", "icons/arrow-left.svg", self.history.can_go_back())
+                            .on_click(cx.listener(|this, _, w, cx| this.go_back(&GoBack, w, cx))),
                     )
                     .child(
-                        icon_button(
+                        nav(
                             "forward",
                             "icons/arrow-right.svg",
                             self.history.can_go_forward(),
-                            t,
                         )
-                        .size(px(if window.viewport_size().width < px(560.) {
-                            24.
-                        } else {
-                            32.
-                        }))
                         .on_click(cx.listener(|this, _, w, cx| this.go_forward(&GoForward, w, cx))),
                     )
                     .child(
-                        icon_button("up", "icons/arrow-up.svg", !self.is_home(), t)
-                            .size(px(if window.viewport_size().width < px(560.) {
-                                24.
-                            } else {
-                                32.
-                            }))
+                        nav("up", "icons/arrow-up.svg", !self.is_home())
                             .on_click(cx.listener(|this, _, w, cx| this.go_up(&GoUp, w, cx))),
                     )
                     .child(
-                        icon_button("refresh", "icons/refresh.svg", true, t)
-                            .size(px(if window.viewport_size().width < px(560.) {
-                                24.
-                            } else {
-                                32.
-                            }))
+                        nav("refresh", "icons/refresh.svg", true)
                             .on_click(cx.listener(|this, _, w, cx| this.refresh(&Refresh, w, cx))),
                     ),
             )
@@ -225,11 +204,17 @@ impl FolderView {
                 t,
                 cx,
             ))
-            .child(self.render_display_trigger(t, cx))
-            .child(
+            .child(action(
+                self.render_display_trigger(t, cx),
+                "表示",
+                "toolbar-view-label",
+            ))
+            .child(action(
                 icon_button("settings", "icons/settings.svg", true, t)
                     .debug_selector(|| "settings".into())
                     .on_click(|_, w, cx| w.dispatch_action(Box::new(OpenSettings), cx)),
-            )
+                "設定",
+                "toolbar-settings-label",
+            ))
     }
 }

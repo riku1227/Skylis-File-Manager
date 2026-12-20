@@ -167,6 +167,28 @@ fn restored_tab_defers_listing_until_selected(cx: &mut gpui::TestAppContext) {
 }
 
 #[gpui::test]
+fn toolbar_labels_leave_room_for_paths_and_search(cx: &mut gpui::TestAppContext) {
+    let window = workflow_window(cx);
+    let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+    for (width, labels) in [(1200., true), (900., true), (560., false), (500., false)] {
+        visual.simulate_resize(gpui::size(px(width), px(650.)));
+        visual.update(|w, cx| w.draw(cx).clear(cx));
+        for selector in ["toolbar-view-label", "toolbar-settings-label"] {
+            assert_eq!(
+                visual.debug_bounds(selector).is_some(),
+                labels,
+                "width {width}"
+            );
+        }
+        let address = visual.debug_bounds("breadcrumbs").unwrap();
+        let search = visual.debug_bounds("name-search-field").unwrap();
+        assert!(address.size.width >= px(100.), "width {width}: {address:?}");
+        assert!(address.right() <= search.left());
+        assert!(visual.debug_bounds("settings").unwrap().right() <= px(width));
+    }
+}
+
+#[gpui::test]
 fn deep_breadcrumbs_expose_omission_only_when_collapsed(cx: &mut gpui::TestAppContext) {
     let window = workflow_window(cx);
     let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
