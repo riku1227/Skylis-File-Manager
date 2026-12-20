@@ -60,12 +60,21 @@ impl Drop for SizeState {
 }
 
 impl SizeState {
-    fn accepts(&self, update: &SizeUpdate) -> bool {
-        self.requests
+    fn apply(&mut self, update: SizeUpdate) {
+        let current = self
+            .requests
             .get(&update.path)
             .is_some_and(|(generation, token)| {
                 *generation == update.generation && !token.is_cancelled()
-            })
+            });
+        if !current {
+            return;
+        }
+        if !matches!(update.kind, SizeUpdateKind::Progress(_)) {
+            self.requests.remove(&update.path);
+        }
+        self.results
+            .insert(update.path, SizeStatus::Update(update.kind));
     }
 
     fn retain_paths(&mut self, paths: &std::collections::HashSet<&Path>) {
@@ -156,11 +165,7 @@ impl FolderView {
                     if view
                         .update(cx, |view, cx| {
                             for update in batch {
-                                if view.sizes.accepts(&update) {
-                                    view.sizes
-                                        .results
-                                        .insert(update.path, SizeStatus::Update(update.kind));
-                                }
+                                view.sizes.apply(update);
                             }
                             cx.notify();
                         })
@@ -173,13 +178,10 @@ impl FolderView {
         }
         self.sizes.generation = self.sizes.generation.wrapping_add(1);
         let token = CancelToken::new();
-        self.sizes
-            .requests
-            .insert(path.clone(), (self.sizes.generation, token.clone()));
         let request = SizeRequest {
             path: path.clone(),
             generation: self.sizes.generation,
-            cancel: token,
+            cancel: token.clone(),
             automatic,
             updates: self
                 .sizes
@@ -189,7 +191,12 @@ impl FolderView {
                 .clone(),
         };
         let status = match size_service::request(request) {
-            Ok(()) => SizeStatus::Queued,
+            Ok(()) => {
+                self.sizes
+                    .requests
+                    .insert(path.clone(), (self.sizes.generation, token));
+                SizeStatus::Queued
+            }
             Err(error) => SizeStatus::Update(SizeUpdateKind::Failed(error)),
         };
         self.sizes.results.insert(path, status);
@@ -292,17 +299,47 @@ mod tests {
         assert!(!running_token.is_cancelled());
         assert!(removed_token.is_cancelled());
         assert!(!state.results.contains_key(&removed));
-        let late = SizeUpdate {
+        let late = || SizeUpdate {
             path: removed.clone(),
             generation: 2,
             kind: SizeUpdateKind::Complete(FolderSizeProgress::default()),
         };
-        assert!(!state.accepts(&late));
-        state.requests.insert(removed, (3, CancelToken::new()));
+        state.apply(late());
+        assert!(!state.results.contains_key(&removed));
+        state
+            .requests
+            .insert(removed.clone(), (3, CancelToken::new()));
+        state.apply(late());
         assert!(
-            !state.accepts(&late),
+            !state.results.contains_key(&removed),
             "recreating a name cannot accept the removed request"
         );
+        assert!(state.requests.contains_key(&removed));
+    }
+
+    #[test]
+    fn only_running_scans_need_cancellation_tokens() {
+        let mut state = SizeState::default();
+        let path = PathBuf::from("fixture");
+        let update = |kind| SizeUpdate {
+            path: path.clone(),
+            generation: 1,
+            kind,
+        };
+        for terminal in [
+            SizeUpdateKind::Complete(FolderSizeProgress::default()),
+            SizeUpdateKind::ManualOnly,
+            SizeUpdateKind::Failed("failed".into()),
+        ] {
+            state.requests.insert(path.clone(), (1, CancelToken::new()));
+            state.apply(update(SizeUpdateKind::Progress(
+                FolderSizeProgress::default(),
+            )));
+            assert!(state.requests.contains_key(&path));
+            state.apply(update(terminal));
+            assert!(state.requests.is_empty());
+            assert!(state.results.contains_key(&path));
+        }
     }
 
     #[test]
