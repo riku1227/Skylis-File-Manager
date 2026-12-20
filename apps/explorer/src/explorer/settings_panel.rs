@@ -941,19 +941,6 @@ impl Explorer {
                 );
             }
         }
-        #[cfg(windows)]
-        if *category == SettingsCategory::Folders {
-            body = body.child(
-                div()
-                    .px(px(10.))
-                    .py(px(14.))
-                    .border_b_1()
-                    .border_color(t.c("border.subtle"))
-                    .child(div().text_size(px(13.)).font_weight(gpui::FontWeight::SEMIBOLD).child("クラウドドライブの画像先読み"))
-                    .child(div().mt(px(6.)).text_size(px(11.5)).text_color(t.c("text.muted"))
-                        .child("サイドバーの「ストレージ」でドライブを右クリックし、「ドライブ設定」から先読みの量を選べます。")),
-            );
-        }
         if cfg!(any(windows, target_os = "macos")) && *category == SettingsCategory::Folders {
             let legacy_io = value.use_legacy_os_io;
             body = body.child(
