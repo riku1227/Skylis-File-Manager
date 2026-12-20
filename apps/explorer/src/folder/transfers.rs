@@ -2,6 +2,13 @@ use super::*;
 use crate::file_operations::{self, TransferKind, TransferOutcome};
 use std::{cell::OnceCell, collections::BTreeSet, path::Component, rc::Rc};
 
+#[cfg(test)]
+type TestWriter = dyn Fn(&[PathBuf], TransferKind) -> Result<(), String>;
+#[cfg(test)]
+pub(super) struct TestFileClipboard(pub Box<TestWriter>);
+#[cfg(test)]
+impl gpui::Global for TestFileClipboard {}
+
 /// 弱参照だけを保持し、終了したドラッグの選択や画像を残さない。
 struct DragFeedback {
     source: gpui::EntityId,
@@ -815,28 +822,27 @@ impl FolderView {
     }
 
     fn clipboard_write(&mut self, kind: TransferKind, window: &mut Window, cx: &mut Context<Self>) {
-        if self.descendants.selected.is_some() {
-            return;
-        }
         if self.path().is_none() || self.input_focused(window, cx) {
             return;
         }
-        let paths = self.selected_paths();
+        // Keep search hits out of selected_paths: it also feeds cut, delete and drag.
+        let paths = if self.descendants.selected.is_some() {
+            if kind != TransferKind::Copy {
+                return;
+            }
+            let Some(hit) = self.actionable_descendant() else {
+                self.notice = Some("検索結果をコピーできません。項目を選び直してください".into());
+                cx.notify();
+                return;
+            };
+            vec![hit.path.clone()]
+        } else {
+            self.selected_paths()
+        };
         if paths.is_empty() {
             return;
         }
-        #[cfg(windows)]
-        let result = file_operations::write_file_clipboard(&paths, kind, window)
-            .map_err(|error| error.to_string());
-        #[cfg(target_os = "macos")]
-        let result = if kind == TransferKind::Move {
-            Err("macOSでの移動にはShiftを押しながらドラッグしてください".into())
-        } else {
-            crate::media::macos_actions::copy_files(&paths)
-        };
-        #[cfg(not(any(windows, target_os = "macos")))]
-        let result: Result<(), String> =
-            Err("このOSのファイルクリップボードには対応していません".into());
+        let result = write_clipboard(&paths, kind, window, cx);
         self.notice = Some(match result {
             Ok(()) => if kind == TransferKind::Copy {
                 "ファイルをコピーしました。保存先で貼り付けできます"
@@ -844,6 +850,9 @@ impl FolderView {
                 "移動するファイルを選びました。保存先で貼り付けてください"
             }
             .into(),
+            Err(error) if kind == TransferKind::Copy => {
+                format!("ファイルをコピーできませんでした: {error}")
+            }
             Err(error) => error,
         });
         cx.notify();
@@ -1002,6 +1011,31 @@ impl FolderView {
         #[cfg(not(windows))]
         let _ = (event, window, cx);
     }
+}
+
+fn write_clipboard(
+    paths: &[PathBuf],
+    kind: TransferKind,
+    _window: &Window,
+    _cx: &App,
+) -> Result<(), String> {
+    #[cfg(test)]
+    if let Some(probe) = _cx.try_global::<TestFileClipboard>() {
+        return (probe.0)(paths, kind);
+    }
+    #[cfg(windows)]
+    {
+        file_operations::write_file_clipboard(paths, kind, _window)
+            .map_err(|error| error.to_string())
+    }
+    #[cfg(target_os = "macos")]
+    if kind == TransferKind::Move {
+        Err("macOSでの移動にはShiftを押しながらドラッグしてください".into())
+    } else {
+        crate::media::macos_actions::copy_files(paths)
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    Err("このOSのファイルクリップボードには対応していません".into())
 }
 
 #[cfg(test)]

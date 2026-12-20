@@ -338,6 +338,7 @@ impl FolderView {
             ("開く", Command::Open),
             ("新しいタブで開く", Command::NewTab),
             ("親フォルダーで表示", Command::RevealParent),
+            ("コピー", Command::Copy),
             ("パスをコピー", Command::CopyPath),
         ]
         .into_iter()
@@ -350,13 +351,16 @@ impl FolderView {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(hit) = self.descendant() else { return };
+        let Some(hit) = self.actionable_descendant() else {
+            return;
+        };
         match command {
             Command::Open => self.open_descendant(w, cx),
             Command::NewTab if hit.kind == EntryKind::Dir => {
                 cx.emit(FolderEvent::OpenInTab(Location::Folder(hit.path.clone())))
             }
             Command::RevealParent => self.reveal_descendant(w, cx),
+            Command::Copy => self.copy_files(&CopyFiles, w, cx),
             Command::CopyPath => self.copy_selected_paths(cx),
             _ => (),
         }

@@ -362,6 +362,92 @@ mod tests {
         .unwrap();
     }
     #[gpui::test]
+    fn descendant_copy_uses_only_the_selected_path_and_reports_clipboard_errors(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::file_operations::TransferKind;
+        use std::{cell::RefCell, rc::Rc};
+
+        let writes = Rc::new(RefCell::new(Vec::new()));
+        let shortcut = if cfg!(target_os = "macos") {
+            "cmd-c"
+        } else {
+            "ctrl-c"
+        };
+        cx.update(|cx| {
+            context_menu::bind_keys(cx);
+            cx.bind_keys([gpui::KeyBinding::new(shortcut, CopyFiles, Some("Explorer"))]);
+            let writes = writes.clone();
+            cx.set_global(transfers::TestFileClipboard(Box::new(
+                move |paths, kind| {
+                    assert_eq!(kind, TransferKind::Copy);
+                    let mut writes = writes.borrow_mut();
+                    writes.push(paths.to_vec());
+                    if writes.len() == 2 {
+                        Err("使用中".into())
+                    } else {
+                        Ok(())
+                    }
+                },
+            )));
+        });
+        let window = fixture(cx);
+        let (first, second) = window
+            .update(cx, |v, _, cx| {
+                let first = hit(v);
+                let second = Arc::new(Hit {
+                    path: v.path().unwrap().join("another/report.txt"),
+                    parent: "another".into(),
+                    ..(*first).clone()
+                });
+                v.descendants.hits = vec![first.clone(), second.clone()];
+                v.select(0, cx);
+                v.select_descendant(1, cx);
+                (first.path.clone(), second.path.clone())
+            })
+            .unwrap();
+        let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.update(|w, cx| w.draw(cx).clear(cx));
+        visual.simulate_keystrokes(shortcut);
+        assert_eq!(*writes.borrow(), [vec![second]]);
+
+        let row = visual.debug_bounds("descendant-0").unwrap().center();
+        visual.simulate_mouse_down(row, MouseButton::Right, gpui::Modifiers::none());
+        visual.simulate_mouse_up(row, MouseButton::Right, gpui::Modifiers::none());
+        visual.simulate_keystrokes("end up enter");
+        assert_eq!(writes.borrow()[1], [first]);
+        window
+            .update(cx, |v, w, cx| {
+                assert!(
+                    v.notice
+                        .as_deref()
+                        .unwrap()
+                        .contains("コピーできませんでした: 使用中")
+                );
+                v.cut_files(&CutFiles, w, cx);
+                v.delete_selected(&DeleteFiles, w, cx);
+                assert!(v.selected_paths().is_empty());
+                v.show_selection_menu(gpui::point(px(10.), px(10.)), w, cx);
+                // Even a row replaced at the same index cannot inherit a pending command.
+                v.descendants.hits.swap(0, 1);
+            })
+            .unwrap();
+        visual.simulate_keystrokes("end up enter");
+        window
+            .update(cx, |v, w, cx| {
+                assert!(v.context_menu.is_none());
+                w.focus(&v.search.focus_handle(cx), cx);
+                v.copy_files(&CopyFiles, w, cx);
+                w.focus(&v.focus, cx);
+                v.descendants.hits.clear();
+                v.copy_files(&CopyFiles, w, cx);
+                assert!(v.notice.as_deref().unwrap().contains("選び直して"));
+            })
+            .unwrap();
+        assert_eq!(writes.borrow().len(), 2);
+    }
+
+    #[gpui::test]
     fn search_hits_share_read_only_actions_without_duplicating_the_footer(
         cx: &mut gpui::TestAppContext,
     ) {
@@ -395,7 +481,10 @@ mod tests {
                     .into_iter()
                     .map(|(label, _)| label)
                     .collect();
-                assert_eq!(labels, ["開く", "親フォルダーで表示", "パスをコピー"]);
+                assert_eq!(
+                    labels,
+                    ["開く", "親フォルダーで表示", "コピー", "パスをコピー"]
+                );
                 assert!(v.selected_paths().is_empty());
             })
             .unwrap();
@@ -971,8 +1060,18 @@ impl FolderView {
     pub(super) fn descendant(&self) -> Option<&Arc<Hit>> {
         self.descendants.hits.get(self.descendants.selected?)
     }
+    pub(super) fn actionable_descendant(&self) -> Option<&Arc<Hit>> {
+        let hit = self.descendant()?;
+        let root = self.path()?;
+        let parent = hit.path.parent()?;
+        (self.descendants.visible
+            && self.recursive_search()
+            && parent != root
+            && parent.starts_with(root))
+        .then_some(hit)
+    }
     pub(super) fn open_descendant(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(hit) = self.descendant().cloned() else {
+        let Some(hit) = self.actionable_descendant().cloned() else {
             return;
         };
         self.open_filesystem_target(hit.path.clone(), hit.kind, window, cx);
@@ -1030,6 +1129,8 @@ impl FolderView {
             return div().into_any_element();
         };
         let target = hit.clone();
+        let pressed = hit.clone();
+        let opened = hit.clone();
         let selected = self.descendants.selected == Some(index);
         let focused = self.focus.is_focused(window);
         let name_color = if selected && focused {
@@ -1096,6 +1197,14 @@ impl FolderView {
                 MouseButton::Left,
                 cx.listener(move |v, _, w, cx| {
                     cx.stop_propagation();
+                    if !v
+                        .descendants
+                        .hits
+                        .get(index)
+                        .is_some_and(|hit| Arc::ptr_eq(hit, &pressed))
+                    {
+                        return;
+                    }
                     w.focus(&v.focus, cx);
                     v.select_descendant(index, cx);
                 }),
@@ -1114,7 +1223,9 @@ impl FolderView {
                 }),
             )
             .on_click(cx.listener(move |v, e: &ClickEvent, w, cx| {
-                if e.click_count() == 2 {
+                if e.click_count() == 2
+                    && v.descendant().is_some_and(|hit| Arc::ptr_eq(hit, &opened))
+                {
                     v.open_descendant(w, cx);
                 }
             }))
@@ -1134,7 +1245,7 @@ impl FolderView {
             .text_color(t.c("text.muted"))
             .when_some(self.descendant().filter(|_| !self.pane), |d, hit| {
                 d.child(
-                    self.descendant_actions(hit.kind, t, cx)
+                    self.descendant_actions(hit, t, cx)
                         .debug_selector(|| "search-actions".into()),
                 )
             })
