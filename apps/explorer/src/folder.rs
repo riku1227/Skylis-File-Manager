@@ -1268,11 +1268,29 @@ impl FolderView {
     }
 
     fn open_external(&mut self, path: PathBuf, symlink: bool, cx: &mut Context<Self>) {
+        self.request_open(
+            path,
+            crate::file_open::Action::Default {
+                resolve_link: symlink,
+            },
+            cx,
+        );
+    }
+
+    fn request_open(
+        &mut self,
+        path: PathBuf,
+        action: crate::file_open::Action,
+        cx: &mut Context<Self>,
+    ) {
         if self._open_request.is_some() {
+            if matches!(action, crate::file_open::Action::Terminal) {
+                self.notice = Some("別の項目を開いています。少し待って再試行してください".into());
+            }
             return;
         }
         let generation = self.filesystem_open_cancel();
-        match crate::file_open::request(path, symlink, generation.clone()) {
+        match crate::file_open::request(path, action, generation.clone()) {
             Ok(receiver) => self.observe_open_request(receiver, generation, cx),
             Err(error) => {
                 self.notice = Some(error);

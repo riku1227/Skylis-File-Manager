@@ -41,6 +41,7 @@ pub(super) enum Command {
     Open,
     NewTab,
     NewWindow,
+    Terminal,
     Preview,
     RevealParent,
     Copy,
@@ -361,6 +362,22 @@ impl FolderView {
         }
     }
 
+    fn terminal_directory(&self) -> Option<&Path> {
+        if self.recursive_search() {
+            return None;
+        }
+        let current = self.path()?;
+        match self.menu_target()? {
+            MenuTarget::Background => Some(current),
+            MenuTarget::Entry(path) if self.multi_selection.len() <= 1 => {
+                // A link can point to a file. Never follow it while building the menu.
+                let entry = self.selected_entry()?;
+                (entry.kind == EntryKind::Dir && entry.path == *path).then_some(path)
+            }
+            _ => None,
+        }
+    }
+
     pub(super) fn menu_commands(&self) -> Vec<(&'static str, Command)> {
         if let Some(MenuTarget::Search(hit)) = self.menu_target() {
             return Self::search_commands(hit.kind).collect();
@@ -413,6 +430,9 @@ impl FolderView {
         if !item && self.path().is_some() {
             commands.push(("新しいフォルダー", Command::NewFolder));
             commands.push(("新しいテキスト ドキュメント", Command::NewText));
+        }
+        if cfg!(any(windows, target_os = "macos")) && self.terminal_directory().is_some() {
+            commands.push(("ターミナルで開く", Command::Terminal));
         }
         if item {
             if cfg!(windows) {
@@ -563,6 +583,11 @@ impl FolderView {
                 }
             }
             Command::NewWindow | Command::RevealParent => (),
+            Command::Terminal => {
+                if let Some(path) = path {
+                    self.request_open(path, crate::file_open::Action::Terminal, cx);
+                }
+            }
             Command::Preview => self.toggle_preview(&QuickPreview, window, cx),
             Command::Copy => self.copy_files(&CopyFiles, window, cx),
             Command::Cut => self.cut_files(&CutFiles, window, cx),
@@ -903,6 +928,7 @@ impl Command {
             Self::Open
             | Self::NewTab
             | Self::NewWindow
+            | Self::Terminal
             | Self::RevealParent
             | Self::Preview
             | Self::Extract
@@ -955,6 +981,78 @@ impl Command {
 mod tests {
     use super::*;
     use std::cell::RefCell;
+
+    #[gpui::test]
+    fn terminal_menu_targets_only_real_folders(cx: &mut gpui::TestAppContext) {
+        let window = super::super::tests::workflow_window(cx);
+        window
+            .update(cx, |view, w, cx| {
+                let root = view.path().unwrap().to_owned();
+                let child = root.join("資料 (1) & a;b");
+                let event = MouseDownEvent {
+                    button: MouseButton::Right,
+                    ..Default::default()
+                };
+                let check = |view: &FolderView, expected: Option<&Path>| {
+                    assert_eq!(view.terminal_directory(), expected);
+                    assert_eq!(
+                        view.menu_commands()
+                            .contains(&("ターミナルで開く", Command::Terminal)),
+                        expected.is_some() && cfg!(any(windows, target_os = "macos"))
+                    );
+                };
+                view.entries = vec![Entry::virtual_entry(
+                    "資料 (1) & a;b".into(),
+                    child.clone(),
+                    EntryKind::Dir,
+                    None,
+                    None,
+                )];
+                view.rebuild_visible(None);
+                for gallery in [false, true] {
+                    view.set_gallery(gallery, cx);
+                    view.open_context_menu(None, &event, w, cx);
+                    check(view, Some(&root));
+                    view.open_context_menu(Some(0), &event, w, cx);
+                    check(view, Some(&child));
+                    view.multi_selection.insert(root.join("other"));
+                    check(view, None);
+                }
+                view.select(0, cx);
+                for kind in [EntryKind::File, EntryKind::Symlink] {
+                    view.entries[0].kind = kind;
+                    view.open_context_menu(Some(0), &event, w, cx);
+                    check(view, None);
+                }
+                view.entries[0].kind = EntryKind::Dir;
+                view.query = "資料".into();
+                check(view, None);
+                view.show_menu(MenuTarget::Background, event.position, w, cx);
+                check(view, None);
+                view.query.clear();
+                view.show_menu(
+                    MenuTarget::Place(Location::Folder(child), None),
+                    event.position,
+                    w,
+                    cx,
+                );
+                check(view, None);
+                for location in [
+                    Location::Home,
+                    Location::Archive {
+                        archive: root.join("test.zip"),
+                        prefix: String::new(),
+                    },
+                ] {
+                    view.history = History::new(location);
+                    view.open_context_menu(None, &event, w, cx);
+                    check(view, None);
+                    view.open_context_menu(Some(0), &event, w, cx);
+                    check(view, None);
+                }
+            })
+            .unwrap();
+    }
 
     #[gpui::test]
     fn naming_keys_follow_the_hovered_command_during_submenu_close_delay(
