@@ -8,7 +8,7 @@ use std::{
 pub(super) const SOURCE_LIMIT: u64 = 32 * 1024 * 1024;
 pub(super) const PIXEL_LIMIT: u64 = 16 * 1024 * 1024;
 
-pub(super) fn image(path: &Path, edge: u32) -> Result<image::RgbaImage, String> {
+pub(super) fn read_bytes(path: &Path) -> Result<Vec<u8>, String> {
     let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
     if file.metadata().map_err(|e| e.to_string())?.len() > SOURCE_LIMIT {
         return Err("画像が内蔵プレビューの読み込み上限（32 MiB）を超えています".into());
@@ -21,10 +21,10 @@ pub(super) fn image(path: &Path, edge: u32) -> Result<image::RgbaImage, String> 
     if bytes.len() as u64 > SOURCE_LIMIT {
         return Err("画像の読み込み上限を超えました".into());
     }
-    decode_bytes(bytes, edge)
+    Ok(bytes)
 }
 
-fn decode_bytes(bytes: Vec<u8>, edge: u32) -> Result<image::RgbaImage, String> {
+pub(super) fn decode_bytes(bytes: impl AsRef<[u8]>, edge: u32) -> Result<image::RgbaImage, String> {
     let mut reader = ImageReader::new(io::Cursor::new(bytes))
         .with_guessed_format()
         .map_err(|e| e.to_string())?;

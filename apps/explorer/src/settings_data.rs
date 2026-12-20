@@ -10,6 +10,14 @@ pub enum ThemePreference {
     System,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PCloudPrefetch {
+    Off,
+    #[default]
+    Nearby,
+    Extended,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
     pub naming: crate::naming::Naming,
@@ -19,6 +27,7 @@ pub struct Settings {
     pub compact: bool,
     pub group_downloads: bool,
     pub auto_gallery: bool,
+    pub pcloud_prefetch: PCloudPrefetch,
     pub automatic_sizes: bool,
     pub high_refresh_rate: bool,
     pub smooth_scroll: bool,
@@ -38,6 +47,7 @@ impl Default for Settings {
             compact: false,
             group_downloads: true,
             auto_gallery: true,
+            pcloud_prefetch: PCloudPrefetch::default(),
             automatic_sizes: false,
             high_refresh_rate: true,
             smooth_scroll: true,
@@ -82,6 +92,14 @@ impl Settings {
                 "compact" => settings.compact = boolean()?,
                 "group_downloads" => settings.group_downloads = boolean()?,
                 "auto_gallery" => settings.auto_gallery = boolean()?,
+                "pcloud_prefetch" => {
+                    settings.pcloud_prefetch = match value {
+                        "off" => PCloudPrefetch::Off,
+                        "nearby" => PCloudPrefetch::Nearby,
+                        "extended" => PCloudPrefetch::Extended,
+                        _ => return Err("pCloudの画像先読み設定が不正です".into()),
+                    }
+                }
                 "automatic_sizes" => settings.automatic_sizes = boolean()?,
                 "high_refresh_rate" => settings.high_refresh_rate = boolean()?,
                 "smooth_scroll" => settings.smooth_scroll = boolean()?,
@@ -126,6 +144,12 @@ impl Settings {
             self.smooth_scroll,
             self.performance_overlay
         );
+        let prefetch = match self.pcloud_prefetch {
+            PCloudPrefetch::Off => "off",
+            PCloudPrefetch::Nearby => "nearby",
+            PCloudPrefetch::Extended => "extended",
+        };
+        text.push_str(&format!("pcloud_prefetch={prefetch}\n"));
         text.push_str(&format!("restore_tabs={}\n", self.restore_tabs));
         text.push_str(&format!("use_legacy_os_io={}\n", self.use_legacy_os_io));
         text.push_str(&format!(
@@ -211,6 +235,27 @@ fn decode_pin(value: &str) -> Result<PathBuf, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn pcloud_prefetch_defaults_to_nearby_and_roundtrips_on_all_platforms() {
+        let legacy = Settings::decode("version=1\nauto_gallery=false\n").unwrap();
+        assert_eq!(legacy.pcloud_prefetch, PCloudPrefetch::Nearby);
+        assert!(!legacy.auto_gallery);
+        for (mode, key) in [
+            (PCloudPrefetch::Off, "off"),
+            (PCloudPrefetch::Nearby, "nearby"),
+            (PCloudPrefetch::Extended, "extended"),
+        ] {
+            let settings = Settings {
+                pcloud_prefetch: mode,
+                ..legacy.clone()
+            };
+            let saved = settings.encode();
+            assert!(saved.contains(&format!("pcloud_prefetch={key}\n")));
+            assert_eq!(Settings::decode(&saved).unwrap(), settings);
+        }
+        assert!(Settings::decode("version=1\npcloud_prefetch=invalid\n").is_err());
+    }
+
     #[test]
     fn naming_roundtrips_and_bad_data_preserves_other_preferences() {
         let mut value = Settings::decode("version=1\nshow_hidden=true\nnaming=bad\n").unwrap();

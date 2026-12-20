@@ -22,7 +22,7 @@ pub(super) struct SearchState {
     pub stopped: bool,
     needs_start: bool,
     active: bool,
-    visible: bool,
+    pub(super) visible: bool,
     pub(super) open_cancel: CancelToken,
     pub(super) open_pending: bool,
 }

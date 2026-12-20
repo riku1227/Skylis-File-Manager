@@ -21,6 +21,9 @@ mod name_search;
 mod naming;
 mod native_shell;
 mod operation_center;
+#[cfg(windows)]
+#[path = "pcloud/windows.rs"]
+mod pcloud;
 mod search;
 mod selectable_text;
 mod session;

@@ -16,6 +16,8 @@ mod sizes;
 use sizes::SizeState;
 mod grouping;
 mod media_view;
+#[cfg(windows)]
+mod prefetch;
 #[cfg(not(target_os = "macos"))]
 mod preview_window;
 mod wsl;
@@ -85,6 +87,8 @@ pub struct FolderView {
     selection_anchor: Option<PathBuf>,
     sizes: SizeState,
     media: Entity<MediaCache>,
+    #[cfg(windows)]
+    prefetch: prefetch::State,
     media_scope: MediaScope,
     preview_scope: MediaScope,
     inspector_scope: MediaScope,
@@ -331,6 +335,10 @@ impl FolderView {
         let show_hidden = preferences.as_ref().is_some_and(|p| p.read(cx).show_hidden);
         if let Some(preferences) = preferences {
             cx.observe(&preferences, |this, preferences, cx| {
+                #[cfg(windows)]
+                if this.prefetch.mounted {
+                    this.sync_prefetch(cx);
+                }
                 this.set_hidden_visibility(preferences.read(cx).show_hidden, cx);
                 this.compact = preferences.read(cx).value.compact;
                 let paths = &preferences.read(cx).value.pinned_folders;
@@ -374,7 +382,14 @@ impl FolderView {
         };
         cx.observe(&media, |_, _, cx| cx.notify()).detach();
         let operations = crate::operation_center::init(cx);
-        cx.observe(&operations, |_, _, cx| cx.notify()).detach();
+        cx.observe(&operations, |_view, _operations, cx| {
+            #[cfg(windows)]
+            if _view.prefetch.mounted && _operations.read(cx).has_active() {
+                _view.prefetch.stop();
+            }
+            cx.notify();
+        })
+        .detach();
         let volumes = crate::macos_volumes::init(cx);
         let (initial_drives, initial_space, volume_snapshot_version, volume_seq) = {
             let monitor = volumes.read(cx);
@@ -405,6 +420,8 @@ impl FolderView {
             selection_anchor: None,
             sizes: SizeState::default(),
             media,
+            #[cfg(windows)]
+            prefetch: Default::default(),
             media_scope: MediaScope::new(),
             preview_scope: MediaScope::new(),
             inspector_scope: MediaScope::new(),
@@ -862,6 +879,10 @@ impl FolderView {
     }
 
     fn load(&mut self, location: Location, select: Option<String>, cx: &mut Context<Self>) {
+        #[cfg(windows)]
+        {
+            self.prefetch = prefetch::State::default();
+        }
         self.reset_name_search();
         self.pending_select_path = None;
         self.pending_rename = None;
@@ -932,6 +953,8 @@ impl FolderView {
         };
 
         let (tx, rx) = async_channel::bounded::<ListingEvent>(16);
+        #[cfg(windows)]
+        let (probe_tx, probe_rx) = async_channel::bounded(1);
         let (listing_guard, listing_waiter) = crate::directory_watch::completion_pair();
         let token = self.cancel.clone();
         let list_path = path.clone();
@@ -940,6 +963,14 @@ impl FolderView {
             .spawn(move || {
                 let _guard = listing_guard;
                 list_dir(&list_path, &token, |ev| tx.send_blocking(ev).is_ok());
+                // Deliver the listing before probing the mount. Never hold up the first paint.
+                #[cfg(windows)]
+                {
+                    drop(tx);
+                    if !token.is_cancelled() && crate::pcloud::is_pcloud_directory(&list_path) {
+                        let _ = probe_tx.try_send(());
+                    }
+                }
             });
         if let Err(e) = spawned {
             self.loading = false;
@@ -959,6 +990,13 @@ impl FolderView {
                 {
                     break;
                 }
+            }
+            #[cfg(windows)]
+            if probe_rx.recv().await.is_ok() && !listing_token.is_cancelled() {
+                let _ = this.update(cx, |view, cx| {
+                    view.prefetch.mounted = true;
+                    cx.notify();
+                });
             }
         }));
         cx.notify();
@@ -1053,6 +1091,8 @@ impl FolderView {
     }
 
     fn rebuild_filtered(&mut self, keep: Option<&Path>, previous: Option<&str>) {
+        #[cfg(windows)]
+        self.prefetch.rebuild();
         let show_hidden = self.show_hidden;
         let revealed = self.launch_reveal.as_deref();
         let query = self.query.to_lowercase();
@@ -1208,6 +1248,11 @@ impl FolderView {
                 cx.notify();
             }
             return;
+        }
+        #[cfg(windows)]
+        if entry.kind == EntryKind::File && crate::media::is_image_path(&path) {
+            self.prefetch.open_external(&path);
+            cx.notify();
         }
         self.open_filesystem_target(path, entry.kind, window, cx);
     }
@@ -1629,6 +1674,8 @@ impl FolderView {
     }
     pub(crate) fn deactivate_for_switch(&mut self, changing: bool, cx: &mut Context<Self>) {
         if changing {
+            #[cfg(windows)]
+            self.prefetch.stop();
             self.pause_name_search(cx);
         }
         self.cancel_address(cx);
@@ -2384,6 +2431,10 @@ impl Render for FolderView {
         self.sync_pin_remove_focus(cx);
         self.reset_blocked_typeahead(window, cx);
         self.flush_directory_refresh(cx);
+        #[cfg(windows)]
+        if self.prefetch.mounted {
+            self.sync_prefetch(cx);
+        }
         let t = self.theme(window);
         self.sync_presence(window, cx);
         self.check_motion_layout();

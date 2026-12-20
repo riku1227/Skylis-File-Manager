@@ -2,6 +2,8 @@
 mod decode;
 #[cfg(target_os = "macos")]
 pub(crate) mod macos_actions;
+#[cfg(windows)]
+mod prefetch;
 #[cfg(target_os = "macos")]
 pub(crate) mod quicklook;
 #[cfg(windows)]
@@ -20,6 +22,8 @@ use std::{
 };
 
 pub const TEXT_LIMIT: usize = 128 * 1024;
+#[cfg(windows)]
+pub(crate) const PREFETCH_FILE_LIMIT: u64 = decode::SOURCE_LIMIT;
 const CACHE_BYTES: usize = 64 * 1024 * 1024;
 const CACHE_ENTRIES: usize = 384;
 const QUEUE_CAPACITY: usize = 96;
@@ -164,6 +168,12 @@ impl Job {
 struct Queue {
     jobs: VecDeque<Job>,
     active: HashSet<JobId>,
+    #[cfg(windows)]
+    priority: Option<prefetch::Priority>,
+    #[cfg(windows)]
+    preloading: Option<prefetch::Flight>,
+    #[cfg(windows)]
+    sources: prefetch::Sources,
     closed: bool,
     capacity: usize,
 }
@@ -173,12 +183,25 @@ impl Queue {
         Self {
             jobs: VecDeque::new(),
             active: HashSet::new(),
+            #[cfg(windows)]
+            priority: None,
+            #[cfg(windows)]
+            preloading: None,
+            #[cfg(windows)]
+            sources: Default::default(),
             closed: false,
             capacity,
         }
     }
     fn push(&mut self, job: Job) {
         if self.closed || self.capacity == 0 || !job.current() || self.active.contains(&job.id()) {
+            return;
+        }
+        #[cfg(windows)]
+        if let Some(flight) = &mut self.preloading
+            && job.key == flight.key
+        {
+            flight.demand = Some(job);
             return;
         }
         self.jobs
@@ -198,8 +221,10 @@ impl Queue {
         let index = self
             .jobs
             .iter()
-            .rposition(|job| job.key.kind == Kind::Preview)
-            .or_else(|| self.jobs.len().checked_sub(1))?;
+            .rposition(|job| job.key.kind == Kind::Preview);
+        #[cfg(windows)]
+        let index = index.or_else(|| self.priority.as_ref()?.next(&self.jobs));
+        let index = index.or_else(|| self.jobs.len().checked_sub(1))?;
         let job = self.jobs.remove(index)?;
         self.active.insert(job.id());
         Some(job)
@@ -262,6 +287,8 @@ struct Cached {
 }
 
 pub struct MediaCache {
+    #[cfg(windows)]
+    prefetch: Option<prefetch::Prefetcher>,
     entries: HashMap<Key, Cached>,
     recency: BTreeMap<u64, Key>,
     by_path: HashMap<PathBuf, Vec<Key>>,
@@ -285,6 +312,8 @@ impl MediaCache {
         let shell = Arc::new(WorkerQueue::new());
         // Small result capacity also bounds decoded images waiting for the UI.
         let (tx, rx) = async_channel::bounded::<Completed>(4);
+        #[cfg(windows)]
+        let prefetch = Some(prefetch::Prefetcher::new(tx.clone()));
         let fast_queue = fast.clone();
         let shell_queue = shell.clone();
         let fast_tx = tx.clone();
@@ -296,7 +325,7 @@ impl MediaCache {
                         fast_queue.complete(&job);
                         continue;
                     }
-                    let (value, needs_shell) = load_fast(&job);
+                    let (value, needs_shell) = load_fast(&job, &fast_queue);
                     if job.current() {
                         if fast_tx
                             .send_blocking(Completed {
@@ -415,6 +444,8 @@ impl MediaCache {
             }
         });
         Self {
+            #[cfg(windows)]
+            prefetch,
             entries: HashMap::new(),
             recency: BTreeMap::new(),
             by_path: HashMap::new(),
@@ -437,6 +468,18 @@ impl MediaCache {
         self.flush_pending_drops(cx);
         if entry.kind != EntryKind::File || !is_image_path(&entry.path) {
             return None;
+        }
+        #[cfg(windows)]
+        if let Some(Cached {
+            value: PreviewContent::Image(image),
+            ..
+        }) = self.entries.get(&Key {
+            path: entry.path.clone(),
+            modified: entry.modified,
+            len: entry.size,
+            kind: Kind::Preview,
+        }) {
+            return Some(image.clone());
         }
         match self.get(entry, Kind::Thumbnail(edge.clamp(64, 512)), scope) {
             PreviewContent::Image(image) => Some(image),
@@ -696,7 +739,7 @@ fn render_image(mut image: image::RgbaImage) -> PreviewContent {
     render_image_bgra(image)
 }
 
-fn load_fast(job: &Job) -> (PreviewContent, bool) {
+fn load_fast(job: &Job, _queue: &WorkerQueue) -> (PreviewContent, bool) {
     let fallback = |reason: String| {
         (
             PreviewContent::Metadata {
@@ -734,7 +777,15 @@ fn load_fast(job: &Job) -> (PreviewContent, bool) {
             }
             Kind::Preview => 1600,
         };
-        match decode::image(&job.key.path, edge) {
+        let image = decode::read_bytes(&job.key.path).and_then(|bytes| {
+            let result = decode::decode_bytes(&bytes, edge);
+            #[cfg(windows)]
+            if result.is_ok() && matches!(job.key.kind, Kind::Thumbnail(_)) {
+                _queue.remember_source(&job.key, bytes);
+            }
+            result
+        });
+        match image {
             Ok(image) => (
                 render_image(image),
                 cfg!(windows) && matches!(job.key.kind, Kind::Thumbnail(_)),
@@ -874,6 +925,8 @@ mod tests {
         // Pure cache test: do not start OS workers under GPUI's deterministic
         // scheduler, which rejects nondeterministic worker wakeups in full suites.
         let cache = cx.new(|cx| MediaCache {
+            #[cfg(windows)]
+            prefetch: None,
             entries: HashMap::new(),
             recency: BTreeMap::new(),
             by_path: HashMap::new(),
@@ -983,6 +1036,8 @@ mod tests {
         entry.size = Some(123);
         let scope = MediaScope::new();
         let cache = cx.new(|cx| MediaCache {
+            #[cfg(windows)]
+            prefetch: None,
             entries: HashMap::new(),
             recency: BTreeMap::new(),
             by_path: HashMap::new(),
@@ -1047,6 +1102,8 @@ mod tests {
         cx: &mut gpui::TestAppContext,
     ) {
         let cache = cx.new(|cx| MediaCache {
+            #[cfg(windows)]
+            prefetch: None,
             entries: HashMap::new(),
             recency: BTreeMap::new(),
             by_path: HashMap::new(),
