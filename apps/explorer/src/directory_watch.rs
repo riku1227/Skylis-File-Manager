@@ -222,7 +222,8 @@ impl Shared {
     }
 }
 
-fn validate_path(path: &Path) -> Result<(), String> {
+/// Lexical checks only. Suitable for filtering commands before any drive I/O.
+pub(crate) fn validate_path(path: &Path) -> Result<(), String> {
     if !path.is_absolute() || path.as_os_str().as_encoded_bytes().contains(&0) {
         return Err("フォルダー監視には有効な絶対パスが必要です".into());
     }
@@ -240,7 +241,8 @@ fn validate_path(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn check_local_drive(path: &Path) -> Result<(), String> {
+/// Mapped drives and network mounts require a worker-side check as well.
+pub(crate) fn check_local_drive(path: &Path) -> Result<(), String> {
     #[cfg(windows)]
     {
         use std::path::{Component, Prefix};

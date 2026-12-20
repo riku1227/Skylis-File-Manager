@@ -457,6 +457,56 @@ fn archive_worker_disconnect_releases_lane_and_allows_recovery(cx: &mut gpui::Te
 }
 
 #[gpui::test]
+fn group_selected_cancel_in_queue_leaves_no_folder(cx: &mut gpui::TestAppContext) {
+    cx.background_executor.allow_parking();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let paths = vec![root.join("one"), root.join("two")];
+    for path in &paths {
+        std::fs::write(path, "original").unwrap();
+    }
+    let selection =
+        file_operations::GroupSelection::capture(root.into(), paths.clone(), || false).unwrap();
+    let center = cx.update(init);
+    let (release, hold) = bounded::<()>(1);
+    let result = cx.add_empty_window().update(|window, cx| {
+        center.update(cx, |center, cx| {
+            center
+                .submit_transfer(
+                    JobKind::Move,
+                    PathLease::default(),
+                    None,
+                    window.window_handle(),
+                    move |_| {
+                        hold.recv_blocking().ok();
+                        Ok(TransferOutcome::Completed)
+                    },
+                    cx,
+                )
+                .unwrap();
+            let receiver = center
+                .group_selected(Arc::new(selection), "group", window, cx)
+                .unwrap();
+            let id = center.transfer_pending.front().unwrap().id;
+            assert!(center.cancel(id, cx));
+            receiver
+        })
+    });
+    release.try_send(()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while center.read_with(cx, |center, _| center.has_active()) {
+        assert!(Instant::now() < deadline);
+        cx.run_until_parked();
+        std::thread::yield_now();
+    }
+    assert_eq!(result.try_recv().unwrap(), Ok(TransferOutcome::Aborted));
+    assert!(!root.join("group").exists());
+    for path in paths {
+        assert_eq!(std::fs::read(path).unwrap(), b"original");
+    }
+}
+
+#[gpui::test]
 fn native_transfer_waits_in_a_bounded_fifo(cx: &mut gpui::TestAppContext) {
     cx.background_executor.allow_parking();
     let window = cx

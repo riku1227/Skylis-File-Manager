@@ -137,6 +137,7 @@ impl FolderView {
             || self.loading
             || self.name_editor.is_some()
             || self.archive_dialog.is_some()
+            || self.group_dialog.is_some()
             || self.context_menu.is_some()
             || self.marquee_in_progress()
             || self.scrollbar_drag.is_some()

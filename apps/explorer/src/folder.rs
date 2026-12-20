@@ -27,6 +27,7 @@ mod archives;
 pub(crate) mod context_menu;
 mod delete;
 pub(crate) mod display_settings;
+mod group_selected;
 mod name_editor;
 mod name_operations;
 mod name_search;
@@ -111,6 +112,7 @@ pub struct FolderView {
     name_editor: Option<name_editor::NameEditor>,
     archive_index: Option<std::sync::Arc<explorer_core::archive::ArchiveIndex>>,
     archive_dialog: Option<archives::ArchiveDialog>,
+    group_dialog: Option<group_selected::GroupDialog>,
     operations: Entity<crate::operation_center::OperationCenter>,
     menu_presence:
         crate::motion::Presence<(ContextMenu, Vec<(&'static str, context_menu::Command)>)>,
@@ -206,6 +208,7 @@ impl FolderView {
     pub(crate) fn tab_workflow_blocked(&self) -> bool {
         self.name_editor.is_some()
             || self.archive_dialog.is_some()
+            || self.group_dialog.is_some()
             || self.context_menu.is_some()
             || self.display_settings.open
             || !self.typeahead.composition.is_empty()
@@ -440,6 +443,7 @@ impl FolderView {
             name_editor: None,
             archive_index: None,
             archive_dialog: None,
+            group_dialog: None,
             operations,
             menu_presence: Default::default(),
             pane_generation: 0,
@@ -897,6 +901,7 @@ impl FolderView {
         let restored_display = self.restored_display.take();
         self.close_display_settings(cx);
         self.archive_dialog = None;
+        self.group_dialog = None;
         self.startup_handoff = None;
         self.launch_selection = false;
         self.launch_reveal = None;
@@ -1680,6 +1685,7 @@ impl FolderView {
                 && self.menu_focus.is_focused(window))
             || self.name_editor.is_some()
             || self.archive_dialog.is_some()
+            || self.group_dialog.is_some()
             || self.inspector_mounted_focused(window, cx)
             || self.search.focus_handle(cx).is_focused(window)
             || self.search_filter_focus(window, cx)
@@ -2295,6 +2301,8 @@ impl Focusable for FolderView {
     fn focus_handle(&self, cx: &App) -> FocusHandle {
         if let Some(dialog) = &self.archive_dialog {
             dialog.input.focus_handle(cx)
+        } else if let Some(dialog) = &self.group_dialog {
+            dialog.input.focus_handle(cx)
         } else if let Some(editor) = &self.name_editor {
             editor.input.focus_handle(cx)
         } else {
@@ -2731,6 +2739,9 @@ impl Render for FolderView {
             })
             .when(self.archive_dialog.is_some(), |d| {
                 d.child(self.render_archive_dialog(t, cx))
+            })
+            .when_some(self.group_dialog.as_ref(), |d, dialog| {
+                d.child(dialog.render(t, cx))
             })
     }
 }

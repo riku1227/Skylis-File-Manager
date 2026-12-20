@@ -247,6 +247,7 @@ struct TransferNotice {
     origin: Location,
     listing: CancelToken,
     text: String,
+    select_folder: Option<String>,
 }
 
 impl TransferNotice {
@@ -411,7 +412,15 @@ impl FolderView {
                 }
                 _ => false,
             };
-            if refresh {
+            if let Some(name) = notice.and_then(|notice| notice.select_folder.as_ref())
+                && !view.tab_workflow_blocked()
+                && !view.search_active()
+                && !view.editing_address
+                && !view.marquee_in_progress()
+            {
+                view.load(view.history.current().clone(), Some(name.clone()), cx);
+                view.launch_reveal = name.starts_with('.').then(|| name.clone());
+            } else if refresh {
                 view.request_refresh(cx);
             }
             if let Some(notice) = notice {
@@ -595,21 +604,26 @@ impl FolderView {
         paths: Vec<PathBuf>,
         receiver: async_channel::Receiver<file_operations::TransferResult>,
         completed: &'static str,
+        new_folder: Option<String>,
         cx: &mut Context<Self>,
     ) {
         let origin = self.history.current().clone();
         let listing = self.cancel.clone();
         let initiator = cx.entity_id();
-        let directories = paths
+        let mut directories: BTreeSet<_> = paths
             .iter()
             .filter_map(|p| p.parent().map(Path::to_path_buf))
             .collect();
+        if let (Some(parent), Some(name)) = (self.path(), &new_folder) {
+            directories.insert(parent.join(name));
+        }
         let events = file_transfer_events(cx);
         cx.spawn(async move |_, cx| {
             let result = receiver
                 .recv()
                 .await
                 .unwrap_or_else(|_| Err("ファイル操作の結果を取得できませんでした".into()));
+            let select_folder = new_folder.filter(|_| result == Ok(TransferOutcome::Completed));
             let text = match result {
                 Ok(TransferOutcome::Completed) => completed.into(),
                 Ok(TransferOutcome::CompletedWithIssues) => {
@@ -629,6 +643,7 @@ impl FolderView {
                         origin,
                         listing,
                         text,
+                        select_folder,
                     }),
                 })
             });
@@ -797,7 +812,7 @@ impl FolderView {
                     let completion = FileTransferCompleted {
                         directories,
                         possibly_removed: context.sources,
-                        notice: Some(TransferNotice { initiator, origin: context.origin, listing: context.listing, text }),
+                        notice: Some(TransferNotice { initiator, origin: context.origin, listing: context.listing, text, select_folder: None }),
                     };
                     events.update(cx, |_, cx| {
                         cx.emit(completion);
@@ -997,6 +1012,7 @@ impl FolderView {
                                     origin,
                                     listing,
                                     text: error.to_string(),
+                                    select_folder: None,
                                 }),
                             },
                         };
@@ -1387,6 +1403,7 @@ mod tests {
                         origin: Location::Folder(source.clone()),
                         listing: tokens[0].clone(),
                         text: "completed".into(),
+                        select_folder: None,
                     }),
                 })
             });
@@ -1439,6 +1456,7 @@ mod tests {
                         origin: Location::Folder(source),
                         listing: tokens[0].clone(),
                         text: "stale".into(),
+                        select_folder: None,
                     }),
                 })
             });
@@ -1490,7 +1508,7 @@ mod tests {
         sender.try_send(Ok(TransferOutcome::Completed)).unwrap();
         windows[1]
             .update(cx, |view, _, cx| {
-                view.observe_mutation_result(vec![moved], receiver, "removed", cx);
+                view.observe_mutation_result(vec![moved], receiver, "removed", None, cx);
             })
             .unwrap();
         cx.run_until_parked();

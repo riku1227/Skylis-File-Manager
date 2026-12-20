@@ -6,6 +6,9 @@ use crate::operation_center::{
 use anyhow::Context as _;
 use std::path::{Path, PathBuf};
 
+mod group_selected;
+pub(crate) use group_selected::GroupSelection;
+
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
@@ -336,7 +339,7 @@ fn macos_trash(paths: &[PathBuf], worker: &JobWorker) -> anyhow::Result<Transfer
         if worker.is_cancelled() {
             return Ok(TransferOutcome::Aborted);
         }
-        report_delete_items(worker, paths.len(), index, Some(path));
+        report_items(worker, paths.len(), index, Some(path));
         let path_bytes = CString::new(path.as_os_str().as_bytes())?;
         let mut error = [0 as c_char; 1024];
         if !unsafe { skylis_trash_item(path_bytes.as_ptr(), error.as_mut_ptr(), error.len()) } {
@@ -350,13 +353,12 @@ fn macos_trash(paths: &[PathBuf], worker: &JobWorker) -> anyhow::Result<Transfer
                 },
             });
         }
-        report_delete_items(worker, paths.len(), index + 1, Some(path));
+        report_items(worker, paths.len(), index + 1, Some(path));
     }
     Ok(TransferOutcome::Completed)
 }
 
-#[cfg(any(windows, target_os = "macos"))]
-fn report_delete_items(worker: &JobWorker, total: usize, done: usize, current: Option<&Path>) {
+fn report_items(worker: &JobWorker, total: usize, done: usize, current: Option<&Path>) {
     use crate::operation_center::{JobProgress, ProgressMeasure, TotalState};
     worker.report(JobProgress {
         measure: ProgressMeasure::Measured {

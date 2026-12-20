@@ -49,6 +49,7 @@ pub(super) enum Command {
     Cut,
     Paste,
     Rename,
+    GroupSelected,
     Delete,
     Extract,
     ExtractAll,
@@ -453,6 +454,11 @@ impl FolderView {
         }
         if single {
             commands.push(("名前の変更", Command::Rename));
+        } else if item && self.can_group_selected() {
+            commands.push((
+                "選択項目を新しいフォルダーにまとめる",
+                Command::GroupSelected,
+            ));
         }
         if item
             && self.path().is_some()
@@ -608,6 +614,7 @@ impl FolderView {
                     self.begin_rename(path, window, cx);
                 }
             }
+            Command::GroupSelected => self.begin_group_selected(window, cx),
             Command::Delete => self.delete_selected(&DeleteFiles, window, cx),
             Command::Extract => self.begin_extract(true, window, cx),
             Command::ExtractAll => self.begin_extract(false, window, cx),
@@ -869,6 +876,9 @@ impl FolderView {
             .when(layout.left, |d| d.flex_row_reverse())
             .when(
                 live && (matches!(menu.target, MenuTarget::Place(..) | MenuTarget::Search(_))
+                    || commands
+                        .iter()
+                        .any(|(_, cmd)| *cmd == Command::GroupSelected)
                     || last_split.is_some()),
                 |d| d.key_context("ExplorerContextMenu"),
             )
@@ -944,7 +954,12 @@ impl Command {
             | Self::OpenExternal
             | Self::NewFolder
             | Self::NewText => 0,
-            Self::Copy | Self::Cut | Self::Paste | Self::Rename | Self::Delete => 1,
+            Self::Copy
+            | Self::Cut
+            | Self::Paste
+            | Self::Rename
+            | Self::GroupSelected
+            | Self::Delete => 1,
             Self::Compress | Self::Pin | Self::CopyPath | Self::Refresh => 2,
             _ => 3,
         }

@@ -13,29 +13,37 @@ pub(super) fn item_previews(
     cancelled: impl Fn() -> bool,
 ) -> Vec<(Preset, String)> {
     let time = chrono::Local::now().naive_local();
-    let parent_name = parent.file_name().and_then(|name| name.to_str());
     let mut rows = Vec::new();
     for (preset, _) in Preset::ALL {
-        let pattern = preset.pattern(kind);
-        for n in 1..=MAX_NEW_ITEM_ATTEMPTS {
-            if cancelled() {
-                return Vec::new();
-            }
-            let Ok(name) = crate::naming::candidate(kind, pattern, parent_name, time, n) else {
-                // For example, a drive root has no parent name.
-                break;
-            };
-            match std::fs::symlink_metadata(parent.join(&name)) {
-                Ok(_) => continue,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    rows.push((preset, name));
-                }
-                Err(_) => {}
-            }
-            break;
+        if let Some(name) = preview_name(parent, kind, preset.pattern(kind), time, &cancelled) {
+            rows.push((preset, name));
+        } else if cancelled() {
+            return Vec::new();
         }
     }
     rows
+}
+
+pub(super) fn preview_name(
+    parent: &Path,
+    kind: NewItem,
+    pattern: &str,
+    time: chrono::NaiveDateTime,
+    cancelled: impl Fn() -> bool,
+) -> Option<String> {
+    let parent_name = parent.file_name().and_then(|name| name.to_str());
+    for n in 1..=MAX_NEW_ITEM_ATTEMPTS {
+        if cancelled() {
+            return None;
+        }
+        let name = crate::naming::candidate(kind, pattern, parent_name, time, n).ok()?;
+        match std::fs::symlink_metadata(parent.join(&name)) {
+            Ok(_) => continue,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Some(name),
+            Err(_) => return None,
+        }
+    }
+    None
 }
 
 fn create_exclusive(target: &Path, kind: NewItem) -> std::io::Result<()> {
