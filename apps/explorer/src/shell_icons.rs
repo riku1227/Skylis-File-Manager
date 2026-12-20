@@ -1,7 +1,8 @@
 //! OS shell images, fetched on a bounded worker, never during UI layout/paint.
+use crate::media::image_cache::{CacheValue, ImageCache};
 use gpui::{Context, RenderImage, Task};
 use std::{
-    collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    collections::{HashSet, VecDeque},
     path::{Path, PathBuf},
     sync::{Arc, Condvar, Mutex},
     time::Duration,
@@ -47,124 +48,23 @@ pub struct ShellIcons {
     _receiver: Task<()>,
 }
 
-// Bound both pixel storage and negative entries. Cache hits retain the same RenderImage ID,
-// so new icons never invalidate images that GPUI has already uploaded to the GPU.
-struct CachedIcon {
-    image: Option<Arc<RenderImage>>,
-    touched: u64,
-    bytes: usize,
-}
+type IconCache = ImageCache<Key, Option<Arc<RenderImage>>>;
 
-struct IconCache {
-    entries: HashMap<Key, CachedIcon>,
-    recency: BTreeMap<u64, Key>,
-    pending_drops: Vec<Arc<RenderImage>>,
-    clock: u64,
-    bytes: usize,
-    max_entries: usize,
-    max_bytes: usize,
+impl CacheValue for Option<Arc<RenderImage>> {
+    fn image(&self) -> Option<&Arc<RenderImage>> {
+        self.as_ref()
+    }
+
+    fn bytes(&self) -> usize {
+        self.as_ref()
+            .and_then(|image| image.as_bytes(0))
+            .map_or(0, <[u8]>::len)
+    }
 }
 
 impl IconCache {
-    fn new(max_entries: usize, max_bytes: usize) -> Self {
-        Self {
-            entries: HashMap::new(),
-            recency: BTreeMap::new(),
-            pending_drops: Vec::new(),
-            clock: 0,
-            bytes: 0,
-            max_entries,
-            max_bytes,
-        }
-    }
-
-    fn get(&mut self, key: &Key) -> Option<Option<Arc<RenderImage>>> {
-        let entry = self.entries.get_mut(key)?;
-        self.recency.remove(&entry.touched);
-        self.clock += 1;
-        entry.touched = self.clock;
-        self.recency.insert(self.clock, key.clone());
-        Some(entry.image.clone())
-    }
-
-    fn enqueue_drop(&mut self, image: Arc<RenderImage>, ready: &mut Vec<Arc<RenderImage>>) {
-        if Arc::strong_count(&image) == 1 {
-            ready.push(image);
-        } else if !self
-            .pending_drops
-            .iter()
-            .any(|pending| Arc::ptr_eq(pending, &image))
-        {
-            self.pending_drops.push(image);
-        }
-    }
-
-    fn enqueue_if_replaced(
-        &mut self,
-        old: CachedIcon,
-        incoming: &Option<Arc<RenderImage>>,
-        ready: &mut Vec<Arc<RenderImage>>,
-    ) {
-        if let Some(old_image) = old.image {
-            let keep = incoming
-                .as_ref()
-                .is_some_and(|new_image| Arc::ptr_eq(&old_image, new_image));
-            if !keep {
-                self.enqueue_drop(old_image, ready);
-            }
-        }
-    }
-
-    fn drain_ready_drops(&mut self) -> Vec<Arc<RenderImage>> {
-        let mut ready = Vec::new();
-        let mut i = 0;
-        while i < self.pending_drops.len() {
-            if Arc::strong_count(&self.pending_drops[i]) == 1 {
-                ready.push(self.pending_drops.swap_remove(i));
-            } else {
-                i += 1;
-            }
-        }
-        ready
-    }
-
-    fn insert(&mut self, key: Key, image: Option<Arc<RenderImage>>) -> Vec<Arc<RenderImage>> {
-        let mut ready = Vec::new();
-        if let Some(old) = self.entries.remove(&key) {
-            self.recency.remove(&old.touched);
-            self.bytes -= old.bytes;
-            self.enqueue_if_replaced(old, &image, &mut ready);
-        }
-        let bytes = image
-            .as_ref()
-            .and_then(|image| image.as_bytes(0))
-            .map_or(0, <[u8]>::len);
-        if bytes > self.max_bytes || self.max_entries == 0 {
-            ready.extend(self.drain_ready_drops());
-            return ready;
-        }
-        while self.entries.len() >= self.max_entries || self.bytes + bytes > self.max_bytes {
-            let Some((_, oldest)) = self.recency.pop_first() else {
-                break;
-            };
-            if let Some(old) = self.entries.remove(&oldest) {
-                self.bytes -= old.bytes;
-                self.enqueue_if_replaced(old, &image, &mut ready);
-            }
-        }
-        self.clock += 1;
-        self.bytes += bytes;
-        self.recency.insert(self.clock, key.clone());
-        self.entries.insert(
-            key,
-            CachedIcon {
-                image,
-                touched: self.clock,
-                bytes,
-            },
-        );
-        ready.extend(self.drain_ready_drops());
-        ready
+    fn insert(&mut self, key: Key, image: Option<Arc<RenderImage>>) {
+        self.insert_with_eviction(key, image, |_| {});
     }
 }
 
@@ -321,10 +221,9 @@ impl ShellIcons {
                                 .map(|buffer| {
                                     Arc::new(RenderImage::new(vec![image::Frame::new(buffer)]))
                                 });
-                            for evicted in this.cache.insert(key, rendered) {
-                                cx.drop_image(evicted, None);
-                            }
+                            this.cache.insert(key, rendered);
                         }
+                        this.flush_pending_drops(cx);
                         cx.notify();
                     })
                     .is_err()
@@ -366,13 +265,13 @@ impl ShellIcons {
             size: size.clamp(16, 256),
             attributes_only: false,
         };
-        if let Some(image) = self.cache.get(&key) {
+        if let Some(image) = self.cache.get(&key).cloned() {
             return image.or_else(|| self.get_key(fallback));
         }
         // Publish both requests under one lock: the worker must see the cheap type
         // lookup before it can start an exact lookup that invokes a slow extension.
         // A ready exact icon remains stable; only the fallback is replaced.
-        let fallback_image = self.cache.get(&fallback);
+        let fallback_image = self.cache.get(&fallback).cloned();
         {
             let mut queue = self
                 .requests
@@ -414,7 +313,7 @@ impl ShellIcons {
             .queued
             .iter()
             .chain(queue.in_flight.iter())
-            .chain(self.cache.entries.keys())
+            .chain(self.cache.keys())
         {
             assert!(
                 key.attributes_only,
@@ -436,7 +335,7 @@ impl ShellIcons {
             .queued
             .iter()
             .chain(queue.in_flight.iter())
-            .chain(self.cache.entries.keys())
+            .chain(self.cache.keys())
         {
             assert!(key.attributes_only, "exact Shell lookup queued: {key:?}");
             let path = key.path.as_ref().unwrap();
@@ -461,7 +360,7 @@ impl ShellIcons {
     }
 
     fn get_key(&mut self, key: Key) -> Option<Arc<RenderImage>> {
-        if let Some(image) = self.cache.get(&key) {
+        if let Some(image) = self.cache.get(&key).cloned() {
             return image;
         }
         self.request(key);
@@ -777,13 +676,13 @@ mod tests {
         cache.insert(key("offscreen"), Some(image()));
         assert!(Arc::ptr_eq(
             &visible,
-            &cache.get(&key("visible")).unwrap().unwrap()
+            cache.get(&key("visible")).unwrap().as_ref().unwrap()
         ));
         cache.insert(key("new"), Some(image()));
         assert!(cache.get(&key("offscreen")).is_none());
         assert!(Arc::ptr_eq(
             &visible,
-            &cache.get(&key("visible")).unwrap().unwrap()
+            cache.get(&key("visible")).unwrap().as_ref().unwrap()
         ));
     }
 
@@ -794,10 +693,10 @@ mod tests {
         cache.insert(key("b"), Some(image()));
         cache.insert(key("c"), Some(image()));
         assert!(cache.get(&key("a")).is_none());
-        assert_eq!(cache.bytes, 2048);
+        assert_eq!(cache.usage().1, 2048);
         cache.insert(key("missing"), None);
         assert!(matches!(cache.get(&key("missing")), Some(None)));
-        assert_eq!(cache.bytes, 2048);
+        assert_eq!(cache.usage().1, 2048);
     }
 
     #[test]
@@ -832,9 +731,7 @@ mod tests {
         for index in 0..100 {
             cache.insert(key(&index.to_string()), None);
         }
-        assert_eq!(cache.entries.len(), 4);
-        assert_eq!(cache.recency.len(), 4);
-        assert_eq!(cache.bytes, 0);
+        assert_eq!(cache.usage(), (4, 0));
         assert!(matches!(cache.get(&key("99")), Some(None)));
         assert!(cache.get(&key("0")).is_none());
     }
@@ -983,37 +880,43 @@ mod tests {
     fn evicted_icons_held_externally_defer_drop_without_duplicates() {
         let mut cache = IconCache::new(2, 4096);
         let held = image();
-        assert!(cache.insert(key("held"), Some(held.clone())).is_empty());
-        assert!(cache.insert(key("unheld"), Some(image())).is_empty());
-
-        // Evicting "held" while an external view still retains a clone defers GPU drop.
-        let ready = cache.insert(key("next"), Some(image()));
-        assert!(ready.is_empty());
-        assert_eq!(cache.pending_drops.len(), 1);
-        assert!(Arc::ptr_eq(&cache.pending_drops[0], &held));
+        cache.insert(key("held"), Some(held.clone()));
+        cache.insert(key("alias"), Some(held.clone()));
+        cache.insert(key("next"), Some(image()));
+        cache.insert(key("another"), Some(image()));
+        assert!(cache.drain_ready_drops().next().is_none());
+        assert_eq!(cache.pending().len(), 1);
+        assert!(Arc::ptr_eq(&cache.pending()[0], &held));
         assert_eq!(Arc::strong_count(&held), 2);
 
-        // Enqueuing the same RenderImage again must not duplicate it in pending_drops.
-        let mut dup_ready = Vec::new();
-        cache.enqueue_drop(held.clone(), &mut dup_ready);
-        assert!(dup_ready.is_empty());
-        assert_eq!(cache.pending_drops.len(), 1);
-
-        // Draining while externally held keeps it pending.
-        assert!(cache.drain_ready_drops().is_empty());
-        assert_eq!(cache.pending_drops.len(), 1);
-
-        // Evicting an unheld icon returns it immediately for cx.drop_image.
-        let ready = cache.insert(key("third"), Some(image()));
-        assert_eq!(ready.len(), 1);
-        assert_eq!(cache.pending_drops.len(), 1);
-
-        // Once the external view drops its clone, the pending drop is drained.
+        cache.insert(key("third"), Some(image()));
+        assert_eq!(cache.drain_ready_drops().count(), 1);
+        assert_eq!(cache.pending().len(), 1);
         drop(held);
-        let ready = cache.drain_ready_drops();
+        let ready = cache.drain_ready_drops().collect::<Vec<_>>();
         assert_eq!(ready.len(), 1);
         assert_eq!(Arc::strong_count(&ready[0]), 1);
-        assert!(cache.pending_drops.is_empty());
+        assert!(cache.pending().is_empty());
+    }
+
+    #[test]
+    fn oversized_replacement_keeps_the_displayed_icon_and_its_budget() {
+        let mut cache = IconCache::new(2, 1024);
+        let visible = image();
+        cache.insert(key("same"), Some(visible.clone()));
+        let oversized = image::RgbaImage::new(17, 16);
+        cache.insert(
+            key("same"),
+            Some(Arc::new(RenderImage::new(vec![image::Frame::new(
+                oversized,
+            )]))),
+        );
+        assert_eq!(cache.usage(), (1, 1024));
+        assert!(Arc::ptr_eq(
+            &visible,
+            cache.get(&key("same")).unwrap().as_ref().unwrap()
+        ));
+        assert!(cache.pending().is_empty());
     }
 }
 

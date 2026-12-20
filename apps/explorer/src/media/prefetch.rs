@@ -91,8 +91,8 @@ impl MediaCache {
             };
             // The visible gallery and inspector already read originals to build thumbnails.
             if self
-                .entries
-                .get(&key)
+                .store
+                .peek(&key)
                 .is_some_and(|c| matches!(c.value, PreviewContent::Image(_)))
                 || (!decode
                     && self

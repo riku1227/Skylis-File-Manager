@@ -1,5 +1,6 @@
 //! Bounded media loading. All filesystem/codec/Shell work stays on worker threads.
 mod decode;
+pub(crate) mod image_cache;
 #[cfg(target_os = "macos")]
 pub(crate) mod macos_actions;
 #[cfg(windows)]
@@ -11,8 +12,9 @@ mod windows;
 
 use explorer_core::{Entry, EntryKind};
 use gpui::{Context, RenderImage, Task};
+use image_cache::{CacheValue, ImageCache};
 use std::{
-    collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     sync::{
         Arc, Condvar, Mutex,
@@ -292,19 +294,31 @@ impl WorkerQueue {
 struct Cached {
     value: PreviewContent,
     complete: bool,
-    bytes: usize,
-    used: u64,
+}
+
+impl CacheValue for Cached {
+    fn image(&self) -> Option<&Arc<RenderImage>> {
+        match &self.value {
+            PreviewContent::Image(image) => Some(image),
+            _ => None,
+        }
+    }
+
+    fn bytes(&self) -> usize {
+        match &self.value {
+            PreviewContent::Image(image) => image.as_bytes(0).map_or(0, <[u8]>::len),
+            PreviewContent::Text { text, .. } => text.len(),
+            PreviewContent::Metadata { reason } => reason.len(),
+            PreviewContent::Loading => 0,
+        }
+    }
 }
 
 pub struct MediaCache {
     #[cfg(windows)]
     prefetch: Option<prefetch::Prefetcher>,
-    entries: HashMap<Key, Cached>,
-    recency: BTreeMap<u64, Key>,
+    store: ImageCache<Key, Cached>,
     by_path: HashMap<PathBuf, Vec<Key>>,
-    pending_drops: Vec<Arc<RenderImage>>,
-    bytes: usize,
-    clock: u64,
     fast: Arc<WorkerQueue>,
     shell: Arc<WorkerQueue>,
     _receiver: Task<()>,
@@ -456,12 +470,8 @@ impl MediaCache {
         Self {
             #[cfg(windows)]
             prefetch,
-            entries: HashMap::new(),
-            recency: BTreeMap::new(),
+            store: ImageCache::new(CACHE_ENTRIES, CACHE_BYTES),
             by_path: HashMap::new(),
-            pending_drops: Vec::new(),
-            bytes: 0,
-            clock: 0,
             fast,
             shell,
             _receiver: receiver,
@@ -487,7 +497,7 @@ impl MediaCache {
         if let Some(Cached {
             value: PreviewContent::Image(image),
             ..
-        }) = self.entries.get(&Key {
+        }) = self.store.get(&Key {
             drive: scope.drive,
             path: entry.path.clone(),
             modified: entry.modified,
@@ -528,51 +538,9 @@ impl MediaCache {
     }
 
     pub fn flush_pending_drops(&mut self, cx: &mut Context<Self>) {
-        for image in self.drain_ready_drops() {
+        for image in self.store.drain_ready_drops() {
             cx.drop_image(image, None);
         }
-    }
-
-    fn enqueue_drop(&mut self, image: Arc<RenderImage>, ready: &mut Vec<Arc<RenderImage>>) {
-        if Arc::strong_count(&image) == 1 {
-            ready.push(image);
-        } else if !self
-            .pending_drops
-            .iter()
-            .any(|pending| Arc::ptr_eq(pending, &image))
-        {
-            self.pending_drops.push(image);
-        }
-    }
-
-    fn enqueue_if_replaced(
-        &mut self,
-        old: Cached,
-        value: &PreviewContent,
-        ready: &mut Vec<Arc<RenderImage>>,
-    ) {
-        if let PreviewContent::Image(old_image) = old.value {
-            let keep = matches!(
-                value,
-                PreviewContent::Image(new_image) if Arc::ptr_eq(&old_image, new_image)
-            );
-            if !keep {
-                self.enqueue_drop(old_image, ready);
-            }
-        }
-    }
-
-    fn drain_ready_drops(&mut self) -> Vec<Arc<RenderImage>> {
-        let mut ready = Vec::new();
-        let mut i = 0;
-        while i < self.pending_drops.len() {
-            if Arc::strong_count(&self.pending_drops[i]) == 1 {
-                ready.push(self.pending_drops.swap_remove(i));
-            } else {
-                i += 1;
-            }
-        }
-        ready
     }
 
     fn cached_thumbnail(&mut self, entry: &Entry, _scope: &MediaScope) -> Option<Arc<RenderImage>> {
@@ -589,33 +557,8 @@ impl MediaCache {
                     && key.len == entry.size
                     && matches!(key.kind, Kind::Thumbnail(_))
             })
-            .filter_map(|key| {
-                let cached = self.entries.get(key)?;
-                matches!(cached.value, PreviewContent::Image(_)).then_some((key, cached.bytes))
-            })
-            .max_by_key(|(_, bytes)| *bytes)
-            .map(|(key, _)| key.clone())?;
-        let cached = self.entries.get_mut(&key)?;
-        self.recency.remove(&cached.used);
-        self.clock += 1;
-        cached.used = self.clock;
-        self.recency.insert(self.clock, key);
-        match &cached.value {
-            PreviewContent::Image(image) => Some(image.clone()),
-            _ => None,
-        }
-    }
-
-    fn remove_from_by_path(&mut self, key: &Key) {
-        if !matches!(key.kind, Kind::Thumbnail(_)) {
-            return;
-        }
-        if let Some(keys) = self.by_path.get_mut(&key.path) {
-            keys.retain(|existing| existing != key);
-            if keys.is_empty() {
-                self.by_path.remove(&key.path);
-            }
-        }
+            .max_by_key(|key| self.store.peek(key).map(Cached::bytes))?;
+        self.store.get(key)?.image().cloned()
     }
 
     fn get(&mut self, entry: &Entry, kind: Kind, scope: &MediaScope) -> PreviewContent {
@@ -633,11 +576,7 @@ impl MediaCache {
             generation: scope.generation.load(Ordering::Relaxed),
             stage: Stage::Fast,
         };
-        if let Some(cached) = self.entries.get_mut(&key) {
-            self.recency.remove(&cached.used);
-            self.clock += 1;
-            cached.used = self.clock;
-            self.recency.insert(self.clock, key);
+        if let Some(cached) = self.store.get(&key) {
             if !cached.complete {
                 job.stage = Stage::Shell;
                 self.shell.push(job);
@@ -666,69 +605,45 @@ impl MediaCache {
         let key = completed.job.key;
         // A late fast result must never replace an already refined image.
         if completed.job.stage == Stage::Fast
-            && self.entries.get(&key).is_some_and(|cached| cached.complete)
+            && self.store.peek(&key).is_some_and(|cached| cached.complete)
         {
             return;
         }
         let mut value = completed
             .value
-            .or_else(|| self.entries.get(&key).map(|cached| cached.value.clone()))
+            .or_else(|| self.store.peek(&key).map(|cached| cached.value.clone()))
             .unwrap_or_else(|| PreviewContent::Metadata {
                 reason: "この形式のプレビューを生成できませんでした".into(),
             });
-        if let (PreviewContent::Image(new), Some(old)) = (&value, self.entries.get(&key)) {
-            if let PreviewContent::Image(previous) = &old.value {
-                if new.as_bytes(0).map_or(0, <[u8]>::len)
-                    < previous.as_bytes(0).map_or(0, <[u8]>::len)
-                {
-                    value = old.value.clone();
+        if let PreviewContent::Image(new) = &value
+            && let Some(old) = self.store.peek(&key)
+            && old.image().is_some()
+            && new.as_bytes(0).map_or(0, <[u8]>::len) < old.bytes()
+        {
+            value = old.value.clone();
+        }
+        let thumbnail =
+            matches!(key.kind, Kind::Thumbnail(_)) && matches!(value, PreviewContent::Image(_));
+        let cached = Cached {
+            value,
+            complete: completed.final_stage,
+        };
+        let by_path = &mut self.by_path;
+        let indexed = thumbnail.then(|| key.clone());
+        if self.store.insert_with_eviction(key, cached, |old| {
+            if matches!(old.kind, Kind::Thumbnail(_))
+                && let Some(keys) = by_path.get_mut(&old.path)
+            {
+                keys.retain(|key| key != old);
+                if keys.is_empty() {
+                    by_path.remove(&old.path);
                 }
             }
+        }) && let Some(key) = indexed
+        {
+            by_path.entry(key.path.clone()).or_default().push(key);
         }
-        let bytes = content_bytes(&value);
-        if bytes > CACHE_BYTES {
-            self.flush_pending_drops(cx);
-            return;
-        }
-        let mut ready_drops = Vec::new();
-        if let Some(old) = self.entries.remove(&key) {
-            self.recency.remove(&old.used);
-            self.remove_from_by_path(&key);
-            self.bytes -= old.bytes;
-            self.enqueue_if_replaced(old, &value, &mut ready_drops);
-        }
-        while self.entries.len() >= CACHE_ENTRIES || self.bytes + bytes > CACHE_BYTES {
-            let Some((_, oldest)) = self.recency.pop_first() else {
-                break;
-            };
-            if let Some(old) = self.entries.remove(&oldest) {
-                self.remove_from_by_path(&oldest);
-                self.bytes -= old.bytes;
-                self.enqueue_if_replaced(old, &value, &mut ready_drops);
-            }
-        }
-        self.clock += 1;
-        self.bytes += bytes;
-        self.recency.insert(self.clock, key.clone());
-        if matches!(key.kind, Kind::Thumbnail(_)) && matches!(value, PreviewContent::Image(_)) {
-            self.by_path
-                .entry(key.path.clone())
-                .or_default()
-                .push(key.clone());
-        }
-        self.entries.insert(
-            key,
-            Cached {
-                value,
-                complete: completed.final_stage,
-                bytes,
-                used: self.clock,
-            },
-        );
-        ready_drops.extend(self.drain_ready_drops());
-        for image in ready_drops {
-            cx.drop_image(image, None);
-        }
+        self.flush_pending_drops(cx);
     }
 }
 
@@ -736,15 +651,6 @@ impl Drop for MediaCache {
     fn drop(&mut self) {
         self.fast.close();
         self.shell.close();
-    }
-}
-
-fn content_bytes(value: &PreviewContent) -> usize {
-    match value {
-        PreviewContent::Image(image) => image.as_bytes(0).map_or(0, <[u8]>::len),
-        PreviewContent::Text { text, .. } => text.len(),
-        PreviewContent::Metadata { reason } => reason.len(),
-        PreviewContent::Loading => 0,
     }
 }
 
@@ -902,6 +808,17 @@ mod tests {
             stage: Stage::Fast,
         }
     }
+    fn test_cache(cx: &mut Context<MediaCache>) -> MediaCache {
+        MediaCache {
+            #[cfg(windows)]
+            prefetch: None,
+            store: ImageCache::new(CACHE_ENTRIES, CACHE_BYTES),
+            by_path: HashMap::new(),
+            fast: Arc::new(WorkerQueue::new()),
+            shell: Arc::new(WorkerQueue::new()),
+            _receiver: cx.spawn(async |_, _| {}),
+        }
+    }
     #[test]
     fn gallery_threshold_requires_files_and_includes_exactly_eighty_percent() {
         assert!(!gallery_ratio(0, 0));
@@ -947,19 +864,7 @@ mod tests {
     ) {
         // Pure cache test: do not start OS workers under GPUI's deterministic
         // scheduler, which rejects nondeterministic worker wakeups in full suites.
-        let cache = cx.new(|cx| MediaCache {
-            #[cfg(windows)]
-            prefetch: None,
-            entries: HashMap::new(),
-            recency: BTreeMap::new(),
-            by_path: HashMap::new(),
-            pending_drops: Vec::new(),
-            bytes: 0,
-            clock: 0,
-            fast: Arc::new(WorkerQueue::new()),
-            shell: Arc::new(WorkerQueue::new()),
-            _receiver: cx.spawn(async |_, _| {}),
-        });
+        let cache = cx.new(test_cache);
         let scope = MediaScope::new();
         cache.update(cx, |cache, cx| {
             let value = render_image(image::RgbaImage::new(512, 512));
@@ -973,13 +878,10 @@ mod tests {
                     cx,
                 );
             }
-            assert!(cache.bytes <= CACHE_BYTES);
-            assert!(cache.entries.len() <= CACHE_ENTRIES);
-            assert_eq!(cache.recency.len(), cache.entries.len());
-            assert_eq!(
-                cache.by_path.values().map(Vec::len).sum::<usize>(),
-                cache.entries.len()
-            );
+            let (count, bytes) = cache.store.usage();
+            assert!(bytes <= CACHE_BYTES);
+            assert!(count <= CACHE_ENTRIES);
+            assert_eq!(cache.by_path.values().map(Vec::len).sum::<usize>(), count);
             let mut refined = job("latest", &scope, Kind::Thumbnail(512));
             refined.stage = Stage::Shell;
             cache.accept(
@@ -1003,7 +905,8 @@ mod tests {
                 },
                 cx,
             );
-            let PreviewContent::Image(actual) = &cache.entries[&refined.key].value else {
+            let PreviewContent::Image(actual) = &cache.store.peek(&refined.key).unwrap().value
+            else {
                 panic!("image missing")
             };
             assert!(Arc::ptr_eq(&expected, actual));
@@ -1015,7 +918,8 @@ mod tests {
                 },
                 cx,
             );
-            let PreviewContent::Image(actual) = &cache.entries[&refined.key].value else {
+            let PreviewContent::Image(actual) = &cache.store.peek(&refined.key).unwrap().value
+            else {
                 panic!("failed refinement discarded fallback")
             };
             assert!(Arc::ptr_eq(&expected, actual));
@@ -1058,19 +962,7 @@ mod tests {
         entry.modified = None;
         entry.size = Some(123);
         let scope = MediaScope::new();
-        let cache = cx.new(|cx| MediaCache {
-            #[cfg(windows)]
-            prefetch: None,
-            entries: HashMap::new(),
-            recency: BTreeMap::new(),
-            by_path: HashMap::new(),
-            pending_drops: Vec::new(),
-            bytes: 0,
-            clock: 0,
-            fast: Arc::new(WorkerQueue::new()),
-            shell: Arc::new(WorkerQueue::new()),
-            _receiver: cx.spawn(async |_, _| {}),
-        });
+        let cache = cx.new(test_cache);
         cache.update(cx, |cache, cx| {
             for edge in [64, 128] {
                 let mut job = job("preview-fixture.png", &scope, Kind::Thumbnail(edge));
@@ -1124,19 +1016,7 @@ mod tests {
     fn evicted_images_held_by_views_defer_drop_until_last_reference_releases(
         cx: &mut gpui::TestAppContext,
     ) {
-        let cache = cx.new(|cx| MediaCache {
-            #[cfg(windows)]
-            prefetch: None,
-            entries: HashMap::new(),
-            recency: BTreeMap::new(),
-            by_path: HashMap::new(),
-            pending_drops: Vec::new(),
-            bytes: 0,
-            clock: 0,
-            fast: Arc::new(WorkerQueue::new()),
-            shell: Arc::new(WorkerQueue::new()),
-            _receiver: cx.spawn(async |_, _| {}),
-        });
+        let cache = cx.new(test_cache);
         let scope = MediaScope::new();
         cache.update(cx, |cache, cx| {
             let held_job = job("held.png", &scope, Kind::Thumbnail(512));
@@ -1148,7 +1028,7 @@ mod tests {
                 },
                 cx,
             );
-            let view_ref = match &cache.entries[&held_job.key].value {
+            let view_ref = match &cache.store.peek(&held_job.key).unwrap().value {
                 PreviewContent::Image(image) => image.clone(),
                 _ => panic!("expected cached image"),
             };
@@ -1164,20 +1044,14 @@ mod tests {
                     cx,
                 );
             }
-            assert!(!cache.entries.contains_key(&held_job.key));
-            assert_eq!(cache.pending_drops.len(), 1);
-            assert!(Arc::ptr_eq(&cache.pending_drops[0], &view_ref));
+            assert!(cache.store.peek(&held_job.key).is_none());
+            assert_eq!(cache.store.pending().len(), 1);
+            assert!(Arc::ptr_eq(&cache.store.pending()[0], &view_ref));
             assert_eq!(Arc::strong_count(&view_ref), 2);
-
-            // Duplicate enqueue must not register the same RenderImage twice.
-            let mut ready = Vec::new();
-            cache.enqueue_drop(view_ref.clone(), &mut ready);
-            assert!(ready.is_empty());
-            assert_eq!(cache.pending_drops.len(), 1);
 
             // Flushing while the view still holds the image keeps it pending.
             cache.flush_pending_drops(cx);
-            assert_eq!(cache.pending_drops.len(), 1);
+            assert_eq!(cache.store.pending().len(), 1);
 
             // Replacing an unheld entry drops it immediately rather than queueing it.
             let unheld_job = job("unheld.png", &scope, Kind::Thumbnail(64));
@@ -1199,13 +1073,13 @@ mod tests {
                 },
                 cx,
             );
-            assert_eq!(cache.pending_drops.len(), 1);
+            assert_eq!(cache.store.pending().len(), 1);
 
             // Once the view releases its reference, flushing drains the pending drop.
             drop(view_ref);
-            assert_eq!(Arc::strong_count(&cache.pending_drops[0]), 1);
+            assert_eq!(Arc::strong_count(&cache.store.pending()[0]), 1);
             cache.flush_pending_drops(cx);
-            assert!(cache.pending_drops.is_empty());
+            assert!(cache.store.pending().is_empty());
         });
     }
 }
