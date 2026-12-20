@@ -76,19 +76,15 @@ impl MediaCache {
         images: impl Iterator<Item = (&'a Entry, bool)>,
         scope: &MediaScope,
     ) {
-        let Some(drive) = scope.drive else { return };
+        if scope.drive.is_none() {
+            return;
+        }
         let generation = scope.generation.load(Ordering::Relaxed);
         let mut requests = Vec::new();
         let mut order = HashMap::new();
         for (entry, decode) in images {
             order.insert(entry.path.clone(), order.len());
-            let key = Key {
-                drive: Some(drive),
-                path: entry.path.clone(),
-                modified: entry.modified,
-                len: entry.size,
-                kind: Kind::Preview,
-            };
+            let key = Key::new(entry, Kind::Preview, scope);
             // The visible gallery and inspector already read originals to build thumbnails.
             if self
                 .store
@@ -204,7 +200,7 @@ impl WorkerQueue {
         if !owner.current() {
             return None;
         }
-        queue.active.insert(owner.id());
+        queue.active.push(owner.clone());
         Some(Completed {
             job: owner,
             value: Some(image),
@@ -483,7 +479,9 @@ mod tests {
             if success {
                 let job = completed.unwrap().job;
                 assert_eq!(job.id(), show.id());
-                assert!(q.jobs.is_empty() && q.active.contains(&show.id()));
+                assert!(q.jobs.is_empty());
+                assert_eq!(q.active.len(), 1);
+                assert_eq!(q.active[0].id(), show.id());
                 q.complete(&job);
             } else {
                 assert!(completed.is_none());

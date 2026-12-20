@@ -14,7 +14,7 @@ use explorer_core::{Entry, EntryKind};
 use gpui::{Context, RenderImage, Task};
 use image_cache::{CacheValue, ImageCache};
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, VecDeque},
     path::{Path, PathBuf},
     sync::{
         Arc, Condvar, Mutex,
@@ -141,6 +141,19 @@ struct Key {
     kind: Kind,
 }
 
+impl Key {
+    fn new(entry: &Entry, kind: Kind, _scope: &MediaScope) -> Self {
+        Self {
+            #[cfg(windows)]
+            drive: _scope.drive,
+            path: entry.path.clone(),
+            modified: entry.modified,
+            len: entry.size,
+            kind,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 enum Stage {
     Fast,
@@ -155,22 +168,9 @@ struct Job {
     stage: Stage,
 }
 
-#[derive(Clone, Debug, Hash, PartialEq, Eq)]
-struct JobId {
-    key: Key,
-    scope: u64,
-    generation: u64,
-    stage: Stage,
-}
-
 impl Job {
-    fn id(&self) -> JobId {
-        JobId {
-            key: self.key.clone(),
-            scope: self.scope.id,
-            generation: self.generation,
-            stage: self.stage,
-        }
+    fn id(&self) -> (u64, u64, Stage, &Key) {
+        (self.scope.id, self.generation, self.stage, &self.key)
     }
     fn current(&self) -> bool {
         self.scope.generation.load(Ordering::Relaxed) == self.generation
@@ -179,7 +179,9 @@ impl Job {
 
 struct Queue {
     jobs: VecDeque<Job>,
-    active: HashSet<JobId>,
+    // Only the workers and bounded result batch can hold active jobs. Compare
+    // borrowed identities without allocating paths for each visible request.
+    active: Vec<Job>,
     #[cfg(windows)]
     priority: Option<prefetch::Priority>,
     #[cfg(windows)]
@@ -194,7 +196,7 @@ impl Queue {
     fn new(capacity: usize) -> Self {
         Self {
             jobs: VecDeque::new(),
-            active: HashSet::new(),
+            active: Vec::new(),
             #[cfg(windows)]
             priority: None,
             #[cfg(windows)]
@@ -205,16 +207,19 @@ impl Queue {
             capacity,
         }
     }
-    fn push(&mut self, job: Job) {
-        if self.closed || self.capacity == 0 || !job.current() || self.active.contains(&job.id()) {
-            return;
+    fn push(&mut self, job: Job) -> bool {
+        if self.closed || self.capacity == 0 || !job.current() {
+            return false;
+        }
+        if self.active.iter().any(|active| active.id() == job.id()) {
+            return true;
         }
         #[cfg(windows)]
         if let Some(flight) = &mut self.preloading
             && job.key == flight.key
         {
             flight.demand = Some(job);
-            return;
+            return true;
         }
         self.jobs
             .retain(|queued| queued.current() && queued.id() != job.id());
@@ -227,6 +232,7 @@ impl Queue {
             self.jobs.remove(oldest_thumbnail);
         }
         self.jobs.push_back(job);
+        true
     }
     fn pop(&mut self) -> Option<Job> {
         self.jobs.retain(Job::current);
@@ -238,11 +244,11 @@ impl Queue {
         let index = index.or_else(|| self.priority.as_ref()?.next(&self.jobs));
         let index = index.or_else(|| self.jobs.len().checked_sub(1))?;
         let job = self.jobs.remove(index)?;
-        self.active.insert(job.id());
+        self.active.push(job.clone());
         Some(job)
     }
     fn complete(&mut self, job: &Job) {
-        self.active.remove(&job.id());
+        self.active.retain(|active| active.id() != job.id());
     }
 }
 
@@ -258,12 +264,17 @@ impl WorkerQueue {
             wake: Condvar::new(),
         }
     }
-    fn push(&self, job: Job) {
-        self.queue
+    /// False if this worker is unavailable, including a failed spawn.
+    fn push(&self, job: Job) -> bool {
+        let accepted = self
+            .queue
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push(job);
-        self.wake.notify_one();
+        if accepted {
+            self.wake.notify_one();
+        }
+        accepted
     }
     fn next(&self) -> Option<Job> {
         let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
@@ -493,20 +504,13 @@ impl MediaCache {
         if scope.wait_for_drive {
             return None;
         }
+        let mut key = Key::new(entry, Kind::Preview, scope);
         #[cfg(windows)]
-        if let Some(Cached {
-            value: PreviewContent::Image(image),
-            ..
-        }) = self.store.get(&Key {
-            drive: scope.drive,
-            path: entry.path.clone(),
-            modified: entry.modified,
-            len: entry.size,
-            kind: Kind::Preview,
-        }) {
+        if let Some(image) = self.store.get(&key).and_then(Cached::image) {
             return Some(image.clone());
         }
-        match self.get(entry, Kind::Thumbnail(edge.clamp(64, 512)), scope) {
+        key.kind = Kind::Thumbnail(edge.clamp(64, 512));
+        match self.get(key, scope) {
             PreviewContent::Image(image) => Some(image),
             PreviewContent::Loading => self.cached_thumbnail(entry, scope),
             _ => None,
@@ -526,7 +530,7 @@ impl MediaCache {
                 reason: "フォルダーやリンクは詳細情報を表示します".into(),
             };
         }
-        let content = self.get(entry, Kind::Preview, scope);
+        let content = self.get(Key::new(entry, Kind::Preview, scope), scope);
         if matches!(content, PreviewContent::Loading) {
             // Reuse an already decoded gallery/inspector image immediately while
             // the full preview is queued. Only identical file versions qualify.
@@ -561,44 +565,27 @@ impl MediaCache {
         self.store.get(key)?.image().cloned()
     }
 
-    fn get(&mut self, entry: &Entry, kind: Kind, scope: &MediaScope) -> PreviewContent {
-        let key = Key {
-            #[cfg(windows)]
-            drive: scope.drive,
-            path: entry.path.clone(),
-            modified: entry.modified,
-            len: entry.size,
-            kind,
-        };
-        let mut job = Job {
-            key: key.clone(),
+    fn get(&mut self, key: Key, scope: &MediaScope) -> PreviewContent {
+        let cached = self.store.get(&key);
+        let job = |stage| Job {
+            key,
             scope: scope.clone(),
             generation: scope.generation.load(Ordering::Relaxed),
-            stage: Stage::Fast,
+            stage,
         };
-        if let Some(cached) = self.store.get(&key) {
-            if !cached.complete {
-                job.stage = Stage::Shell;
-                self.shell.push(job);
-                if !matches!(cached.value, PreviewContent::Image(_)) {
-                    return PreviewContent::Loading;
-                }
+        if let Some(cached) = cached {
+            if !cached.complete && self.shell.push(job(Stage::Shell)) && cached.image().is_none() {
+                return PreviewContent::Loading;
             }
             return cached.value.clone();
         }
-        if self
-            .fast
-            .queue
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .closed
-        {
-            return PreviewContent::Metadata {
+        if self.fast.push(job(Stage::Fast)) {
+            PreviewContent::Loading
+        } else {
+            PreviewContent::Metadata {
                 reason: "プレビューのワーカーを開始できませんでした".into(),
-            };
+            }
         }
-        self.fast.push(job);
-        PreviewContent::Loading
     }
 
     fn accept(&mut self, completed: Completed, cx: &mut Context<Self>) {
@@ -839,6 +826,58 @@ mod tests {
         assert_eq!(queue.jobs.len(), 2);
         assert_eq!(queue.pop().unwrap().key.path, PathBuf::from("b"));
         assert_eq!(queue.pop().unwrap().key.path, PathBuf::from("c"));
+    }
+    #[test]
+    fn repainting_deduplicates_pending_and_active_jobs_within_each_scope() {
+        let scope = MediaScope::new();
+        let mut queue = Queue::new(4);
+        let request = job("same.png", &scope, Kind::Preview);
+        queue.push(request.clone());
+        queue.push(request.clone());
+        let active = queue.pop().unwrap();
+        assert!(queue.push(request.clone()));
+        assert!(queue.jobs.is_empty());
+        queue.push(job("same.png", &MediaScope::new(), Kind::Preview));
+        assert_eq!(queue.jobs.len(), 1);
+        queue.complete(&active);
+        queue.push(request);
+        assert_eq!(queue.jobs.len(), 2);
+    }
+
+    #[gpui::test]
+    fn unavailable_workers_report_failure_instead_of_loading_forever(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let cache = cx.new(test_cache);
+        cache.update(cx, |cache, cx| {
+            let scope = MediaScope::new();
+            let request = job("unsupported.png", &scope, Kind::Preview);
+            let key = request.key.clone();
+            cache.fast.close();
+            assert!(matches!(
+                cache.get(key.clone(), &scope),
+                PreviewContent::Metadata { .. }
+            ));
+            cache.accept(
+                Completed {
+                    job: request,
+                    value: Some(PreviewContent::Metadata {
+                        reason: "decode failed".into(),
+                    }),
+                    final_stage: false,
+                },
+                cx,
+            );
+            assert!(matches!(
+                cache.get(key.clone(), &scope),
+                PreviewContent::Loading
+            ));
+            cache.shell.close();
+            assert!(matches!(
+                cache.get(key, &scope),
+                PreviewContent::Metadata { reason } if &*reason == "decode failed"
+            ));
+        });
     }
     #[test]
     fn cancelled_scopes_discard_queue_and_allow_same_file_in_new_generation() {
