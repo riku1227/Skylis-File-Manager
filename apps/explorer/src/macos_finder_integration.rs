@@ -1,6 +1,9 @@
 //! macOS Finder Sync extension status and System Settings helpers.
 pub const FINDER_SYNC_BUNDLE_ID: &str = "dev.skylis.file-manager.finder-sync";
 
+// The shared settings UI matches every state, but only pluginkit and tests
+// construct states other than Unknown.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ExtensionState {
     Enabled,
@@ -10,7 +13,8 @@ pub enum ExtensionState {
     Unknown,
 }
 
-pub fn parse_pluginkit_status(stdout: &str, bundle_id: &str) -> ExtensionState {
+#[cfg(any(target_os = "macos", test))]
+fn parse_pluginkit_status(stdout: &str, bundle_id: &str) -> ExtensionState {
     for line in stdout.lines() {
         let trimmed = line.trim_start_matches(['+', '-', '!', ' ', '\t']);
         let matches_id = trimmed == bundle_id

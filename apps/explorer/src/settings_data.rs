@@ -12,6 +12,7 @@ pub enum ThemePreference {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
+    pub naming: crate::naming::Naming,
     pub show_hidden: bool,
     pub restore_tabs: bool,
     pub theme: ThemePreference,
@@ -30,6 +31,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            naming: Default::default(),
             show_hidden: false,
             restore_tabs: true,
             theme: ThemePreference::System,
@@ -62,6 +64,9 @@ impl Settings {
                 _ => Err("設定値が不正です"),
             };
             match key {
+                "naming" => {
+                    settings.naming = crate::naming::Naming::decode(value).unwrap_or_default()
+                }
                 "show_hidden" => settings.show_hidden = boolean()?,
                 "restore_tabs" => settings.restore_tabs = boolean()?,
                 "version" if value == "1" => version = true,
@@ -132,6 +137,14 @@ impl Settings {
             "tab_bar_left_spacer={}\n",
             self.tab_bar_left_spacer
         ));
+        if self.naming != Default::default() {
+            text.push_str("naming=");
+            text.push_str(
+                &serde_json::to_string(&self.naming)
+                    .expect("naming preferences contain only strings, enums and flags"),
+            );
+            text.push('\n');
+        }
         for path in &self.pinned_folders {
             text.push_str("pin=");
             for byte in path.to_string_lossy().as_bytes() {
@@ -198,6 +211,29 @@ fn decode_pin(value: &str) -> Result<PathBuf, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn naming_roundtrips_and_bad_data_preserves_other_preferences() {
+        let mut value = Settings::decode("version=1\nshow_hidden=true\nnaming=bad\n").unwrap();
+        assert!(value.show_hidden);
+        assert_eq!(value.naming, crate::naming::Naming::default());
+        value.naming.folders.custom = Some("制作={DATE}".into());
+        value.naming.folders.preset = crate::naming::Preset::Date;
+        value.naming.text.custom = Some("メモ_{NUMBER}".into());
+        value.naming.text.customized = true;
+        assert_eq!(Settings::decode(&value.encode()).unwrap(), value);
+    }
+    #[test]
+    fn naming_imports_only_one_old_pattern_per_kind() {
+        use crate::naming::NewItem::*;
+        let json = r#"{"folders":{"items":[{"pattern":"新しいフォルダー"},{"pattern":"非選択"},{"pattern":"作業_{NUMBER}"}],"default":2},"text":{"items":[{"pattern":"新しいテキスト ドキュメント"},{"pattern":"{DATE}_メモ"}],"default":0}}"#;
+        let value = Settings::decode(&format!("version=1\nnaming={json}\n")).unwrap();
+        assert_eq!(value.naming.folders.pattern(Folder), "作業_{NUMBER}");
+        assert_eq!(value.naming.text.pattern(Text), Text.standard());
+        assert_eq!(value.naming.text.custom.as_deref(), Some("{DATE}_メモ"));
+        let saved = value.encode();
+        assert!(!saved.contains("items") && !saved.contains("非選択"));
+        assert_eq!(Settings::decode(&saved).unwrap(), value);
+    }
     #[test]
     fn retired_progress_modes_are_ignored_on_load_and_omitted_on_save() {
         for engine in ["os_integrated", "os_dialog"] {

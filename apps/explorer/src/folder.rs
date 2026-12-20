@@ -507,8 +507,7 @@ impl FolderView {
         self.observe_search_filter_focus(window, cx);
         self._window_subscriptions
             .push(cx.on_blur(&self.menu_focus, window, |view, _, cx| {
-                if view.place_context_menu_open() {
-                    view.context_menu = None;
+                if view.context_menu.take().is_some() {
                     cx.notify();
                 }
             }));
@@ -2332,7 +2331,8 @@ impl FolderView {
         let (now, reduce) = (cx.background_executor().now(), cx.reduce_motion());
         let menu = self
             .context_menu
-            .clone()
+            .as_ref()
+            .map(ContextMenu::snapshot)
             .map(|menu| (menu, self.menu_commands()));
         let menu = self
             .menu_presence
@@ -2541,6 +2541,9 @@ impl Render for FolderView {
             .on_action(cx.listener(Self::show_properties))
             .on_action(cx.listener(|this, _: &NewFolderSelected, w, cx| {
                 if !this.input_focused(w, cx) {
+                    if this.menu_focus.is_focused(w) {
+                        w.focus(&this.focus, cx);
+                    }
                     this.create_new_item(name_operations::NewItem::Folder, cx);
                 }
             }))
@@ -2747,7 +2750,7 @@ impl Render for FolderView {
             )
             .child(self.render_status(t, cx))
             .when(self.menu_presence.mounted(), |d| {
-                d.child(self.render_context_menu(t, cx))
+                d.child(self.render_context_menu(t, window, cx))
             })
             .children(self.render_search_filter_popover(t, window, cx))
             .when(self.display_settings.presence.mounted(), |d| {

@@ -2571,12 +2571,32 @@ fn closed_popup_and_menu_fade_out_as_inert_ghosts(cx: &mut gpui::TestAppContext)
         })
         .unwrap();
     assert_eq!(visual.debug_bounds("context-menu"), Some(menu));
-    assert_shield_covers(&mut visual, menu);
+    // The border belongs to each panel. The outer shield spans the entire group.
+    assert_eq!(visual.debug_bounds("motion-ghost-shield"), Some(menu));
     assert!(settle_frames(&mut visual) >= 2);
     assert!(visual.debug_bounds("context-menu").is_none());
     window
         .read_with(&visual, |v, _| assert!(!v.menu_presence.mounted()))
         .unwrap();
+
+    window
+        .update(&mut visual, |v, w, cx| {
+            v.keyboard_context_menu(&ShowContextMenu, w, cx);
+        })
+        .unwrap();
+    settle_frames(&mut visual);
+    visual.simulate_keystrokes("right");
+    visual.run_until_parked();
+    settle_frames(&mut visual);
+    let group = visual.debug_bounds("context-menu").unwrap();
+    let choice = visual.debug_bounds("folder-preset-0").unwrap();
+    assert!(choice.is_contained_within(&group));
+    visual.simulate_keystrokes("tab");
+    visual.update(|w, cx| w.draw(cx).clear(cx));
+    assert_eq!(visual.debug_bounds("folder-preset-0"), Some(choice));
+    assert_eq!(visual.debug_bounds("motion-ghost-shield"), Some(group));
+    settle_frames(&mut visual);
+    assert!(visual.debug_bounds("folder-presets").is_none());
 }
 
 #[gpui::test]

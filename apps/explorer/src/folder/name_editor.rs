@@ -603,6 +603,21 @@ impl FolderView {
     /// name, the folder reloads with it selected, and its name opens for inline editing.
     /// Cancelling that edit keeps the item under its default name.
     pub(super) fn create_new_item(&mut self, kind: NewItem, cx: &mut Context<Self>) {
+        let pattern = cx
+            .try_global::<crate::settings::SharedPreferences>()
+            .map(|p| p.0.read(cx).value.naming.get(kind).pattern(kind).to_owned())
+            .unwrap_or_else(|| kind.standard().into());
+        self.create_and_edit(
+            move |parent| name_operations::create_from_pattern(parent, kind, &pattern),
+            cx,
+        );
+    }
+
+    pub(super) fn create_and_edit(
+        &mut self,
+        create: impl FnOnce(&Path) -> Result<PathBuf, String> + Send + 'static,
+        cx: &mut Context<Self>,
+    ) {
         if self.descendants.selected.is_some() {
             return;
         }
@@ -618,7 +633,7 @@ impl FolderView {
         let generation = self.cancel.clone();
         let worker = cx
             .background_executor()
-            .spawn(async move { name_operations::create_new_item(&parent, kind) });
+            .spawn(async move { create(&parent) });
         cx.spawn(async move |view, cx| {
             let result = worker.await;
             let _ = Self::with_owner(&view, cx, |view, _, cx| {
@@ -633,7 +648,10 @@ impl FolderView {
                             return;
                         }
                         let name = path.file_name().map(|n| n.to_string_lossy().into_owned());
-                        view.load(origin, name, cx);
+                        view.load(origin, name.clone(), cx);
+                        // On macOS a custom template can produce a hidden dotfile. Keep
+                        // just that item visible for inline editing until the next load.
+                        view.launch_reveal = name.filter(|name| name.starts_with('.'));
                         view.pending_rename = Some(path);
                     }
                     Err(error) => view.notice = Some(error),

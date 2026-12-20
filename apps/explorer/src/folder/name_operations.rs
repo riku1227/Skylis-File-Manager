@@ -1,74 +1,105 @@
 //! Atomic, no-overwrite name operations, executed only by a worker.
 use std::path::{Path, PathBuf};
 
-/// An item created with a default name and then renamed inline, as in Explorer.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum NewItem {
-    Folder,
-    Text,
-}
-
-impl NewItem {
-    /// Default name for the `n`-th attempt: `新しいフォルダー`, `新しいフォルダー (2)`, ...
-    fn candidate(self, n: u32) -> String {
-        let (stem, extension) = match self {
-            Self::Folder => ("新しいフォルダー", ""),
-            Self::Text => ("新しいテキスト ドキュメント", ".txt"),
-        };
-        if n <= 1 {
-            format!("{stem}{extension}")
-        } else {
-            format!("{stem} ({n}){extension}")
-        }
-    }
-}
-
-/// Upper bound on default-name attempts so a hostile or huge folder cannot spin the worker.
+use crate::naming::Preset;
+pub(super) use crate::naming::{NewItem, validate_name};
 const MAX_NEW_ITEM_ATTEMPTS: u32 = 1000;
 
-pub(super) fn validate_name(name: &str) -> Result<(), String> {
-    let stem = name
-        .split('.')
-        .next()
-        .unwrap_or("")
-        .trim_end()
-        .to_ascii_uppercase();
-    let reserved = ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"].contains(&stem.as_str())
-        || (stem.starts_with("COM") || stem.starts_with("LPT"))
-            && stem.chars().count() == 4
-            && stem
-                .chars()
-                .last()
-                .is_some_and(|c| "123456789¹²³".contains(c));
-    if name.is_empty()
-        || name == "."
-        || name == ".."
-        || name.ends_with([' ', '.'])
-        || name
-            .chars()
-            .any(|c| c.is_control() || "\\/:*?\"<>|".contains(c))
-        || reserved
-        || name.encode_utf16().count() > 255
-    {
-        return Err("名前に使用できない文字、予約名、末尾の空白・ピリオドが含まれています".into());
+/// Probe only the six patterns, including names the current listing may hide.
+/// A preview is never a reservation. Recheck exclusively on creation.
+pub(super) fn item_previews(
+    parent: &Path,
+    kind: NewItem,
+    cancelled: impl Fn() -> bool,
+) -> Vec<(Preset, String)> {
+    let time = chrono::Local::now().naive_local();
+    let parent_name = parent.file_name().and_then(|name| name.to_str());
+    let mut rows = Vec::new();
+    for (preset, _) in Preset::ALL {
+        let pattern = preset.pattern(kind);
+        for n in 1..=MAX_NEW_ITEM_ATTEMPTS {
+            if cancelled() {
+                return Vec::new();
+            }
+            let Ok(name) = crate::naming::candidate(kind, pattern, parent_name, time, n) else {
+                // For example, a drive root has no parent name.
+                break;
+            };
+            match std::fs::symlink_metadata(parent.join(&name)) {
+                Ok(_) => continue,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    rows.push((preset, name));
+                }
+                Err(_) => {}
+            }
+            break;
+        }
     }
-    Ok(())
+    rows
+}
+
+fn create_exclusive(target: &Path, kind: NewItem) -> std::io::Result<()> {
+    let result = match kind {
+        NewItem::Folder => std::fs::create_dir(target),
+        NewItem::Text => std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(target)
+            .map(drop),
+    };
+    // Windows can report access denied when CREATE_NEW encounters a directory.
+    // Only probe after failure, and preserve genuine permission errors.
+    #[cfg(windows)]
+    if kind == NewItem::Text
+        && result
+            .as_ref()
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied)
+        && std::fs::symlink_metadata(target).is_ok_and(|entry| entry.is_dir())
+    {
+        return Err(std::io::ErrorKind::AlreadyExists.into());
+    }
+    result
+}
+
+pub(super) fn create_previewed_item(
+    parent: &Path,
+    kind: NewItem,
+    name: &str,
+) -> Result<PathBuf, String> {
+    validate_name(name)?;
+    let target = parent.join(name);
+    match create_exclusive(&target, kind) {
+        Ok(()) => Ok(target),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Err(format!(
+            "「{name}」はすでに存在します。候補を選び直してください"
+        )),
+        Err(error) => Err(format!("作成できませんでした: {error}")),
+    }
 }
 
 /// Creates `kind` under `parent` with the first free default name. Each attempt is an
 /// exclusive create, so an item that appears concurrently is skipped, never overwritten.
+#[cfg(test)]
 pub(super) fn create_new_item(parent: &Path, kind: NewItem) -> Result<PathBuf, String> {
+    create_from_pattern(parent, kind, kind.standard())
+}
+
+pub(super) fn create_from_pattern(
+    parent: &Path,
+    kind: NewItem,
+    pattern: &str,
+) -> Result<PathBuf, String> {
+    let time = chrono::Local::now().naive_local();
+    let parent_name = parent.file_name().and_then(|name| name.to_str());
     for n in 1..=MAX_NEW_ITEM_ATTEMPTS {
-        let target = parent.join(kind.candidate(n));
-        let result = match kind {
-            NewItem::Folder => std::fs::create_dir(&target),
-            NewItem::Text => std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&target)
-                .map(drop),
-        };
-        match result {
+        let target = parent.join(crate::naming::candidate(
+            kind,
+            pattern,
+            parent_name,
+            time,
+            n,
+        )?);
+        match create_exclusive(&target, kind) {
             Ok(()) => return Ok(target),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(error) => return Err(format!("作成できませんでした: {error}")),
@@ -165,6 +196,77 @@ fn rename_exclusive(source: &Path, target: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn naming_text_skips_a_directory_but_never_substitutes_a_previewed_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path();
+        let taken = parent.join("制作_001.txt");
+        std::fs::create_dir(&taken).unwrap();
+        let path = create_from_pattern(parent, NewItem::Text, "制作_{NUMBER}").unwrap();
+        assert_eq!(path, parent.join("制作_002.txt"));
+        assert!(path.is_file());
+        let error = create_previewed_item(parent, NewItem::Text, "制作_001.txt").unwrap_err();
+        assert!(error.contains("選び直し"), "{error}");
+        assert!(taken.is_dir());
+        assert_eq!(std::fs::read_dir(parent).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn naming_previews_skip_taken_names_and_create_only_the_displayed_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().join("制作_{DATE}");
+        std::fs::create_dir(&parent).unwrap();
+        std::fs::write(parent.join("新しいフォルダー"), "keep").unwrap();
+        std::fs::create_dir(parent.join("制作_{DATE}_001")).unwrap();
+        let rows = item_previews(&parent, NewItem::Folder, || false);
+        assert_eq!(rows.len(), Preset::ALL.len());
+        assert_eq!(rows[0].1, "新しいフォルダー (2)");
+        assert_eq!(rows[5].1, "制作_{DATE}_002");
+        assert_eq!(std::fs::read_dir(&parent).unwrap().count(), 2);
+        std::fs::write(parent.join(&rows[0].1), "raced").unwrap();
+        assert!(create_previewed_item(&parent, NewItem::Folder, &rows[0].1).is_err());
+        assert!(!parent.join("新しいフォルダー (3)").exists());
+        assert_eq!(std::fs::read(parent.join(&rows[0].1)).unwrap(), b"raced");
+        for ix in [2, 5] {
+            let name = &rows[ix].1;
+            let path = create_previewed_item(&parent, NewItem::Folder, name).unwrap();
+            assert_eq!(path, parent.join(name));
+            assert!(path.is_dir());
+        }
+        assert!(item_previews(&parent, NewItem::Folder, || true).is_empty());
+    }
+
+    #[test]
+    fn naming_text_previews_include_extension_and_never_truncate_a_racing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().join("資料");
+        std::fs::create_dir_all(parent.join("資料_001.txt")).unwrap();
+        std::fs::write(parent.join("新しいテキスト ドキュメント.txt"), "original").unwrap();
+        let rows = item_previews(&parent, NewItem::Text, || false);
+        assert_eq!(rows.len(), Preset::ALL.len());
+        assert!(rows.iter().all(|(_, name)| name.ends_with(".txt")));
+        assert_eq!(rows[0].1, "新しいテキスト ドキュメント (2).txt");
+        assert!(rows[4].1.ends_with("_メモ.txt"));
+        assert_eq!(rows[5].1, "資料_002.txt");
+        let path = create_previewed_item(&parent, NewItem::Text, &rows[4].1).unwrap();
+        assert_eq!(path, parent.join(&rows[4].1));
+        assert!(path.is_file() && std::fs::read(path).unwrap().is_empty());
+        std::fs::write(parent.join(&rows[5].1), "keep").unwrap();
+        assert!(create_previewed_item(&parent, NewItem::Text, &rows[5].1).is_err());
+        assert_eq!(std::fs::read(parent.join(&rows[5].1)).unwrap(), b"keep");
+        assert!(!parent.join("資料_003.txt").exists());
+    }
+
+    #[test]
+    fn naming_uses_first_free_number_and_never_overwrites() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("制作_001.txt"), "keep").unwrap();
+        let path = create_from_pattern(root, NewItem::Text, "制作_{NUMBER}").unwrap();
+        assert_eq!(path, root.join("制作_002.txt"));
+        assert_eq!(std::fs::read(root.join("制作_001.txt")).unwrap(), b"keep");
+        assert!(create_from_pattern(root, NewItem::Folder, "../escape").is_err());
+    }
     #[test]
     fn rejects_path_traversal_and_windows_ambiguous_names() {
         for name in [

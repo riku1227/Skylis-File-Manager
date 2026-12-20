@@ -18,6 +18,7 @@ mod macos_volumes;
 mod motion;
 mod motion_preferences;
 mod name_search;
+mod naming;
 mod native_shell;
 mod operation_center;
 mod search;

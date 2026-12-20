@@ -7,6 +7,7 @@ use crate::{
 use explorer_core::location::Location;
 use gpui::{App, Context, Entity, FocusHandle, Focusable, Window, div, prelude::*, px, svg};
 pub(crate) mod activity;
+mod naming_panel;
 mod settings_panel;
 mod tab_motion;
 mod tab_workflows;
@@ -63,6 +64,7 @@ pub struct Explorer {
     icons: Entity<ShellIcons>,
     preferences: Entity<crate::settings::Preferences>,
     settings_open: bool,
+    naming: naming_panel::NamingEditor,
     activity: activity::ActivityState,
     settings_category: usize,
     settings_presence: crate::motion::Presence<()>,
@@ -303,6 +305,7 @@ impl Explorer {
         });
         cx.observe_in(&preferences, window, |this, preferences, window, cx| {
             let value = preferences.read(cx).value.clone();
+            this.naming.sync(&value.naming, window, cx);
             apply_frame_limit(window, value.high_refresh_rate);
             if this.last_saved_theme != value.theme {
                 this.mode = value.theme.into();
@@ -361,6 +364,7 @@ impl Explorer {
             pane,
             icons,
             last_saved_theme: preferences.read(cx).value.theme,
+            naming: naming_panel::NamingEditor::new(&preferences, window, cx),
             preferences,
             settings_open: false,
             activity: activity::ActivityState::new(window, cx),
@@ -983,6 +987,59 @@ mod tests {
         })
     }
 
+    #[gpui::test]
+    fn settings_naming_keeps_digits_and_composition_in_the_editor(cx: &mut gpui::TestAppContext) {
+        use gpui::EntityInputHandler;
+        let window = settings_key_window(cx);
+        let input = window
+            .update(cx, |probe, w, cx| {
+                probe.explorer.update(cx, |view, cx| {
+                    view.select_settings_category(
+                        settings_panel::SettingsCategory::Naming.index(),
+                        cx,
+                    );
+                    view.choose_naming(true, crate::naming::Preset::Standard, w, cx);
+                    let input = view.naming.pattern.clone();
+                    w.focus(&input.focus_handle(cx), cx);
+                    input.update(cx, |field, cx| {
+                        field.set_text("資料{NUMBER}".into(), false, w, cx)
+                    });
+                    input
+                })
+            })
+            .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window.into(), |_, w, cx| w.draw(cx).clear(cx))
+            .unwrap();
+        cx.simulate_keystrokes(window.into(), "1");
+        window
+            .update(cx, |probe, w, cx| {
+                assert_eq!(
+                    probe.explorer.read(cx).settings_category,
+                    settings_panel::SettingsCategory::Naming.index()
+                );
+                input.update(cx, |field, cx| {
+                    field.replace_and_mark_text_in_range(Some(0..2), "編集中", None, w, cx)
+                });
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .read_with(cx, |probe, cx| {
+                let naming = &probe.explorer.read(cx).preferences.read(cx).value.naming;
+                assert!(
+                    naming
+                        .folders
+                        .custom
+                        .as_deref()
+                        .unwrap()
+                        .starts_with("資料{NUMBER}")
+                );
+                assert_eq!(naming.text, crate::naming::NameRule::default());
+            })
+            .unwrap();
+    }
+
     #[cfg(target_os = "macos")]
     #[gpui::test]
     fn permission_action_opens_category_and_keeps_unknown(cx: &mut gpui::TestAppContext) {
@@ -1201,6 +1258,73 @@ mod tests {
         visual.simulate_mouse_down(point, gpui::MouseButton::Left, gpui::Modifiers::none());
         visual.simulate_mouse_up(point, gpui::MouseButton::Left, gpui::Modifiers::none());
         visual.update(|w, cx| w.draw(cx).clear(cx));
+    }
+
+    #[gpui::test]
+    fn settings_naming_switches_inline_without_losing_the_custom_pattern(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let window = settings_key_window(cx);
+        window
+            .update(cx, |probe, _, cx| {
+                probe.explorer.update(cx, |view, cx| {
+                    view.select_settings_category(
+                        settings_panel::SettingsCategory::Naming.index(),
+                        cx,
+                    );
+                })
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.simulate_resize(gpui::size(px(960.), px(700.)));
+        visual.update(|w, cx| w.draw(cx).clear(cx));
+        assert!(visual.debug_bounds("＋ 追加").is_none());
+        let body = visual.debug_bounds("settings-body").unwrap();
+        for label in [
+            "標準",
+            "日付",
+            "日時",
+            "日本語の日付",
+            "日付と名前",
+            "親フォルダーと連番",
+        ] {
+            let bounds = visual.debug_bounds(label).expect(label);
+            assert!(
+                body.contains(&bounds.center()),
+                "{label}: {bounds:?} outside {body:?}"
+            );
+        }
+        click_setting(&mut visual, "日本語の日付");
+        click_setting(&mut visual, "カスタマイズ");
+        assert!(visual.debug_bounds("日本語の日付").is_none());
+        visual.simulate_input("制作_");
+        click_setting(&mut visual, "{NUMBER}");
+        let text = |visual: &mut gpui::VisualTestContext| {
+            window
+                .read_with(visual, |probe, cx| {
+                    probe
+                        .explorer
+                        .read(cx)
+                        .naming
+                        .pattern
+                        .read(cx)
+                        .content
+                        .to_string()
+                })
+                .unwrap()
+        };
+        assert_eq!(text(&mut visual), "制作_{NUMBER}");
+        click_setting(&mut visual, "プリセット");
+        click_setting(&mut visual, "日付");
+        click_setting(&mut visual, "カスタマイズ");
+        assert_eq!(text(&mut visual), "制作_{NUMBER}");
+        click_setting(&mut visual, "テキストファイル");
+        assert!(visual.debug_bounds("標準").is_some());
+        click_setting(&mut visual, "カスタマイズ");
+        visual.simulate_input("メモ");
+        click_setting(&mut visual, "フォルダー");
+        assert_eq!(text(&mut visual), "制作_{NUMBER}");
     }
 
     #[gpui::test]

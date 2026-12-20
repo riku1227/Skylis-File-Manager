@@ -12,6 +12,7 @@ pub(super) enum SettingsCategory {
     MacFinderIntegration,
     MacPermissions,
     Startup,
+    Naming,
 }
 
 fn categories() -> Vec<(
@@ -39,6 +40,7 @@ fn categories() -> Vec<(
         pages.push((MacPermissions, "macOSアクセス権限", "icons/link.svg", 8..8));
         pages.push((MacFinderIntegration, "Finder連携", "icons/link.svg", 8..8));
     }
+    pages.push((Naming, "新規作成", "icons/edit.svg", 8..8));
     pages.push((Startup, "起動", "icons/desktop.svg", 8..9));
     pages
 }
@@ -246,8 +248,9 @@ impl Explorer {
                             .text_color(t.c("text.secondary")),
                     )
                     .child(*title)
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                    .on_click(cx.listener(move |this, _, window, cx| {
                         cx.stop_propagation();
+                        window.focus(&this.settings_focus, cx);
                         this.select_settings_category(index, cx);
                         this.settings_scroll.set_offset(gpui::point(px(0.), px(0.)));
                         cx.notify();
@@ -270,7 +273,11 @@ impl Explorer {
                     .mb(px(20.))
                     .text_size(px(20.))
                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .child(*title),
+                    .child(if *category == SettingsCategory::Naming {
+                        "新規作成時の名前"
+                    } else {
+                        *title
+                    }),
             )
             .when_some(error, |d, error| {
                 d.child(
@@ -735,6 +742,9 @@ impl Explorer {
                 body = body.child(div().mt(px(8.)).child(message.clone()));
             }
         }
+        if *category == SettingsCategory::Naming {
+            body = body.child(self.naming_body(t, cx));
+        }
         for i in range.clone() {
             let (label, description, enabled, state) = rows[i];
             if i < 2 {
@@ -1059,6 +1069,11 @@ impl Explorer {
                 .on_mouse_down(gpui::MouseButton::Right, |_, _, cx| cx.stop_propagation())
                 .on_key_down(cx.listener(move |this, event: &gpui::KeyDownEvent, w, cx| {
                     if event.keystroke.modifiers.modified() { return; }
+                    if this.settings_category == SettingsCategory::Naming.index()
+                        && this.naming.editing(w,cx)
+                        && (event.keystroke.key != "escape" || this.naming.pattern.read(cx).is_composing()) {
+                        return;
+                    }
                     if event.keystroke.key == "escape" {
                         this.close_settings(w, cx); cx.stop_propagation();
                     } else if matches!(event.keystroke.key.as_str(), "up" | "down") {
