@@ -1,14 +1,17 @@
+//! One-time choices for the New folder and New text document commands.
 use super::*;
 use crate::naming::Preset;
 use std::time::Duration;
 
 const PANEL: Pixels = px(255.);
+const TEXT_PANEL: Pixels = px(320.);
 const GAP: Pixels = px(3.);
 const MAIN: Pixels = px(300.);
 
 pub(super) struct MenuLayout {
     pub position: Point<Pixels>,
     pub main: Pixels,
+    pub panel: Pixels,
     pub left: bool,
     pub stacked: bool,
 }
@@ -21,32 +24,67 @@ impl MenuLayout {
         } else {
             MAIN.min(width)
         };
-        let stacked = split && width < MAIN + PANEL + GAP + px(16.);
+        let space = width - MAIN - GAP - px(16.);
+        let stacked = split && space < PANEL;
+        let reserved = TEXT_PANEL.min(space);
+        let panel = if stacked {
+            main
+        } else if menu
+            .presets
+            .as_ref()
+            .is_some_and(|p| p.target.kind == NewItem::Text)
+        {
+            reserved
+        } else {
+            PANEL
+        };
         let mut left = false;
         if split && !stacked {
             // Reserve room before opening, so the arrow stays under the pointer.
-            let limit = width - MAIN - GAP - PANEL - px(8.);
-            left = position.x > limit && position.x >= PANEL + GAP + px(8.);
+            let limit = width - MAIN - GAP - reserved - px(8.);
+            left = position.x > limit && position.x >= reserved + GAP + px(8.);
             position.x = if left {
                 position.x.min(width - MAIN - px(8.))
             } else {
                 position.x.min(limit)
             };
             if left && menu.presets.is_some() {
-                position.x -= PANEL + GAP;
+                position.x -= panel + GAP;
             }
         }
         Self {
             position,
             main,
+            panel,
             left,
             stacked,
         }
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct PresetTarget {
+    pub row: usize,
+    pub kind: NewItem,
+}
+
+impl PresetTarget {
+    fn prefix(self) -> &'static str {
+        match self.kind {
+            NewItem::Folder => "folder",
+            NewItem::Text => "text",
+        }
+    }
+}
+
+pub(super) struct HoverTimer {
+    target: Option<PresetTarget>,
+    _task: Task<()>,
+}
+
 #[derive(Clone)]
-pub(super) struct FolderPresets {
+pub(super) struct ItemPresets {
+    pub target: PresetTarget,
     rows: Option<Rc<[(Preset, String)]>>,
     pub active: Option<usize>,
     opened_by_hover: bool,
@@ -64,14 +102,20 @@ impl Drop for PreviewJob {
     }
 }
 
-impl FolderPresets {
+impl ItemPresets {
     pub fn rows(&self) -> &[(Preset, String)] {
         self.rows.as_deref().unwrap_or_default()
     }
 }
 
 impl FolderView {
-    pub(super) fn open_presets(&mut self, keyboard: bool, hover: bool, cx: &mut Context<Self>) {
+    pub(super) fn open_presets(
+        &mut self,
+        target: PresetTarget,
+        keyboard: bool,
+        hover: bool,
+        cx: &mut Context<Self>,
+    ) {
         let Some(parent) = self.path().map(Path::to_owned) else {
             return;
         };
@@ -85,8 +129,8 @@ impl FolderView {
             return;
         }
         menu.hover = None;
-        menu.active = 0;
-        if let Some(panel) = &mut menu.presets {
+        menu.active = target.row;
+        if let Some(panel) = menu.presets.as_mut().filter(|panel| panel.target == target) {
             if keyboard {
                 panel.active = Some(0);
             }
@@ -94,11 +138,13 @@ impl FolderView {
             cx.notify();
             return;
         }
+        // Drop the previous job before probing names for the other command.
+        menu.presets = None;
         let cancel = CancelToken::new();
         let request = cancel.clone();
         let generation = self.cancel.clone();
         let worker = cx.background_executor().spawn(async move {
-            name_operations::folder_previews(&parent, || {
+            name_operations::item_previews(&parent, target.kind, || {
                 generation.is_cancelled() || request.is_cancelled()
             })
         });
@@ -109,6 +155,7 @@ impl FolderView {
                     .context_menu
                     .as_mut()
                     .and_then(|menu| menu.presets.as_mut())
+                    .filter(|panel| panel.target == target)
                 {
                     panel.rows = Some(rows.into());
                     panel.pending = None;
@@ -116,7 +163,8 @@ impl FolderView {
                 }
             });
         });
-        menu.presets = Some(FolderPresets {
+        menu.presets = Some(ItemPresets {
+            target,
             rows: None,
             active: keyboard.then_some(0),
             opened_by_hover: hover,
@@ -138,45 +186,56 @@ impl FolderView {
         if self.is_archive() {
             return;
         }
+        let kind = panel.target.kind;
         w.focus(&self.focus, cx);
         self.create_and_edit(
-            move |parent| name_operations::create_previewed_folder(parent, &name),
+            move |parent| name_operations::create_previewed_item(parent, kind, &name),
             cx,
         );
         cx.notify();
     }
 
     // Give the pointer time to cross the main menu diagonally to a left-hand panel.
-    pub(super) fn delay_presets(&mut self, open: bool, cx: &mut Context<Self>) {
+    pub(super) fn delay_presets(&mut self, target: Option<PresetTarget>, cx: &mut Context<Self>) {
         let Some(menu) = &mut self.context_menu else {
             return;
         };
         let timer = cx
             .background_executor()
-            .timer(Duration::from_millis(if open { 220 } else { 350 }));
-        menu.hover = Some(Rc::new(cx.spawn(async move |view, cx| {
+            .timer(Duration::from_millis(if target.is_some() {
+                220
+            } else {
+                350
+            }));
+        let task = cx.spawn(async move |view, cx| {
             timer.await;
             let _ = view.update(cx, |view, cx| {
-                if open {
-                    view.open_presets(false, true, cx);
+                if let Some(target) = target {
+                    view.open_presets(target, false, true, cx);
                 } else if let Some(menu) = &mut view.context_menu {
                     menu.presets = None;
                     menu.hover = None;
                     cx.notify();
                 }
             });
-        })));
+        });
+        menu.hover = Some(Rc::new(HoverTimer {
+            target,
+            _task: task,
+        }));
     }
 
     pub(super) fn preset_arrow(
+        target: PresetTarget,
         layout: &MenuLayout,
         color: gpui::Rgba,
         expanded: bool,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
+        let prefix = target.prefix();
         div()
-            .id("folder-presets-toggle")
-            .debug_selector(|| "folder-presets-toggle".into())
+            .id(("item-presets-toggle", target.row))
+            .debug_selector(move || format!("{prefix}-presets-toggle"))
             .w(px(35.))
             .h_full()
             .flex_shrink_0()
@@ -185,30 +244,49 @@ impl FolderView {
             .cursor_pointer()
             .when(expanded, |d| d.bg(gpui::rgba(0x00000018)))
             .hover(|d| d.bg(gpui::rgba(0x00000018)))
-            .on_hover(cx.listener(|this, over: &bool, _, cx| {
+            .on_hover(cx.listener(move |this, over: &bool, _, cx| {
                 let Some(menu) = &mut this.context_menu else {
                     return;
                 };
-                if !*over {
-                    menu.hover = None;
-                    if let Some(panel) = &mut menu.presets {
+                let current = menu.presets.as_mut().filter(|panel| panel.target == target);
+                if *over {
+                    if current.is_none() {
+                        this.delay_presets(Some(target), cx);
+                    } else {
+                        menu.hover = None;
+                    }
+                } else {
+                    if let Some(panel) = current {
                         panel.opened_by_hover = false;
                     }
-                } else if menu.presets.is_none() {
-                    this.delay_presets(true, cx);
+                    // The other arrow may already own the new hover timer.
+                    if menu
+                        .hover
+                        .as_ref()
+                        .is_some_and(|timer| timer.target == Some(target))
+                    {
+                        menu.hover = None;
+                        if menu.presets.is_some() {
+                            this.delay_presets(None, cx);
+                        }
+                    }
                 }
             }))
-            .on_click(cx.listener(|this, _, _, cx| {
+            .on_click(cx.listener(move |this, _, _, cx| {
                 cx.stop_propagation();
                 let Some(menu) = &mut this.context_menu else {
                     return;
                 };
                 menu.hover = None;
-                if menu.presets.as_ref().is_some_and(|p| !p.opened_by_hover) {
+                if menu
+                    .presets
+                    .as_ref()
+                    .is_some_and(|p| p.target == target && !p.opened_by_hover)
+                {
                     menu.presets = None;
                     cx.notify();
                 } else {
-                    this.open_presets(false, false, cx);
+                    this.open_presets(target, false, false, cx);
                 }
             }))
             .child(div().h(px(16.)).w(px(1.)).bg(color.opacity(0.4)))
@@ -231,31 +309,32 @@ impl FolderView {
     }
 
     pub(super) fn render_presets(
-        panel: &FolderPresets,
+        panel: &ItemPresets,
         layout: &MenuLayout,
+        row_height: Pixels,
         t: Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let target = panel.target;
+        let kind = target.kind;
+        let prefix = target.prefix();
+        let (icon, tint) = match kind {
+            NewItem::Folder => ("icons/folder.svg", gpui::rgb(0xffbf35)),
+            NewItem::Text => ("icons/file.svg", t.c("accent.fg")),
+        };
         let default = cx
             .try_global::<crate::settings::SharedPreferences>()
-            .map(|p| {
-                p.0.read(cx)
-                    .value
-                    .naming
-                    .folders
-                    .pattern(NewItem::Folder)
-                    .to_owned()
-            })
-            .unwrap_or_else(|| NewItem::Folder.standard().into());
-        let width = if layout.stacked { layout.main } else { PANEL };
-        menu_panel(width, t)
-            .id("folder-presets")
-            .debug_selector(|| "folder-presets".into())
-            .on_mouse_move(cx.listener(|this, _, _, cx| {
+            .map(|p| p.0.read(cx).value.naming.get(kind).pattern(kind).to_owned())
+            .unwrap_or_else(|| kind.standard().into());
+        menu_panel(layout.panel, t)
+            .id(("item-presets", target.row))
+            .debug_selector(move || format!("{prefix}-presets"))
+            .when(!layout.stacked, |d| d.mt(row_height * target.row as f32))
+            .on_mouse_move(cx.listener(move |this, _, _, cx| {
                 if let Some(menu) = &mut this.context_menu {
                     menu.hover = None;
-                    if menu.active != 0 {
-                        menu.active = 0;
+                    if menu.active != target.row {
+                        menu.active = target.row;
                         cx.notify();
                     }
                 }
@@ -273,8 +352,8 @@ impl FolderView {
                 let active = Some(ix) == panel.active;
                 let tip = name.clone();
                 div()
-                    .id(("folder-preset", ix))
-                    .debug_selector(move || format!("folder-preset-{ix}"))
+                    .id(("item-preset", ix))
+                    .debug_selector(move || format!("{prefix}-preset-{ix}"))
                     .h(px(33.))
                     .flex()
                     .items_center()
@@ -288,15 +367,24 @@ impl FolderView {
                         "text.primary"
                     }))
                     .when(active, |d| d.bg(t.c("menu.highlight.bg")))
-                    .child(
-                        svg()
-                            .path("icons/folder.svg")
-                            .size(px(16.))
-                            .flex_shrink_0()
-                            .text_color(gpui::rgb(0xffbf35)),
-                    )
-                    .child(div().flex_1().min_w_0().truncate().child(name.clone()))
-                    .when(preset.pattern(NewItem::Folder) == default, |d| {
+                    .child(svg().path(icon).size(px(16.)).flex_shrink_0().text_color(
+                        if active && kind == NewItem::Text {
+                            t.c("menu.highlight.fg")
+                        } else {
+                            tint
+                        },
+                    ))
+                    .child(match (kind, name.strip_suffix(".txt")) {
+                        // Keep the extension visible even when a long parent name is clipped.
+                        (NewItem::Text, Some(stem)) => div()
+                            .flex()
+                            .flex_1()
+                            .min_w_0()
+                            .child(div().min_w_0().truncate().child(stem.to_owned()))
+                            .child(div().flex_shrink_0().child(".txt")),
+                        _ => div().flex_1().min_w_0().truncate().child(name.clone()),
+                    })
+                    .when(preset.pattern(kind) == default, |d| {
                         d.child(
                             div()
                                 .flex_shrink_0()

@@ -152,9 +152,9 @@ skylis.exe --theme dark                 # light / dark / system
 
 ## Names for new items
 
-In Settings → New items (設定 → 新規作成), choose a naming pattern independently for folders and text files. Clicking **New folder** in the context menu or using its shortcut applies the default.
+In Settings → New items (設定 → 新規作成), choose a naming pattern independently for folders and text files. Clicking **New folder** or **New text document** in the context menu applies the corresponding default. The new-folder shortcut also uses the folder default.
 
-For a one-time choice, hover over or click the arrow beside **New folder**. Select the exact name you want, including the date or next available number. This leaves your default unchanged. Use <kbd>→</kbd> to open the list, the up and down arrows to move, <kbd>Enter</kbd> to create, and <kbd>←</kbd> or <kbd>Esc</kbd> to go back.
+For a one-time choice, hover over or click the arrow beside either command. Select the exact name you want, including the date or next available number and the `.txt` extension for text files. This leaves your defaults unchanged. Use <kbd>→</kbd> to open the list, the up and down arrows to move, <kbd>Enter</kbd> to create, and <kbd>←</kbd> or <kbd>Esc</kbd> to return to the original command.
 
 - **Presets** lists six patterns with example names.
 - **Customize** lets you type a pattern and click placeholders below the field to insert them. Each item type remembers one custom pattern even when you switch back to a preset.

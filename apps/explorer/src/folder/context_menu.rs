@@ -1,8 +1,8 @@
-mod folder_presets;
+mod item_presets;
 use super::name_operations::NewItem;
 use super::*;
-use folder_presets::{FolderPresets, MenuLayout};
 use gpui::{KeyDownEvent, Point, anchored, deferred};
+use item_presets::{HoverTimer, ItemPresets, MenuLayout, PresetTarget};
 use std::rc::Rc;
 
 #[derive(Clone)]
@@ -15,8 +15,8 @@ pub(super) struct ContextMenu {
     /// while the menu is open can never eject the newly mounted volume.
     place_volume_id: Option<platform::VolumeId>,
     active: usize,
-    presets: Option<FolderPresets>,
-    hover: Option<Rc<Task<()>>>,
+    presets: Option<ItemPresets>,
+    hover: Option<Rc<HoverTimer>>,
 }
 
 impl ContextMenu {
@@ -584,15 +584,17 @@ impl FolderView {
         let command = commands.get(menu.active).map(|(_, cmd)| *cmd);
         match key {
             "escape" | "left" if menu.presets.is_some() => {
-                menu.presets = None;
-                menu.active = 0;
+                menu.active = menu.presets.take().unwrap().target.row;
             }
             "escape" | "tab" => {
                 self.context_menu = None;
                 w.focus(&self.focus, cx);
             }
-            "right" if matches!(command, Some(Command::NewFolder)) => {
-                self.open_presets(true, false, cx);
+            "right" => {
+                if let Some(target) = command.and_then(|command| command.preset_target(menu.active))
+                {
+                    self.open_presets(target, true, false, cx);
+                }
             }
             "enter" | "space" => {
                 if let Some(ix) = menu.presets.as_ref().and_then(|panel| panel.active) {
@@ -624,10 +626,10 @@ impl FolderView {
         menu.active = ix;
         if let Some(panel) = &mut menu.presets {
             panel.active = None;
-            if ix == 0 {
+            if ix == panel.target.row {
                 menu.hover = None;
             } else if menu.hover.is_none() {
-                self.delay_presets(false, cx);
+                self.delay_presets(None, cx);
             }
         }
         cx.notify();
@@ -646,15 +648,24 @@ impl FolderView {
         };
         let (progress, live) = (shown.progress, shown.live);
         let (menu, commands) = shown.content;
-        let split = matches!(commands.first(), Some((_, Command::NewFolder)));
+        let split = commands
+            .iter()
+            .any(|(_, command)| matches!(command, Command::NewFolder | Command::NewText));
         let layout = MenuLayout::new(menu, window.viewport_size().width, split);
         let stacked = layout.stacked && menu.presets.is_some();
+        let row_height = px(if self.compact { 28. } else { 30. });
+        // Leave the expanded command under the pointer in narrow windows.
+        let visible = menu
+            .presets
+            .as_ref()
+            .filter(|_| stacked)
+            .map_or(commands.len(), |p| p.target.row + 1);
         let main = menu_panel(layout.main, t).children(
             commands
                 .iter()
                 .copied()
                 .enumerate()
-                .take(if stacked { 1 } else { commands.len() })
+                .take(visible)
                 .map(|(ix, (label, command))| {
                     let separator = ix > 0 && commands[ix - 1].1.group() != command.group();
                     let active = ix == menu.active;
@@ -663,7 +674,7 @@ impl FolderView {
                     } else {
                         "text.primary"
                     });
-                    let folder = matches!(command, Command::NewFolder);
+                    let target = command.preset_target(ix);
                     div()
                         .when(separator, |d| {
                             d.child(
@@ -678,9 +689,9 @@ impl FolderView {
                             div()
                                 .id(("menu-command", ix))
                                 .debug_selector(move || format!("context-menu-command-{ix}"))
-                                .h(px(if self.compact { 28. } else { 30. }))
+                                .h(row_height)
                                 .pl(px(10.))
-                                .when(!folder, |d| d.pr(px(10.)))
+                                .when(target.is_none(), |d| d.pr(px(10.)))
                                 .flex()
                                 .items_center()
                                 .gap(px(8.))
@@ -702,11 +713,12 @@ impl FolderView {
                                         }))
                                         .child(command.shortcut()),
                                 )
-                                .when(folder, |d| {
+                                .when_some(target, |d, target| {
                                     d.child(Self::preset_arrow(
+                                        target,
                                         &layout,
                                         color,
-                                        menu.presets.is_some(),
+                                        menu.presets.as_ref().is_some_and(|p| p.target == target),
                                         cx,
                                     ))
                                 })
@@ -740,7 +752,7 @@ impl FolderView {
             .on_key_down(cx.listener(Self::menu_key))
             .child(main)
             .when_some(menu.presets.as_ref(), |d, panel| {
-                d.child(Self::render_presets(panel, &layout, t, cx))
+                d.child(Self::render_presets(panel, &layout, row_height, t, cx))
             })
             .when(!live, |d| d.child(crate::motion::ghost_shield()))
             .opacity(progress);
@@ -778,6 +790,15 @@ fn next_row(key: &str, current: Option<usize>, count: usize) -> usize {
 }
 
 impl Command {
+    fn preset_target(self, row: usize) -> Option<PresetTarget> {
+        let kind = match self {
+            Self::NewFolder => NewItem::Folder,
+            Self::NewText => NewItem::Text,
+            _ => return None,
+        };
+        Some(PresetTarget { row, kind })
+    }
+
     fn group(self) -> u8 {
         match self {
             Self::Open
@@ -840,6 +861,8 @@ mod tests {
             let mut settings = crate::settings_data::Settings::default();
             settings.naming.folders.custom = Some("原稿_{NUMBER}".into());
             settings.naming.folders.customized = true;
+            settings.naming.text.custom = Some("議事録_{NUMBER}".into());
+            settings.naming.text.customized = true;
             let prefs = cx.new(|cx| Preferences::new((settings, Some("memory only".into())), cx));
             cx.set_global(SharedPreferences(prefs));
             cx.bind_keys([
@@ -850,15 +873,25 @@ mod tests {
             ]);
             bind_keys(cx);
         });
-        for (action, width, expected) in [
-            ("click", 1100., "イラスト_002"),
-            ("keyboard", 500., "イラスト_002"),
-            ("default", 1100., "原稿_001"),
-            ("shortcut", 1100., "原稿_001"),
+        for (action, kind, width, expected) in [
+            ("click", NewItem::Folder, 1100., "イラスト_002"),
+            ("keyboard", NewItem::Folder, 500., "イラスト_002"),
+            ("default", NewItem::Folder, 1100., "原稿_001"),
+            ("shortcut", NewItem::Folder, 1100., "原稿_001"),
+            ("click", NewItem::Text, 1100., "イラスト_002.txt"),
+            ("keyboard", NewItem::Text, 500., "イラスト_002.txt"),
+            ("default", NewItem::Text, 1100., "議事録_001.txt"),
+            ("switch", NewItem::Text, 1100., "イラスト_002.txt"),
         ] {
             let dir = tempfile::tempdir().unwrap();
             let parent = dir.path().join("イラスト");
-            std::fs::create_dir_all(parent.join("イラスト_001")).unwrap();
+            let text = kind == NewItem::Text;
+            std::fs::create_dir(&parent).unwrap();
+            if text {
+                std::fs::write(parent.join("イラスト_001.txt"), "keep").unwrap();
+            } else {
+                std::fs::create_dir(parent.join("イラスト_001")).unwrap();
+            }
             let window = super::super::tests::workflow_window(cx);
             let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
             visual.simulate_resize(gpui::size(px(width), px(680.)));
@@ -879,21 +912,48 @@ mod tests {
                 })
                 .unwrap();
             visual.update(|w, cx| w.draw(cx).clear(cx));
-            let main = visual.debug_bounds("context-menu-command-0").unwrap();
-            let arrow = visual
-                .debug_bounds("folder-presets-toggle")
-                .unwrap()
-                .center();
+            let (command, toggle, panel_id, row_id, next) = if text {
+                (
+                    "context-menu-command-1",
+                    "text-presets-toggle",
+                    "text-presets",
+                    "text-preset-5",
+                    "context-menu-command-2",
+                )
+            } else {
+                (
+                    "context-menu-command-0",
+                    "folder-presets-toggle",
+                    "folder-presets",
+                    "folder-preset-5",
+                    "context-menu-command-1",
+                )
+            };
+            let main = visual.debug_bounds(command).unwrap();
+            let arrow = visual.debug_bounds(toggle).unwrap().center();
             let modifiers = gpui::Modifiers::none();
             match action {
                 "keyboard" => {
-                    visual.simulate_keystrokes("right escape");
+                    visual.simulate_keystrokes(if text {
+                        "down right left"
+                    } else {
+                        "right escape"
+                    });
                     visual.update(|w, cx| w.draw(cx).clear(cx));
-                    assert!(visual.debug_bounds("folder-presets").is_none());
-                    assert!(visual.debug_bounds("context-menu-command-1").is_some());
+                    assert!(visual.debug_bounds(panel_id).is_none());
+                    assert!(visual.debug_bounds(next).is_some());
                     visual.simulate_keystrokes("right");
                 }
-                "default" => {
+                "default" | "switch" => {
+                    if action == "switch" {
+                        let folder_arrow = visual
+                            .debug_bounds("folder-presets-toggle")
+                            .unwrap()
+                            .center();
+                        visual.simulate_click(folder_arrow, modifiers);
+                        visual.update(|w, cx| w.draw(cx).clear(cx));
+                        assert!(visual.debug_bounds("folder-presets").is_some());
+                    }
                     visual.update(|w, cx| w.simulate_mouse_move(arrow, cx));
                     visual.run_until_parked();
                     visual
@@ -904,13 +964,16 @@ mod tests {
             }
             visual.run_until_parked();
             visual.update(|w, cx| w.draw(cx).clear(cx));
-            let panel = visual.debug_bounds("folder-presets").expect(action);
-            let row = visual.debug_bounds("folder-preset-5").expect(action);
+            let panel = visual.debug_bounds(panel_id).expect(action);
+            let row = visual.debug_bounds(row_id).expect(action);
+            if text {
+                assert!(visual.debug_bounds("folder-presets").is_none());
+            }
             assert!(panel.origin.x >= px(0.));
             assert_eq!(std::fs::read_dir(&parent).unwrap().count(), 1);
             if action == "keyboard" {
                 assert!(panel.origin.y > main.origin.y);
-                assert!(visual.debug_bounds("context-menu-command-1").is_none());
+                assert!(visual.debug_bounds(next).is_none());
                 visual.simulate_keystrokes("down end enter");
             } else {
                 if action == "shortcut" {
@@ -934,20 +997,25 @@ mod tests {
                 }
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
-            assert!(parent.join(expected).is_dir(), "{action}");
+            let created = parent.join(expected);
+            if text {
+                assert!(created.is_file(), "{action}");
+                assert!(std::fs::read(created).unwrap().is_empty());
+                assert_eq!(
+                    std::fs::read(parent.join("イラスト_001.txt")).unwrap(),
+                    b"keep"
+                );
+            } else {
+                assert!(created.is_dir(), "{action}");
+            }
             assert_eq!(std::fs::read_dir(&parent).unwrap().count(), 2);
             window
                 .read_with(&visual, |view, cx| {
                     assert!(view.context_menu.is_none());
                     assert!(view.name_editor.is_some(), "{action}");
-                    let rule = &cx
-                        .global::<SharedPreferences>()
-                        .0
-                        .read(cx)
-                        .value
-                        .naming
-                        .folders;
-                    assert_eq!(rule.pattern(NewItem::Folder), "原稿_{NUMBER}");
+                    let naming = &cx.global::<SharedPreferences>().0.read(cx).value.naming;
+                    assert_eq!(naming.folders.pattern(NewItem::Folder), "原稿_{NUMBER}");
+                    assert_eq!(naming.text.pattern(NewItem::Text), "議事録_{NUMBER}");
                 })
                 .unwrap();
         }

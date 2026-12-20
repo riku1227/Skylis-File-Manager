@@ -39,7 +39,8 @@ Keep existing names, .txt, inline rename and Escape behavior. Use local time onc
 - [x] Test that the ordinary text creation command applies the saved custom pattern and keeps the created item visible for editing.
 - [x] Remove named pattern management from the development build and document the simplified controls in both READMEs. Verify migration, run cargo test --workspace --locked and cargo fmt --all -- --check.
 
-### 4. One-time folder names
+### 4. One-time folder and text file names
 
 - [x] Split the New folder command so the label and shortcut retain the default. Expand the arrow to choose a built-in preset by its actual output name, without changing preferences.
 - [x] Probe candidate paths on a worker, freeze the displayed names and reject a collision at exclusive creation. Cover pointer, keyboard, narrow-window and collision behavior in tests.
+- [x] Share the split command with New text document. Keep the .txt extension visible, create an empty file exclusively and test switching between the two lists without changing either default.
