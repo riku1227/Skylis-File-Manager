@@ -71,15 +71,8 @@ mod tests {
     }
     #[test]
     fn atomic_save_replaces_prior_settings() {
-        let directory = std::env::temp_dir().join(format!(
-            "skylis-settings-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let path = directory.join("settings.conf");
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.conf");
         let mut settings = Settings::default();
         save(&path, &settings).unwrap();
         settings.compact = true;
@@ -88,9 +81,38 @@ mod tests {
             Settings::decode(&std::fs::read_to_string(&path).unwrap()).unwrap(),
             settings
         );
-        assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 1);
-        std::fs::remove_file(path).unwrap();
-        std::fs::remove_dir(directory).unwrap();
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn larger_toggle_cannot_replace_the_last_readable_settings() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.conf");
+        let mut settings = Settings::default();
+        let root = if cfg!(windows) { "C:/" } else { "/" };
+        // Two hex-encoded paths fill the file. A true -> false edit adds one byte.
+        for prefix in ['a', 'b'] {
+            settings
+                .pinned_folders
+                .push(format!("{root}{prefix}").into());
+        }
+        let limit = crate::settings_data::MAX_SETTINGS_BYTES;
+        if !settings.encode().len().is_multiple_of(2) {
+            settings.compact = true;
+        }
+        let padding = (limit - settings.encode().len()) / 2;
+        for (i, path) in settings.pinned_folders.iter_mut().enumerate() {
+            path.as_mut_os_string().push("x".repeat((padding + i) / 2));
+        }
+        assert_eq!(settings.encode().len(), limit);
+        save(&path, &settings).unwrap();
+        let before = settings.clone();
+        settings.restore_tabs = false;
+        assert!(save(&path, &settings).is_err());
+        assert_eq!(
+            Settings::decode(&std::fs::read_to_string(path).unwrap()).unwrap(),
+            before
+        );
     }
     #[gpui::test]
     fn unchanged_preferences_do_not_rewrite_another_process_settings(
@@ -177,7 +199,14 @@ pub fn load() -> (Settings, Option<String>) {
 }
 
 fn save(path: &Path, value: &Settings) -> std::io::Result<()> {
-    crate::atomic_file::write_atomic(path, value.encode().as_bytes())
+    let text = value.encode();
+    if text.len() > crate::settings_data::MAX_SETTINGS_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "設定の容量を超えました。ピン留めを減らすか、名前の書式を短くしてください",
+        ));
+    }
+    crate::atomic_file::write_atomic(path, text.as_bytes())
 }
 
 impl Preferences {

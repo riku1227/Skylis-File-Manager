@@ -88,7 +88,7 @@ impl Explorer {
             NewItem::Folder => next.naming.folders = rule.clone(),
             NewItem::Text => next.naming.text = rule.clone(),
         }
-        if next.encode().len() > 16_384 {
+        if next.encode().len() > crate::settings_data::MAX_SETTINGS_BYTES {
             editor.error = Some("設定の容量を超えます。書式を短くしてください".into());
             return false;
         }
