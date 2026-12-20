@@ -5,8 +5,10 @@ use std::time::Duration;
 
 const PANEL: Pixels = px(255.);
 const TEXT_PANEL: Pixels = px(320.);
-const GAP: Pixels = px(3.);
+pub(super) const GAP: Pixels = px(3.);
 const MAIN: Pixels = px(300.);
+const PRESET_ROW: Pixels = px(33.);
+const PANEL_FRAME: Pixels = px(10.); // menu_panel: 4px padding + 1px border per side
 
 pub(super) struct MenuLayout {
     pub position: Point<Pixels>,
@@ -17,15 +19,31 @@ pub(super) struct MenuLayout {
 }
 
 impl MenuLayout {
-    pub fn new(menu: &ContextMenu, width: Pixels, split: bool) -> Self {
+    pub fn new(
+        menu: &ContextMenu,
+        viewport: gpui::Size<Pixels>,
+        row_height: Pixels,
+        last_split: Option<usize>,
+    ) -> Self {
         let mut position = menu.position;
+        let width = viewport.width;
         let main = if menu.place.is_some() {
             px(160.)
         } else {
             MAIN.min(width)
         };
         let space = width - MAIN - GAP - px(16.);
-        let stacked = split && space < PANEL;
+        let stacked = last_split.is_some() && space < PANEL;
+        if let Some(row) = last_split {
+            // Both creation commands lead the menu. Reserve the tallest expansion
+            // before hover, including while the worker is still fetching names.
+            let mut height =
+                row_height * row as f32 + PRESET_ROW * Preset::ALL.len() as f32 + PANEL_FRAME;
+            if stacked {
+                height += row_height + PANEL_FRAME + GAP;
+            }
+            position.y = position.y.min((viewport.height - height).max(px(0.)));
+        }
         let reserved = TEXT_PANEL.min(space);
         let panel = if stacked {
             main
@@ -39,7 +57,7 @@ impl MenuLayout {
             PANEL
         };
         let mut left = false;
-        if split && !stacked {
+        if last_split.is_some() && !stacked {
             // Reserve room before opening, so the arrow stays under the pointer.
             let limit = width - MAIN - GAP - reserved - px(8.);
             left = position.x > limit && position.x >= reserved + GAP + px(8.);
@@ -354,7 +372,7 @@ impl FolderView {
                 div()
                     .id(("item-preset", ix))
                     .debug_selector(move || format!("{prefix}-preset-{ix}"))
-                    .h(px(33.))
+                    .h(PRESET_ROW)
                     .flex()
                     .items_center()
                     .px(px(10.))

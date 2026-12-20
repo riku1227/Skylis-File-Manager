@@ -2,7 +2,7 @@ mod item_presets;
 use super::name_operations::NewItem;
 use super::*;
 use gpui::{KeyDownEvent, Point, anchored, deferred};
-use item_presets::{HoverTimer, ItemPresets, MenuLayout, PresetTarget};
+use item_presets::{GAP, HoverTimer, ItemPresets, MenuLayout, PresetTarget};
 use std::rc::Rc;
 
 #[derive(Clone)]
@@ -657,12 +657,12 @@ impl FolderView {
         };
         let (progress, live) = (shown.progress, shown.live);
         let (menu, commands) = shown.content;
-        let split = commands
+        let last_split = commands
             .iter()
-            .any(|(_, command)| matches!(command, Command::NewFolder | Command::NewText));
-        let layout = MenuLayout::new(menu, window.viewport_size().width, split);
-        let stacked = layout.stacked && menu.presets.is_some();
+            .rposition(|(_, command)| matches!(command, Command::NewFolder | Command::NewText));
         let row_height = px(if self.compact { 28. } else { 30. });
+        let layout = MenuLayout::new(menu, window.viewport_size(), row_height, last_split);
+        let stacked = layout.stacked && menu.presets.is_some();
         // Leave the expanded command under the pointer in narrow windows.
         let visible = menu
             .presets
@@ -743,13 +743,14 @@ impl FolderView {
             .occlude()
             .flex()
             .items_start()
-            .gap(px(3.))
+            .gap(GAP)
             .text_size(px(13.))
             .when(stacked, |d| d.flex_col())
             .when(layout.left, |d| d.flex_row_reverse())
-            .when(live && (menu.place.is_some() || split), |d| {
-                d.key_context("ExplorerContextMenu")
-            })
+            .when(
+                live && (menu.place.is_some() || last_split.is_some()),
+                |d| d.key_context("ExplorerContextMenu"),
+            )
             .when(live, |d| d.track_focus(&self.menu_focus))
             .on_mouse_down_out(cx.listener(|this, _, w, cx| {
                 // A ghost is already closed and must not move focus again.
@@ -1064,6 +1065,43 @@ mod tests {
                     assert_eq!(naming.text.pattern(NewItem::Text), "議事録_{NUMBER}");
                 })
                 .unwrap();
+        }
+    }
+
+    #[gpui::test]
+    fn naming_bottom_edge_hover_keeps_the_text_arrow_under_the_pointer(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let dir = tempfile::tempdir().unwrap();
+        for width in [1100., 500.] {
+            let window = super::super::tests::workflow_window(cx);
+            let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+            visual.simulate_resize(gpui::size(px(width), px(680.)));
+            visual.run_until_parked();
+            window
+                .update(&mut visual, |view, w, cx| {
+                    view.history = History::new(Location::Folder(dir.path().to_owned()));
+                    view.keyboard_context_menu(&ShowContextMenu, w, cx);
+                    view.context_menu.as_mut().unwrap().position = gpui::point(px(25.), px(620.));
+                })
+                .unwrap();
+            visual.update(|w, cx| w.draw(cx).clear(cx));
+            let arrow = visual.debug_bounds("text-presets-toggle").unwrap();
+            visual.update(|w, cx| w.simulate_mouse_move(arrow.center(), cx));
+            visual.run_until_parked();
+            visual
+                .executor()
+                .advance_clock(std::time::Duration::from_millis(230));
+            visual.run_until_parked();
+            visual.update(|w, cx| w.draw(cx).clear(cx));
+            let last = visual.debug_bounds("text-preset-5").unwrap();
+            assert!(last.bottom() <= px(680.));
+            assert_eq!(
+                visual.debug_bounds("text-presets-toggle"),
+                Some(arrow),
+                "width {width}"
+            );
         }
     }
 
