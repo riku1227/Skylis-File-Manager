@@ -39,14 +39,26 @@ pub(super) fn item_previews(
 }
 
 fn create_exclusive(target: &Path, kind: NewItem) -> std::io::Result<()> {
-    match kind {
+    let result = match kind {
         NewItem::Folder => std::fs::create_dir(target),
         NewItem::Text => std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(target)
             .map(drop),
+    };
+    // Windows can report access denied when CREATE_NEW encounters a directory.
+    // Only probe after failure, and preserve genuine permission errors.
+    #[cfg(windows)]
+    if kind == NewItem::Text
+        && result
+            .as_ref()
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied)
+        && std::fs::symlink_metadata(target).is_ok_and(|entry| entry.is_dir())
+    {
+        return Err(std::io::ErrorKind::AlreadyExists.into());
     }
+    result
 }
 
 pub(super) fn create_previewed_item(
@@ -184,6 +196,21 @@ fn rename_exclusive(source: &Path, target: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn naming_text_skips_a_directory_but_never_substitutes_a_previewed_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path();
+        let taken = parent.join("制作_001.txt");
+        std::fs::create_dir(&taken).unwrap();
+        let path = create_from_pattern(parent, NewItem::Text, "制作_{NUMBER}").unwrap();
+        assert_eq!(path, parent.join("制作_002.txt"));
+        assert!(path.is_file());
+        let error = create_previewed_item(parent, NewItem::Text, "制作_001.txt").unwrap_err();
+        assert!(error.contains("選び直し"), "{error}");
+        assert!(taken.is_dir());
+        assert_eq!(std::fs::read_dir(parent).unwrap().count(), 2);
+    }
+
     #[test]
     fn naming_previews_skip_taken_names_and_create_only_the_displayed_name() {
         let dir = tempfile::tempdir().unwrap();
