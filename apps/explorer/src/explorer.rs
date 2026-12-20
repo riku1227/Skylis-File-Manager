@@ -998,6 +998,7 @@ mod tests {
                         settings_panel::SettingsCategory::Naming.index(),
                         cx,
                     );
+                    view.choose_naming(true, crate::naming::Preset::Standard, w, cx);
                     let input = view.naming.pattern.clone();
                     w.focus(&input.focus_handle(cx), cx);
                     input.update(cx, |field, cx| {
@@ -1025,16 +1026,16 @@ mod tests {
         cx.run_until_parked();
         window
             .read_with(cx, |probe, cx| {
-                let templates = &probe.explorer.read(cx).preferences.read(cx).value.naming;
+                let naming = &probe.explorer.read(cx).preferences.read(cx).value.naming;
                 assert!(
-                    templates.folders.items[0]
-                        .pattern
+                    naming
+                        .folders
+                        .custom
+                        .as_deref()
+                        .unwrap()
                         .starts_with("資料{NUMBER}")
                 );
-                assert_eq!(
-                    templates.text.items[0].pattern,
-                    "新しいテキスト ドキュメント"
-                );
+                assert_eq!(naming.text, crate::naming::NameRule::default());
             })
             .unwrap();
     }
@@ -1260,7 +1261,9 @@ mod tests {
     }
 
     #[gpui::test]
-    fn settings_naming_add_default_and_delete_by_click(cx: &mut gpui::TestAppContext) {
+    fn settings_naming_switches_inline_without_losing_the_custom_pattern(
+        cx: &mut gpui::TestAppContext,
+    ) {
         let window = settings_key_window(cx);
         window
             .update(cx, |probe, _, cx| {
@@ -1275,48 +1278,53 @@ mod tests {
         cx.run_until_parked();
         let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
         visual.simulate_resize(gpui::size(px(960.), px(700.)));
-        click_setting(&mut visual, "＋ 追加");
-        visual.simulate_input("作業用");
-        click_setting(&mut visual, "保存");
-        let choices = |visual: &mut gpui::VisualTestContext| {
-            visual.update(|_, cx| {
-                cx.global::<crate::settings::SharedPreferences>()
-                    .0
-                    .read(cx)
-                    .value
-                    .naming
-                    .folders
-                    .clone()
-            })
-        };
-        assert_eq!(choices(&mut visual).items[1].name, "作業用");
-        assert_eq!(choices(&mut visual).default, 0);
-        // A rejected duplicate must not disable the underlying editor after cancellation.
-        click_setting(&mut visual, "＋ 追加");
-        visual.simulate_input("作業用");
-        click_setting(&mut visual, "保存");
-        click_setting(&mut visual, "キャンセル");
-        let area = visual.debug_bounds("settings-body").unwrap();
-        let toggle = visual.debug_bounds("naming-default").unwrap();
-        assert!(
-            area.contains(&toggle.center()),
-            "default toggle {toggle:?} clipped by {area:?}"
-        );
-        click_setting(&mut visual, "naming-default");
-        assert_eq!(choices(&mut visual).default, 1);
-        click_setting(&mut visual, "プリセットから選ぶ ⌄");
+        visual.update(|w, cx| w.draw(cx).clear(cx));
+        assert!(visual.debug_bounds("＋ 追加").is_none());
+        let body = visual.debug_bounds("settings-body").unwrap();
+        for label in [
+            "標準",
+            "日付",
+            "日時",
+            "日本語の日付",
+            "日付と名前",
+            "親フォルダーと連番",
+        ] {
+            let bounds = visual.debug_bounds(label).expect(label);
+            assert!(
+                body.contains(&bounds.center()),
+                "{label}: {bounds:?} outside {body:?}"
+            );
+        }
         click_setting(&mut visual, "日本語の日付");
-        assert_eq!(
-            choices(&mut visual).items[1].pattern,
-            "{YYYY}年{MM}月{DD}日"
-        );
-        click_setting(&mut visual, "•••");
-        click_setting(&mut visual, "削除");
-        click_setting(&mut visual, "削除");
-        assert_eq!(
-            choices(&mut visual),
-            crate::naming::Templates::default().folders
-        );
+        click_setting(&mut visual, "カスタマイズ");
+        assert!(visual.debug_bounds("日本語の日付").is_none());
+        visual.simulate_input("制作_");
+        click_setting(&mut visual, "{NUMBER}");
+        let text = |visual: &mut gpui::VisualTestContext| {
+            window
+                .read_with(visual, |probe, cx| {
+                    probe
+                        .explorer
+                        .read(cx)
+                        .naming
+                        .pattern
+                        .read(cx)
+                        .content
+                        .to_string()
+                })
+                .unwrap()
+        };
+        assert_eq!(text(&mut visual), "制作_{NUMBER}");
+        click_setting(&mut visual, "プリセット");
+        click_setting(&mut visual, "日付");
+        click_setting(&mut visual, "カスタマイズ");
+        assert_eq!(text(&mut visual), "制作_{NUMBER}");
+        click_setting(&mut visual, "テキストファイル");
+        assert!(visual.debug_bounds("標準").is_some());
+        click_setting(&mut visual, "カスタマイズ");
+        visual.simulate_input("メモ");
+        click_setting(&mut visual, "フォルダー");
+        assert_eq!(text(&mut visual), "制作_{NUMBER}");
     }
 
     #[gpui::test]

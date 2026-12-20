@@ -605,20 +605,8 @@ impl FolderView {
     pub(super) fn create_new_item(&mut self, kind: NewItem, cx: &mut Context<Self>) {
         let pattern = cx
             .try_global::<crate::settings::SharedPreferences>()
-            .map(|p| {
-                let choices = p.0.read(cx).value.naming.get(kind);
-                choices.items[choices.default].pattern.clone()
-            })
+            .map(|p| p.0.read(cx).value.naming.get(kind).pattern(kind).to_owned())
             .unwrap_or_else(|| kind.standard().into());
-        self.create_named_item(kind, pattern, cx);
-    }
-
-    pub(super) fn create_named_item(
-        &mut self,
-        kind: NewItem,
-        pattern: String,
-        cx: &mut Context<Self>,
-    ) {
         if self.descendants.selected.is_some() {
             return;
         }

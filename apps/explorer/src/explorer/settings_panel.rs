@@ -76,7 +76,6 @@ impl Explorer {
     }
     pub(super) fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settings_open = false;
-        self.naming.dismiss();
         if let Some(active) = self.tabs.get(self.active) {
             active.update(cx, |tab, _| tab.activate_name_search());
         }
@@ -1070,7 +1069,11 @@ impl Explorer {
                 .on_mouse_down(gpui::MouseButton::Right, |_, _, cx| cx.stop_propagation())
                 .on_key_down(cx.listener(move |this, event: &gpui::KeyDownEvent, w, cx| {
                     if event.keystroke.modifiers.modified() { return; }
-                    if this.settings_category==SettingsCategory::Naming.index() && this.naming_key(event.keystroke.key.as_str(),w,cx){return;}
+                    if this.settings_category == SettingsCategory::Naming.index()
+                        && this.naming.editing(w,cx)
+                        && (event.keystroke.key != "escape" || this.naming.pattern.read(cx).is_composing()) {
+                        return;
+                    }
                     if event.keystroke.key == "escape" {
                         this.close_settings(w, cx); cx.stop_propagation();
                     } else if matches!(event.keystroke.key.as_str(), "up" | "down") {
@@ -1094,7 +1097,6 @@ impl Explorer {
                     .child(div().flex_shrink_0().id("settings-done").debug_selector(|| "settings-done".into()).h(px(28.)).px(px(14.)).rounded(px(6.)).flex().items_center()
                         .border_1().border_color(t.c("button.border")).bg(t.c("button.bg")).hover(|s| s.bg(t.c("state.hover")))
                         .cursor_pointer().child("完了").on_click(cx.listener(|this, _, w, cx| this.close_settings(w, cx)))))
-                .children(self.naming_overlay(t,cx))
                 .opacity(progress).relative().top(px(-motion::MODAL_OFFSET * (1. - progress)))))
             // A closing modal absorbs pointer input for its last few frames.
             .when(!live, |d| d.child(motion::ghost_shield()))

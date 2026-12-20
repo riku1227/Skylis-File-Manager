@@ -2,9 +2,9 @@
 
 > **For agentic workers:** Use superpowers:executing-plans for inline work. Steps use checkbox syntax for tracking.
 
-**Goal:** Apply editable defaults and one-off names to new folders and text documents.
+**Goal:** Choose one of six presets or a single custom pattern independently for folders and text documents.
 
-**Architecture:** Share a pure name generator between preview and worker. Store bounded named patterns with preferences. Keep draft inputs local to each settings window and snapshot choices for the context menu.
+**Architecture:** Share a pure name generator between preview and worker. Store the last preset, the active mode and one custom pattern per item type. Keep invalid drafts local to each settings window.
 
 **Tech Stack:** Rust, GPUI Fast, chrono, serde_json.
 
@@ -20,21 +20,21 @@ Keep existing names, .txt, inline rename and Escape behavior. Use local time onc
 2. A suffix can push a name beyond 255 UTF-16 units.
 3. Invalid template data must not discard unrelated settings.
 4. IME composition and typing digits must not trigger global settings shortcuts.
-5. Selecting an alternate pattern must not change the default.
+5. Switching to presets must preserve the custom pattern and vice versa.
 
 ### 1. Defaults and atomic creation
 
 - [x] Test expansion with fixed local time, literal parent, invalid tokens, overflow, legacy settings, malformed configuration, and collision retries in apps/explorer/src/naming.rs, settings_data.rs and folder/name_operations.rs. Expect missing generator before implementation.
-- [x] Register naming in main.rs. Introduce NewItem, Templates and candidate(kind, pattern, parent, time, n) returning Result<String, String>. Share validation with rename. Store JSON on one version 1 settings line. Reject oversized edits before committing changes.
+- [x] Register naming in main.rs. Introduce NewItem, Naming and candidate(kind, pattern, parent, time, n) returning Result<String, String>. Share validation with rename. Store JSON on one version 1 settings line. Reject oversized edits before committing changes.
 - [x] Pass a snapshot from folder/name_editor.rs into the worker. Run cargo test -p explorer naming and cargo test -p explorer name_operations. Expect all cases to pass. Commit the default naming support.
 
 ### 2. Settings editor
 
 - [x] Use the settings window fixture in apps/explorer/src/explorer.rs to check independent defaults, typing and IME isolation. Confirm the category is missing initially.
-- [x] Add explorer/naming_panel.rs and integrate with explorer/settings_panel.rs. Use TextInput and Preferences::change for valid edits. Keep the standard entry available and restore it if the default is deleted.
+- [x] Add explorer/naming_panel.rs and integrate with explorer/settings_panel.rs. Use TextInput and Preferences::change for valid edits. Show choices and placeholders inline. Check preset examples, switching and retention using GPUI clicks.
 - [x] Run cargo test -p explorer settings. Verify the existing category and shortcut tests still pass. Commit the editor.
 
-### 3. One-off selection
+### 3. Apply the selected pattern
 
-- [x] Test a blank-area menu from apps/explorer/src/folder/context_menu.rs with a custom template. Check the created file and unchanged default.
-- [x] Add a bounded template chooser, retain normal actions, and document the interaction in both READMEs. Run cargo test --workspace --locked and cargo fmt --all -- --check. Commit the one-off selection and usage notes.
+- [x] Test that the ordinary text creation command applies the saved custom pattern and keeps the created item visible for editing.
+- [x] Remove the one-off chooser from the development build and document the simplified controls in both READMEs. Verify migration, run cargo test --workspace --locked and cargo fmt --all -- --check.

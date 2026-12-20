@@ -17,81 +17,118 @@ impl NewItem {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Template {
-    pub name: String,
-    pub pattern: String,
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Preset {
+    #[default]
+    Standard,
+    Date,
+    Timestamp,
+    JapaneseDate,
+    DateAndName,
+    ParentAndNumber,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Choices {
-    pub items: Vec<Template>,
-    pub default: usize,
-}
+impl Preset {
+    pub const ALL: [(Self, &'static str); 6] = [
+        (Self::Standard, "標準"),
+        (Self::Date, "日付"),
+        (Self::Timestamp, "日時"),
+        (Self::JapaneseDate, "日本語の日付"),
+        (Self::DateAndName, "日付と名前"),
+        (Self::ParentAndNumber, "親フォルダーと連番"),
+    ];
 
-pub const MAX_TEMPLATES: usize = 8;
-impl Choices {
-    fn new(kind: NewItem) -> Self {
-        Self {
-            items: vec![Template {
-                name: "標準".into(),
-                pattern: kind.standard().into(),
-            }],
-            default: 0,
+    pub fn pattern(self, kind: NewItem) -> &'static str {
+        match self {
+            Self::Standard => kind.standard(),
+            Self::Date => "{DATE}",
+            Self::Timestamp => "{YYYY}{MM}{DD}_{HH}{mm}{ss}",
+            Self::JapaneseDate => "{YYYY}年{MM}月{DD}日",
+            Self::DateAndName => match kind {
+                NewItem::Folder => "{DATE}_作業",
+                NewItem::Text => "{DATE}_メモ",
+            },
+            Self::ParentAndNumber => "{PARENT}_{NUMBER}",
         }
+    }
+}
+
+/// Keep both choices so switching modes never destroys the last valid edit.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NameRule {
+    pub preset: Preset,
+    pub customized: bool,
+    pub custom: Option<String>,
+}
+
+impl NameRule {
+    pub fn pattern(&self, kind: NewItem) -> &str {
+        if self.customized
+            && let Some(pattern) = &self.custom
+        {
+            return pattern;
+        }
+        self.preset.pattern(kind)
     }
 
     pub fn validate(&self, kind: NewItem) -> Result<(), String> {
-        if self.items.len() > MAX_TEMPLATES
-            || self.default >= self.items.len()
-            || self.items[0].name != "標準"
-        {
-            return Err("テンプレートは標準を含めて8件までです".into());
-        }
-        for (i, item) in self.items.iter().enumerate() {
-            if item.name.trim().is_empty()
-                || item.name.chars().count() > 30
-                || item.name.chars().any(char::is_control)
-            {
-                return Err("テンプレート名は1〜30文字で入力してください".into());
-            }
-            if self.items[..i].iter().any(|other| other.name == item.name) {
-                return Err("同じ名前のテンプレートがあります".into());
-            }
-            // A neutral placeholder cannot accidentally form a reserved device name.
-            // Always revalidate with the real parent on creation.
-            candidate(kind, &item.pattern, Some("_"), NaiveDateTime::default(), 1)?;
+        if let Some(pattern) = &self.custom {
+            // Never form a reserved device name with a fictitious parent.
+            candidate(kind, pattern, Some("_"), NaiveDateTime::default(), 1)?;
         }
         Ok(())
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Templates {
-    pub folders: Choices,
-    pub text: Choices,
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Naming {
+    pub folders: NameRule,
+    pub text: NameRule,
 }
-impl Default for Templates {
-    fn default() -> Self {
-        Self {
-            folders: Choices::new(NewItem::Folder),
-            text: Choices::new(NewItem::Text),
-        }
-    }
-}
-impl Templates {
-    pub fn get(&self, kind: NewItem) -> &Choices {
+
+impl Naming {
+    pub fn get(&self, kind: NewItem) -> &NameRule {
         match kind {
             NewItem::Folder => &self.folders,
             NewItem::Text => &self.text,
         }
     }
+
     pub fn decode(json: &str) -> Option<Self> {
-        let value: Self = serde_json::from_str(json).ok()?;
-        for kind in [NewItem::Folder, NewItem::Text] {
-            value.get(kind).validate(kind).ok()?;
+        // The earlier development build stored a list per kind. Import its active
+        // pattern, or the first custom entry if the standard name was active.
+        fn read(value: &serde_json::Value, kind: NewItem) -> Option<NameRule> {
+            if let Some(items) = value.get("items").and_then(|v| v.as_array()) {
+                let index = usize::try_from(value.get("default")?.as_u64()?).ok()?;
+                let selected = items.get(index)?.get("pattern")?.as_str()?;
+                let customized = selected != kind.standard();
+                let custom = if customized {
+                    Some(selected)
+                } else {
+                    items
+                        .iter()
+                        .filter_map(|i| i.get("pattern")?.as_str())
+                        .find(|p| *p != kind.standard())
+                };
+                return Some(NameRule {
+                    customized,
+                    custom: custom.map(str::to_owned),
+                    ..Default::default()
+                });
+            }
+            serde_json::from_value(value.clone()).ok()
         }
-        Some(value)
+        let object: serde_json::Value = serde_json::from_str(json).ok()?;
+        let rule = |key: &str, kind| {
+            read(&object[key], kind)
+                .filter(|r| r.validate(kind).is_ok())
+                .unwrap_or_default()
+        };
+        Some(Self {
+            folders: rule("folders", NewItem::Folder),
+            text: rule("text", NewItem::Text),
+        })
     }
 }
 
@@ -198,9 +235,12 @@ mod tests {
     }
     #[test]
     fn naming_validation_does_not_invent_reserved_parent_names() {
-        let mut choices = Choices::new(Folder);
-        choices.items[0].pattern = "{PARENT}UX".into();
-        assert!(choices.validate(Folder).is_ok());
+        let rule = NameRule {
+            custom: Some("{PARENT}UX".into()),
+            customized: true,
+            ..Default::default()
+        };
+        assert!(rule.validate(Folder).is_ok());
         assert!(candidate(Folder, "{PARENT}UX", Some("A"), NaiveDateTime::default(), 1).is_err());
         assert!(candidate(Folder, "{PARENT}UX", None, NaiveDateTime::default(), 1).is_err());
     }
