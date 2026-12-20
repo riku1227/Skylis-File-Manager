@@ -584,37 +584,43 @@ fn transfer_file<O: TransferObserver>(
     Ok(outcome)
 }
 
+fn create_transfer_directory(path: &Path) -> io::Result<()> {
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(path)?;
+    ensure_writable_dir(path);
+    Ok(())
+}
+
 fn create_unique_dir(original_dst: &Path, relative: &Path) -> Result<(PathBuf, PathBuf), String> {
-    let parent = original_dst
-        .parent()
-        .ok_or_else(|| "保存先の親フォルダーが不正です".to_string())?;
     let name = original_dst
         .file_name()
-        .ok_or_else(|| "フォルダー名を取得できません".to_string())?;
+        .ok_or("フォルダー名を取得できません")?;
     for n in 2..=MAX_KEEP_BOTH_ATTEMPTS {
         let candidate_name = numbered_os_name(name, n);
-        let candidate = parent.join(&candidate_name);
-        #[cfg_attr(not(unix), allow(unused_mut))]
-        let mut builder = fs::DirBuilder::new();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
-        }
-        match builder.create(&candidate) {
-            Ok(()) => {
-                ensure_writable_dir(&candidate);
-                let new_rel = match relative.parent() {
-                    Some(p) if !p.as_os_str().is_empty() => p.join(&candidate_name),
-                    _ => PathBuf::from(&candidate_name),
-                };
-                return Ok((new_rel, candidate));
-            }
+        let candidate = original_dst.with_file_name(&candidate_name);
+        match create_transfer_directory(&candidate) {
+            Ok(()) => return Ok((relative.with_file_name(candidate_name), candidate)),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(format!("フォルダーを作成できません: {e}")),
         }
     }
     Err("別名フォルダーの候補名を確保できませんでした".into())
+}
+
+/// A directory's mtime can change as entries are added or removed. Check the
+/// object itself and reject redirects, even if they lead to the same location.
+fn directory_matches(path: &Path, expected: &FileIdentity) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|meta| {
+        meta.is_dir()
+            && is_link(path, &meta).is_ok_and(|link| !link)
+            && FileIdentity::from_path(path, &meta).is_some_and(|id| expected.same_object(&id))
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -650,74 +656,48 @@ fn transfer_directory<O: TransferObserver>(
                 );
                 return Ok(EntryOutcome::Skipped);
             }
-            if existing_meta.is_dir() {
-                let same = is_same_object(src_identity, &dst_path);
-                let decision = engine.ask_prompt(TransferPrompt::FileConflict {
-                    source: source.to_path_buf(),
-                    destination: dst_path.clone(),
-                    scope: ConflictScope::DirectoryMerge,
-                    allow_replace: !same,
-                    allow_apply_to_all: !same,
-                });
-                if decision.action == PromptDecisionAction::Cancel || !engine.gate.check_or_wait() {
-                    return Ok(EntryOutcome::Aborted);
-                }
-                match decision.action {
-                    PromptDecisionAction::Skip => {
-                        if mode == TransferMode::Move {
-                            engine.record_move_skipped(source);
-                        }
-                        let (skip_items, skip_bytes) = count_subtree(source, engine.gate);
-                        engine.progress.record_logical_bytes(skip_bytes);
-                        engine.progress.record_items_done(skip_items);
-                        return Ok(EntryOutcome::Skipped);
-                    }
-                    PromptDecisionAction::KeepBoth => {
-                        let (new_rel, new_path) = create_unique_dir(&dst_path, relative)?;
-                        dst_rel = new_rel;
-                        dst_path = new_path;
-                        created_new_dir = true;
-                    }
-                    PromptDecisionAction::Replace if !same => {
-                        // Merge into existing directory; created_new_dir remains false.
-                    }
-                    _ => {
-                        if mode == TransferMode::Move {
-                            engine.record_move_skipped(source);
-                        }
-                        let (skip_items, skip_bytes) = count_subtree(source, engine.gate);
-                        engine.progress.record_logical_bytes(skip_bytes);
-                        engine.progress.record_items_done(skip_items);
-                        return Ok(EntryOutcome::Skipped);
-                    }
-                }
+            let is_directory = existing_meta.is_dir();
+            let merge_target = if is_directory {
+                FileIdentity::from_path(&dst_path, &existing_meta)
+                    .filter(|dst| src_identity.is_some_and(|src| !src.same_object(dst)))
             } else {
-                let decision = engine.ask_prompt(TransferPrompt::FileConflict {
-                    source: source.to_path_buf(),
-                    destination: dst_path.clone(),
-                    scope: ConflictScope::TypeMismatch,
-                    allow_replace: false,
-                    allow_apply_to_all: true,
-                });
-                if decision.action == PromptDecisionAction::Cancel || !engine.gate.check_or_wait() {
-                    return Ok(EntryOutcome::Aborted);
+                None
+            };
+            let decision = engine.ask_prompt(TransferPrompt::FileConflict {
+                source: source.to_path_buf(),
+                destination: dst_path.clone(),
+                scope: if is_directory {
+                    ConflictScope::DirectoryMerge
+                } else {
+                    ConflictScope::TypeMismatch
+                },
+                allow_replace: merge_target.is_some(),
+                allow_apply_to_all: !is_directory || merge_target.is_some(),
+            });
+            if decision.action == PromptDecisionAction::Cancel || !engine.gate.check_or_wait() {
+                return Ok(EntryOutcome::Aborted);
+            }
+            match (decision.action, merge_target) {
+                (PromptDecisionAction::KeepBoth, _) => {
+                    (dst_rel, dst_path) = create_unique_dir(&dst_path, relative)?;
+                    created_new_dir = true;
                 }
-                match decision.action {
-                    PromptDecisionAction::KeepBoth => {
-                        let (new_rel, new_path) = create_unique_dir(&dst_path, relative)?;
-                        dst_rel = new_rel;
-                        dst_path = new_path;
-                        created_new_dir = true;
+                (PromptDecisionAction::Replace, Some(expected)) => {
+                    if !directory_matches(&dst_path, &expected) {
+                        return Err(format!(
+                            "確認中に統合先フォルダーが変更されたため統合を中止しました: {}",
+                            dst_path.display()
+                        ));
                     }
-                    _ => {
-                        if mode == TransferMode::Move {
-                            engine.record_move_skipped(source);
-                        }
-                        let (skip_items, skip_bytes) = count_subtree(source, engine.gate);
-                        engine.progress.record_logical_bytes(skip_bytes);
-                        engine.progress.record_items_done(skip_items);
-                        return Ok(EntryOutcome::Skipped);
+                }
+                _ => {
+                    if mode == TransferMode::Move {
+                        engine.record_move_skipped(source);
                     }
+                    let (skip_items, skip_bytes) = count_subtree(source, engine.gate);
+                    engine.progress.record_logical_bytes(skip_bytes);
+                    engine.progress.record_items_done(skip_items);
+                    return Ok(EntryOutcome::Skipped);
                 }
             }
         }
@@ -725,17 +705,8 @@ fn transfer_directory<O: TransferObserver>(
             if !engine.gate.check_or_wait() {
                 return Ok(EntryOutcome::Aborted);
             }
-            #[cfg_attr(not(unix), allow(unused_mut))]
-            let mut builder = fs::DirBuilder::new();
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::DirBuilderExt;
-                builder.mode(0o700);
-            }
-            builder
-                .create(&dst_path)
+            create_transfer_directory(&dst_path)
                 .map_err(|e| format!("フォルダーを作成できません: {e}"))?;
-            ensure_writable_dir(&dst_path);
             created_new_dir = true;
         }
         Err(e) => {
@@ -746,23 +717,12 @@ fn transfer_directory<O: TransferObserver>(
         }
     }
 
-    // Re-verify source directory identity right before enumerating children so a swap to a
-    // symlink during a merge prompt can never trick us into reading/moving another directory.
-    if let Some(expected) = src_identity {
-        let cur_meta = fs::symlink_metadata(source).map_err(|e| {
-            format!(
-                "転送元フォルダーを再確認できません: {}: {e}",
-                source.display()
-            )
-        })?;
-        let cur_is_link = is_link(source, &cur_meta).unwrap_or(true);
-        let cur_id = FileIdentity::from_path(source, &cur_meta);
-        if cur_is_link || !cur_id.is_some_and(|cur| expected.same_object(&cur) && cur.is_dir) {
-            return Err(format!(
-                "確認中に転送元フォルダーが差し替えられたため中止しました: {}",
-                source.display()
-            ));
-        }
+    // A merge prompt can stay open while the source changes too.
+    if src_identity.is_some_and(|expected| !directory_matches(source, expected)) {
+        return Err(format!(
+            "転送元フォルダーの同一性を確認できないため中止しました: {}",
+            source.display()
+        ));
     }
 
     if let Some(parent) = dst_path.parent() {
@@ -773,8 +733,9 @@ fn transfer_directory<O: TransferObserver>(
     let read_dir = fs::read_dir(source)
         .map_err(|e| format!("フォルダーを開けません: {}: {e}", source.display()))?;
 
-    let mut enumeration_succeeded = true;
-    let mut all_children_completed = true;
+    // Enumeration errors and skipped children must both prevent removal of
+    // the source directory and propagate to its parent.
+    let mut outcome = EntryOutcome::Completed;
 
     for entry in read_dir {
         if !engine.gate.check_or_wait() {
@@ -786,8 +747,7 @@ fn transfer_directory<O: TransferObserver>(
         let entry = match entry {
             Ok(e) => e,
             Err(e) => {
-                enumeration_succeeded = false;
-                all_children_completed = false;
+                outcome = EntryOutcome::Skipped;
                 engine.record_issue(
                     Some(source.to_path_buf()),
                     format!("フォルダー内の項目を読み取れません: {e}"),
@@ -800,7 +760,7 @@ fn transfer_directory<O: TransferObserver>(
         let child_rel = dst_rel.join(&child_name);
 
         if let Err(err) = check_parent_link_boundary(dst_root, &child_rel) {
-            all_children_completed = false;
+            outcome = EntryOutcome::Skipped;
             let decision = engine.ask_prompt(TransferPrompt::LinkBoundary {
                 item: dst_root.join(&child_rel),
                 message: err.to_string(),
@@ -817,9 +777,7 @@ fn transfer_directory<O: TransferObserver>(
 
         match transfer_entry(engine, &child_src, dst_root, &child_rel, mode, depth + 1) {
             Ok(EntryOutcome::Completed) => {}
-            Ok(EntryOutcome::Skipped) => {
-                all_children_completed = false;
-            }
+            Ok(EntryOutcome::Skipped) => outcome = EntryOutcome::Skipped,
             Ok(EntryOutcome::Aborted) => {
                 if created_new_dir {
                     finalize_new_directory(&dst_path, src_meta);
@@ -827,7 +785,7 @@ fn transfer_directory<O: TransferObserver>(
                 return Ok(EntryOutcome::Aborted);
             }
             Err(err) => {
-                all_children_completed = false;
+                outcome = EntryOutcome::Skipped;
                 engine.record_issue(Some(child_src), err);
             }
         }
@@ -839,18 +797,12 @@ fn transfer_directory<O: TransferObserver>(
     }
 
     // Stage 4: For cross-volume Move, verify source directory identity before removing empty dir.
-    let mut source_dir_removed = true;
-    if mode == TransferMode::Move && enumeration_succeeded && all_children_completed {
+    if mode == TransferMode::Move && outcome == EntryOutcome::Completed {
         if !engine.gate.check_or_wait() {
             return Ok(EntryOutcome::Aborted);
         }
-        let same_dir = match (src_identity, fs::symlink_metadata(source)) {
-            (Some(expected), Ok(cur_meta)) => FileIdentity::from_path(source, &cur_meta)
-                .is_some_and(|cur| expected.same_object(&cur) && cur.is_dir && !cur.is_symlink),
-            _ => false,
-        };
-        if !same_dir {
-            source_dir_removed = false;
+        if !src_identity.is_some_and(|expected| directory_matches(source, expected)) {
+            outcome = EntryOutcome::Skipped;
             engine.record_issue(
                 Some(source.to_path_buf()),
                 "移動元フォルダーが差し替えられたため、元フォルダーを保持しました",
@@ -861,7 +813,7 @@ fn transfer_directory<O: TransferObserver>(
                     engine.track_removed(source.to_path_buf());
                 }
                 Err(e) => {
-                    source_dir_removed = false;
+                    outcome = EntryOutcome::Skipped;
                     engine.record_issue(
                         Some(source.to_path_buf()),
                         format!(
@@ -871,19 +823,11 @@ fn transfer_directory<O: TransferObserver>(
                 }
             }
         }
-    } else if mode == TransferMode::Move {
-        source_dir_removed = false;
     }
 
     engine.progress.record_item_done();
     engine.emit_progress();
-    Ok(
-        if all_children_completed && enumeration_succeeded && source_dir_removed {
-            EntryOutcome::Completed
-        } else {
-            EntryOutcome::Skipped
-        },
-    )
+    Ok(outcome)
 }
 
 /// Stage 3 of cross-volume Move: verify source entry identity and mtime/length did not change

@@ -259,6 +259,81 @@ fn apply_to_all_is_scoped_to_conflict_kind_and_never_crosses_scopes() {
 }
 
 #[test]
+fn directory_merge_rejects_a_swapped_destination_before_writing_children() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("folder");
+    let destination = dir.path().join("dst");
+    let target = destination.join("folder");
+    fs::create_dir(&source).unwrap();
+    fs::create_dir_all(&target).unwrap();
+    fs::write(source.join("payload"), b"data").unwrap();
+
+    let gate = ControlGate::new(CancelToken::new());
+    let mut obs = MockObserver::new(|prompt| {
+        assert!(matches!(
+            prompt,
+            TransferPrompt::FileConflict {
+                scope: ConflictScope::DirectoryMerge,
+                allow_replace: true,
+                ..
+            }
+        ));
+        fs::rename(&target, destination.join("original")).unwrap();
+        fs::create_dir(&target).unwrap();
+        Some(PromptDecision {
+            action: PromptDecisionAction::Replace,
+            apply_to_all: false,
+        })
+    });
+    let item = TransferItem {
+        source: source.clone(),
+        mode: TransferMode::Copy,
+    };
+    let result = run_transfer(&[item], &destination, &gate, &mut obs).unwrap();
+    assert_eq!(result.status, TransferStatus::CompletedWithIssues);
+    assert_eq!(fs::read(source.join("payload")).unwrap(), b"data");
+    assert!(!target.join("payload").exists());
+    assert!(result.modified_destinations.is_empty());
+}
+
+#[test]
+fn directory_keep_both_copies_children_under_the_new_name_on_type_mismatch() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("folder");
+    let destination = dir.path().join("dst");
+    fs::create_dir(&source).unwrap();
+    fs::create_dir_all(destination.join("folder (2)")).unwrap();
+    fs::write(source.join("payload"), b"data").unwrap();
+    fs::write(destination.join("folder"), b"existing").unwrap();
+    let gate = ControlGate::new(CancelToken::new());
+    let mut obs = MockObserver::new(|prompt| {
+        assert!(matches!(
+            prompt,
+            TransferPrompt::FileConflict {
+                scope: ConflictScope::TypeMismatch,
+                allow_replace: false,
+                ..
+            }
+        ));
+        Some(PromptDecision {
+            action: PromptDecisionAction::KeepBoth,
+            apply_to_all: false,
+        })
+    });
+    let item = TransferItem {
+        source,
+        mode: TransferMode::Copy,
+    };
+    let result = run_transfer(&[item], &destination, &gate, &mut obs).unwrap();
+    assert_eq!(result.status, TransferStatus::Completed);
+    assert_eq!(fs::read(destination.join("folder")).unwrap(), b"existing");
+    assert_eq!(
+        fs::read(destination.join("folder (3)/payload")).unwrap(),
+        b"data"
+    );
+}
+
+#[test]
 fn self_and_descendant_directory_transfer_is_rejected_before_mutation() {
     let dir = tempfile::tempdir().unwrap();
     let parent = dir.path().join("parent");
