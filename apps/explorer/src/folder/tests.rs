@@ -1238,6 +1238,21 @@ fn cancelled_hidden_or_rebuilt_folder_drains_callbacks_without_moving(
                 }
             })
             .unwrap();
+        // GPUI holds row hovers for 100 ms of wall time after a wheel event.
+        // Move back outside the list to end that hold deterministically before
+        // counting frames. A retained row changing hover can itself request a
+        // repaint, independently of our scroll callback and the test clock.
+        cx.update_window(window.into(), |_, w, cx| {
+            w.dispatch_event(
+                gpui::PlatformInput::MouseMove(gpui::MouseMoveEvent {
+                    position: gpui::point(px(-1.), px(-1.)),
+                    pressed_button: None,
+                    modifiers: gpui::Modifiers::none(),
+                }),
+                cx,
+            );
+        })
+        .unwrap();
         assert_eq!(advance_motion_frame(window, cx, 200), 1);
         window
             .read_with(cx, |view, _| {
