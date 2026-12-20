@@ -2739,11 +2739,7 @@ impl Render for FolderView {
                             }),
                     )
                     .when(self.pane && !self.is_home(), |d| {
-                        d.child(if self.descendants.selected.is_some() {
-                            self.render_descendant_inspector(t, window, cx)
-                        } else {
-                            self.render_inspector(t, window, cx).into_any_element()
-                        })
+                        d.child(self.render_inspector(t, window, cx))
                     }),
             )
             .when(self.address_pending || self.address_error.is_some(), |d| {

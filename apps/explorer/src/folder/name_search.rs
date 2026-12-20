@@ -1127,12 +1127,4 @@ impl FolderView {
             )
             .into_any_element()
     }
-    pub(super) fn render_descendant_inspector(
-        &self,
-        t: Theme,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        self.render_descendant_inspector_shell(t, window, cx)
-    }
 }

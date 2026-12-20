@@ -3,9 +3,41 @@ use crate::size_service::{self, SizeRequest, SizeUpdate, SizeUpdateKind};
 use explorer_core::FolderSizeProgress;
 
 #[derive(Clone)]
-enum SizeStatus {
+pub(super) enum SizeStatus {
     Queued,
     Update(SizeUpdateKind),
+}
+
+impl SizeStatus {
+    pub(super) fn clickable(&self) -> bool {
+        matches!(
+            self,
+            Self::Update(SizeUpdateKind::ManualOnly | SizeUpdateKind::Failed(_))
+        )
+    }
+
+    pub(super) fn label(&self) -> String {
+        match self {
+            Self::Update(SizeUpdateKind::ManualOnly) => "サイズ計算".into(),
+            Self::Queued => "待機中…".into(),
+            Self::Update(SizeUpdateKind::Progress(progress)) => size_label(*progress, false),
+            Self::Update(SizeUpdateKind::Complete(progress)) => size_label(*progress, true),
+            Self::Update(SizeUpdateKind::Failed(_)) => "再計算".into(),
+        }
+    }
+
+    fn tooltip(&self) -> String {
+        match self {
+            Self::Update(SizeUpdateKind::ManualOnly) =>
+                "クリックしてこのフォルダーのサイズを計算します。ネットワークやクラウドは自動計算しません".into(),
+            Self::Queued => "バックグラウンドで順次計算します".into(),
+            Self::Update(SizeUpdateKind::Progress(_)) =>
+                "計算中の下限値です。フォルダー移動で中止します".into(),
+            Self::Update(SizeUpdateKind::Complete(progress)) =>
+                format!("{} ファイル・{} フォルダー。読み取り不可 {}、リンク／再解析点 {}、深さ制限 {}。論理サイズ（ディスク使用量ではありません）", progress.files, progress.directories, progress.skipped_errors, progress.skipped_links, progress.depth_limited),
+            Self::Update(SizeUpdateKind::Failed(error)) => error.clone(),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -164,21 +196,12 @@ impl FolderView {
         cx.notify();
     }
 
-    /// Inspector size display. `None` means no result exists yet (the panel
-    /// offers an explicit calculation); the bool marks a clickable label.
-    /// This never starts a scan by itself.
-    pub(super) fn inspector_folder_size(&self, path: &Path) -> Option<(String, bool)> {
-        match self.sizes.results.get(path) {
-            None | Some(SizeStatus::Update(SizeUpdateKind::ManualOnly)) => None,
-            Some(SizeStatus::Queued) => Some(("待機中…".into(), false)),
-            Some(SizeStatus::Update(SizeUpdateKind::Progress(progress))) => {
-                Some((size_label(*progress, false), false))
-            }
-            Some(SizeStatus::Update(SizeUpdateKind::Complete(progress))) => {
-                Some((size_label(*progress, true), false))
-            }
-            Some(SizeStatus::Update(SizeUpdateKind::Failed(_))) => Some(("再計算".into(), true)),
-        }
+    /// Read-only. Rendering or focusing the inspector never starts a scan.
+    pub(super) fn folder_size_status(&self, path: &Path) -> &SizeStatus {
+        self.sizes
+            .results
+            .get(path)
+            .unwrap_or(&SizeStatus::Update(SizeUpdateKind::ManualOnly))
     }
 
     /// Call for directory rows only; it submits automatic work for visible rows.
@@ -193,17 +216,8 @@ impl FolderView {
         if automatic && !self.sizes.suspended && !self.sizes.results.contains_key(path) {
             self.start_size(path.to_path_buf(), true, cx);
         }
-        let (label, tooltip, clickable) = match self.sizes.results.get(path) {
-            None | Some(SizeStatus::Update(SizeUpdateKind::ManualOnly)) => (
-                "サイズ計算".to_owned(), "クリックしてこのフォルダーのサイズを計算します。ネットワークやクラウドは自動計算しません".to_owned(), true),
-            Some(SizeStatus::Queued) => ("待機中…".into(), "バックグラウンドで順次計算します".into(), false),
-            Some(SizeStatus::Update(SizeUpdateKind::Progress(progress))) => (
-                size_label(*progress, false), "計算中の下限値です。フォルダー移動で中止します".into(), false),
-            Some(SizeStatus::Update(SizeUpdateKind::Complete(progress))) => (
-                size_label(*progress, true), format!("{} ファイル・{} フォルダー。読み取り不可 {}、リンク／再解析点 {}、深さ制限 {}。論理サイズ（ディスク使用量ではありません）", progress.files, progress.directories, progress.skipped_errors, progress.skipped_links, progress.depth_limited), false),
-            Some(SizeStatus::Update(SizeUpdateKind::Failed(error))) => ("再計算".into(), error.clone(), true),
-        };
-        let path = path.to_path_buf();
+        let status = self.folder_size_status(path).clone();
+        let clickable = status.clickable();
         div()
             .id(gpui::SharedString::from(format!(
                 "folder-size:{}",
@@ -212,15 +226,16 @@ impl FolderView {
             .text_size(px(12.))
             .text_color(t.c(if clickable { "accent.fg" } else { "text.muted" }))
             .truncate()
-            .child(label)
+            .child(status.label())
             .tooltip(move |_, cx| {
                 cx.new(|_| Tip {
-                    text: tooltip.clone(),
+                    text: status.tooltip(),
                     theme: t,
                 })
                 .into()
             })
             .when(clickable, |d| {
+                let path = path.to_path_buf();
                 d.cursor_pointer()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(move |view, _, _, cx| {

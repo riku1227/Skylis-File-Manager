@@ -386,16 +386,19 @@ impl FolderView {
         )
     }
 
+    pub(super) fn inspector_name_editor(&self, path: &Path) -> Option<&NameEditor> {
+        self.name_editor.as_ref().filter(|editor| {
+            editor.placement == RenamePlacement::Inspector && editor.target == path
+        })
+    }
+
     pub(super) fn render_inspector_name_editor(
         &self,
         path: &Path,
         t: Theme,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let editor = self.name_editor.as_ref()?;
-        if editor.placement != RenamePlacement::Inspector || editor.target != path {
-            return None;
-        }
+        let editor = self.inspector_name_editor(path)?;
         editor.input.update(cx, |input, _| input.theme = t);
         let error = editor.error.clone();
         let pending = editor.pending;
