@@ -150,6 +150,14 @@ skylis.exe --select "D:\Photos\a.jpg"   # open the parent folder and select the 
 skylis.exe --theme dark                 # light / dark / system
 ```
 
+## Names for new items
+
+In Settings → New items (設定 → 新規作成), select folders or text files. Add a template, give it a name and enter a pattern or choose a preset. Each type supports eight templates including the standard one.
+
+- Set a default for ordinary creation commands and the new-folder shortcut. To use another pattern once, right-click empty space in a folder and open the template list for that type.
+- For example, `{DATE}_Design_{NUMBER}` produces `2026-12-20_Design_001`. Text files get a `.txt` extension automatically. Collisions advance to the first free number. Without `{NUMBER}`, suffixes start at ` (2)`.
+- Use local `{DATE}` and `{TIME}` or individual `{YYYY}`, `{YY}`, `{MM}`, `{DD}`, `{HH}`, `{mm}`, `{ss}`, and `{WEEKDAY}` (Japanese weekday). `{PARENT}` inserts the destination folder name and requires a named folder, so it cannot be used at a drive root.
+
 ## ⌨️ Keyboard shortcuts
 
 On macOS, <kbd>Cmd</kbd> works for the main actions such as tabs, search, the address bar and copy & paste.

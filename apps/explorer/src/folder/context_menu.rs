@@ -12,6 +12,22 @@ pub(super) struct ContextMenu {
     /// while the menu is open can never eject the newly mounted volume.
     place_volume_id: Option<platform::VolumeId>,
     active: usize,
+    // Stable for the lifetime of this menu, even while preferences change in another window.
+    naming: Option<std::sync::Arc<crate::naming::Templates>>,
+    choosing: Option<NewItem>,
+}
+
+impl ContextMenu {
+    fn naming_snapshot(cx: &App) -> Option<std::sync::Arc<crate::naming::Templates>> {
+        let prefs = cx.try_global::<crate::settings::SharedPreferences>()?;
+        let naming = &prefs.0.read(cx).value.naming;
+        (naming.folders.items.len() > 1 || naming.text.items.len() > 1)
+            .then(|| std::sync::Arc::new(naming.clone()))
+    }
+
+    fn template_choices(&self) -> Option<&crate::naming::Choices> {
+        Some(self.naming.as_ref()?.get(self.choosing?))
+    }
 }
 #[derive(Clone, Copy)]
 pub(super) enum Command {
@@ -32,6 +48,8 @@ pub(super) enum Command {
     Properties,
     NewFolder,
     NewText,
+    Templates(Option<NewItem>),
+    CreateWith(usize),
     Pin,
     CopyPath,
     Refresh,
@@ -113,6 +131,8 @@ impl FolderView {
                     target: None,
                     place: Some(location.clone()),
                     place_volume_id,
+                    naming: None,
+                    choosing: None,
                     active: 0,
                 });
                 w.focus(&view.menu_focus, cx);
@@ -194,6 +214,12 @@ impl FolderView {
             target: item.map(|ix| self.entries[self.visible[ix]].path.clone()),
             item,
             place: None,
+            naming: if item.is_none() {
+                ContextMenu::naming_snapshot(cx)
+            } else {
+                None
+            },
+            choosing: None,
             place_volume_id: None,
             active: 0,
         });
@@ -221,6 +247,12 @@ impl FolderView {
             target: self.selected_entry().map(|e| e.path.clone()),
             item: self.selected,
             place: None,
+            naming: if self.selected.is_none() {
+                ContextMenu::naming_snapshot(cx)
+            } else {
+                None
+            },
+            choosing: None,
             place_volume_id: None,
             active: 0,
         });
@@ -296,8 +328,33 @@ impl FolderView {
             }
         }
         if !item && self.path().is_some() {
+            if let Some(choices) = self
+                .context_menu
+                .as_ref()
+                .and_then(ContextMenu::template_choices)
+            {
+                commands.push(("‹ 戻る", Command::Templates(None)));
+                for i in 0..choices.items.len() {
+                    commands.push(("", Command::CreateWith(i)));
+                }
+                return commands;
+            }
             commands.push(("新しいフォルダー", Command::NewFolder));
             commands.push(("新しいテキスト ドキュメント", Command::NewText));
+            if let Some(naming) = self.context_menu.as_ref().and_then(|m| m.naming.as_ref()) {
+                if naming.folders.items.len() > 1 {
+                    commands.push((
+                        "フォルダーのテンプレート",
+                        Command::Templates(Some(NewItem::Folder)),
+                    ));
+                }
+                if naming.text.items.len() > 1 {
+                    commands.push((
+                        "テキストのテンプレート",
+                        Command::Templates(Some(NewItem::Text)),
+                    ));
+                }
+            }
         }
         if item {
             if cfg!(windows) {
@@ -422,6 +479,14 @@ impl FolderView {
         {
             return;
         }
+        if let Command::Templates(kind) = command {
+            if let Some(menu) = self.context_menu.as_mut() {
+                menu.choosing = kind;
+                menu.active = usize::from(kind.is_some());
+                cx.notify();
+            }
+            return;
+        }
         let Some(menu) = self.context_menu.take() else {
             return;
         };
@@ -472,6 +537,14 @@ impl FolderView {
             Command::Properties => self.show_properties(&ShowProperties, window, cx),
             Command::NewFolder => self.create_new_item(NewItem::Folder, cx),
             Command::NewText => self.create_new_item(NewItem::Text, cx),
+            Command::Templates(_) => unreachable!(),
+            Command::CreateWith(i) => {
+                if let Some(kind) = menu.choosing
+                    && let Some(item) = menu.template_choices().and_then(|c| c.items.get(i))
+                {
+                    self.create_named_item(kind, item.pattern.clone(), cx);
+                }
+            }
             Command::Pin => {
                 if let Some(path) = path {
                     self.toggle_pin_path(path, cx);
@@ -563,9 +636,10 @@ impl FolderView {
                     .id("context-menu")
                     .debug_selector(|| "context-menu".into())
                     .occlude()
-                    .when(live && menu.place.is_some(), |d| {
-                        d.key_context("PlaceContextMenu")
-                    })
+                    .when(
+                        live && (menu.place.is_some() || menu.choosing.is_some()),
+                        |d| d.key_context("PlaceContextMenu"),
+                    )
                     .when(live, |d| d.track_focus(&self.menu_focus))
                     .w(px(if menu.place.is_some() { 160. } else { 300. }))
                     .text_size(px(13.))
@@ -586,6 +660,10 @@ impl FolderView {
                         let commands = this.menu_commands();
                         if let Some(menu) = &mut this.context_menu {
                             match event.keystroke.key.as_str() {
+                                "escape" | "left" if menu.choosing.is_some() => {
+                                    menu.choosing = None;
+                                    menu.active = 0;
+                                }
                                 "escape" | "tab" => {
                                     this.context_menu = None;
                                     w.focus(&this.focus, cx);
@@ -614,6 +692,19 @@ impl FolderView {
                             .copied()
                             .enumerate()
                             .map(|(ix, (label, command))| {
+                                let (label, hint) = match command {
+                                    Command::CreateWith(i) => {
+                                        let choices = menu
+                                            .template_choices()
+                                            .expect("template choices from this menu");
+                                        (
+                                            gpui::SharedString::from(choices.items[i].name.clone()),
+                                            if choices.default == i { "既定" } else { "" },
+                                        )
+                                    }
+                                    Command::Templates(Some(_)) => (label.into(), "›"),
+                                    _ => (label.into(), command.shortcut()),
+                                };
                                 let separator =
                                     ix > 0 && commands[ix - 1].1.group() != command.group();
                                 div()
@@ -655,7 +746,7 @@ impl FolderView {
                                                 }
                                             }))
                                             .cursor_pointer()
-                                            .child(div().flex_1().child(label))
+                                            .child(div().flex_1().min_w_0().truncate().child(label))
                                             .child(
                                                 div()
                                                     .text_size(px(11.))
@@ -664,7 +755,7 @@ impl FolderView {
                                                     } else {
                                                         t.c("text.muted")
                                                     })
-                                                    .child(command.shortcut()),
+                                                    .child(hint),
                                             )
                                             .on_click(cx.listener(move |this, _, w, cx| {
                                                 this.execute_menu(command, w, cx)
@@ -689,7 +780,9 @@ impl Command {
             | Self::NewWindow
             | Self::Preview
             | Self::NewFolder
-            | Self::NewText => 0,
+            | Self::NewText
+            | Self::Templates(_)
+            | Self::CreateWith(_) => 0,
             Self::Copy | Self::Cut | Self::Paste | Self::Rename | Self::Delete => 1,
             Self::Pin | Self::CopyPath | Self::Refresh => 2,
             _ => 3,
@@ -735,6 +828,64 @@ impl Command {
 mod tests {
     use super::*;
     use std::{cell::RefCell, rc::Rc};
+
+    #[gpui::test]
+    fn naming_menu_uses_one_off_choice_without_changing_default(cx: &mut gpui::TestAppContext) {
+        use crate::settings::{Preferences, SharedPreferences};
+        let dir = tempfile::tempdir().unwrap();
+        cx.update(|cx| {
+            let mut settings = crate::settings_data::Settings::default();
+            settings.naming.text.items.push(crate::naming::Template {
+                name: "議事録".into(),
+                pattern: "議事録_{NUMBER}".into(),
+            });
+            let prefs = cx.new(|cx| Preferences::new((settings, Some("memory only".into())), cx));
+            cx.set_global(SharedPreferences(prefs));
+        });
+        let window = super::super::tests::workflow_window(cx);
+        window
+            .update(cx, |view, w, cx| {
+                view.history = History::new(Location::Folder(dir.path().to_owned()));
+                view.keyboard_context_menu(&ShowContextMenu, w, cx);
+                let command = view
+                    .menu_commands()
+                    .into_iter()
+                    .find(|(label, _)| *label == "テキストのテンプレート")
+                    .unwrap()
+                    .1;
+                view.execute_menu(command, w, cx);
+                let choices = view.menu_commands();
+                assert_eq!(choices.len(), 3);
+                view.execute_menu(choices[2].1, w, cx);
+                assert_eq!(
+                    cx.global::<SharedPreferences>()
+                        .0
+                        .read(cx)
+                        .value
+                        .naming
+                        .text
+                        .default,
+                    0
+                );
+            })
+            .unwrap();
+        for _ in 0..200 {
+            cx.run_until_parked();
+            if window
+                .read_with(cx, |view, _| view.name_editor.is_some())
+                .unwrap()
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(dir.path().join("議事録_001.txt").is_file());
+        assert!(
+            window
+                .read_with(cx, |view, _| view.name_editor.is_some())
+                .unwrap()
+        );
+    }
 
     #[gpui::test]
     fn navigable_cards_and_sidebar_places_offer_only_open_commands(cx: &mut gpui::TestAppContext) {
